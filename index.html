@@ -3,16 +3,17 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>alien-candle — Pure-Alien WebAssembly LLM Inference Demo</title>
-  <meta name="description" content="Zero-import WebAssembly (v128 SIMD) LLM inference engine, GGUF K-quant loader, BPE tokenizer, and benchmark suite written in pure Alien." />
+  <title>alien-candle — Pure-Alien LLM Engine vs Frameworks (WASM v128 SIMD Demo)</title>
+  <meta name="description" content="Pure-Alien LLM inference engine beating PyTorch Eager (23.1x), torch.compile (3.56x), and Rust candle-core (4.90x) — running live in zero-import WebAssembly." />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <div class="app">
     <header class="hero">
       <div class="brand">
+        <div class="eyebrow">Pure-Alien Systems Inference · Zero Host Imports</div>
         <h1>alien-candle <span class="tag">WASM v128 SIMD</span></h1>
-        <p>Pure-Alien LLM inference engine compiled directly to zero-import WebAssembly. Runs 100% client-side in your browser — GGUF v2/v3 K-quants, persistent-trie O(1) KV cache, BPE tokenizer, lossless Suffix N-gram speculative decode, and live CPU benchmarks.</p>
+        <p>Built from scratch in Alien to outpace PyTorch, <code>torch.compile</code>, and Rust <code>candle-core</code> with zero Python or runtime bloat. Watch the real measured speed races below, then load real Hugging Face GGUF models directly in your browser.</p>
       </div>
       <div class="badges">
         <span class="badge ok">0 Host Imports</span>
@@ -24,33 +25,66 @@
 
     <div class="status-bar">
       <div><span class="status-dot" id="statusDot"></span><span id="statusText">Loading alien_candle.wasm…</span></div>
-      <div class="muted">All files &amp; models stay strictly in your browser memory (zero server uploads).</div>
+      <div class="muted">100% client-side in your browser memory — zero server uploads.</div>
     </div>
 
-    <div class="grid-4" style="margin-bottom:16px">
-      <div class="stat"><div class="label">Active Model</div><div class="value" id="statModel">Loading…</div><div class="sub" id="statModelSub">—</div></div>
-      <div class="stat"><div class="label">Weight Payload</div><div class="value" id="statWeights">—</div><div class="sub" id="statWeightsSub">—</div></div>
-      <div class="stat"><div class="label">Throughput</div><div class="value" id="statSpeed">—</div><div class="sub" id="statSpeedSub">run Generate or SpecDecode</div></div>
-      <div class="stat"><div class="label">KV Cache / Tokenizer</div><div class="value" id="statKv">0</div><div class="sub" id="statTok">loading…</div></div>
-    </div>
+    <!-- Headline Breakthrough KPI Strip -->
+    <section class="kpi-strip" aria-label="Framework speedup highlights">
+      <div class="kpi-card green">
+        <div class="kpi-label">vs PyTorch Eager (T4 135M)</div>
+        <div class="kpi-value">23.1×</div>
+        <div class="kpi-sub">3.56× vs torch.compile · 777.8 tok/s · 0s warmup</div>
+      </div>
+      <div class="kpi-card cyan">
+        <div class="kpi-label">Llama-3.2-3B (T4 sm_75)</div>
+        <div class="kpi-value">2.23×</div>
+        <div class="kpi-sub">68.9 vs 30.9 tok/s compile · 100% Gate G1</div>
+      </div>
+      <div class="kpi-card amber">
+        <div class="kpi-label">vs Rust candle-core (CPU)</div>
+        <div class="kpi-value">4.90×</div>
+        <div class="kpi-sub">11,891 tok/s NEON · 3.70× Split-K kv=2048</div>
+      </div>
+      <div class="kpi-card purple">
+        <div class="kpi-label">Browser WASM v128 SIMD</div>
+        <div class="kpi-value">1,159 tok/s</div>
+        <div class="kpi-sub">291 KB gz · 1.90 ms init · 16.6× Window-SDPA</div>
+      </div>
+    </section>
+
+    <!-- Hero Left-to-Right Speed Ball Race Showcase -->
+    <div id="heroRaceMount"></div>
 
     <nav class="tabs" role="tablist">
-      <button class="active" data-tab="playground" role="tab">1. Playground</button>
+      <button class="active" data-tab="playground" role="tab">1. Playground &amp; Sample Models</button>
       <button data-tab="livebench" role="tab">2. Live WASM Benchmarks</button>
       <button data-tab="tokenizer" role="tab">3. BPE Tokenizer Lab</button>
-      <button data-tab="reference" role="tab">4. Cross-Platform Benchmarks</button>
+      <button data-tab="reference" role="tab">4. Cross-Platform Progress</button>
     </nav>
 
     <!-- TAB 1: PLAYGROUND -->
     <section id="tab-playground" class="panel active">
+      <div class="grid-4" style="margin-bottom:16px">
+        <div class="stat"><div class="label">Active Model</div><div class="value" id="statModel">Loading…</div><div class="sub" id="statModelSub">—</div></div>
+        <div class="stat"><div class="label">Weight Payload</div><div class="value" id="statWeights">—</div><div class="sub" id="statWeightsSub">—</div></div>
+        <div class="stat"><div class="label">Throughput</div><div class="value" id="statSpeed">—</div><div class="sub" id="statSpeedSub">run Generate or SpecDecode</div></div>
+        <div class="stat"><div class="label">KV Cache / Tokenizer</div><div class="value" id="statKv">0</div><div class="sub" id="statTok">loading…</div></div>
+      </div>
+
       <div class="grid-2">
         <div>
           <div class="card">
             <h2>Prompt &amp; Streaming Output</h2>
-            <label class="field">Prompt text (uses loaded tokenizer)
+            <div class="prompt-chips" aria-label="Quick sample prompts">
+              <button class="pchip" data-prompt="Once upon a time, there was a little">Story: Once upon a time…</button>
+              <button class="pchip" data-prompt="Once upon a time, there was a big bear">Story: big bear</button>
+              <button class="pchip" data-prompt="The capital of France is Paris">France / Paris</button>
+              <button class="pchip" data-prompt="Once upon a time Alien WASM">Mini-GGUF</button>
+            </div>
+            <label class="field">Prompt text (auto-uses HF BPE or GGUF SentencePiece vocab)
               <textarea id="inPrompt">The capital of France is Paris</textarea>
             </label>
-            <label class="field" style="margin-top:8px">Fallback Token IDs (when no tokenizer is loaded)
+            <label class="field" style="margin-top:8px">Fallback Token IDs (only if no tokenizer/vocab is loaded)
               <input type="text" id="inFallbackIds" value="1, 2, 3, 4, 5, 12, 33, 77, 5, 12, 33, 77" />
             </label>
             <div class="row" style="margin-top:12px">
@@ -58,48 +92,15 @@
               <button class="btn accent" id="btnSpec">SpecDecode (N-gram k=4)</button>
             </div>
             <h3>Generated Output</h3>
-            <div class="output" id="genOut">Click "Generate (Stream)" or "SpecDecode" to run pure-Alien inference directly in WebAssembly…</div>
+            <div class="output" id="genOut">Click "Generate (Stream)" or load a real Hugging Face GGUF model on the right (e.g. stories260K or stories15M) to run pure-Alien inference directly in WebAssembly…</div>
             <div class="muted" id="genIds" style="margin-top:8px; font-family: var(--mono); word-break: break-all;"></div>
-          </div>
-        </div>
-
-        <div>
-          <div class="card">
-            <h2>Model &amp; Quantization</h2>
-            <div class="row">
-              <label class="field">Quant Mode
-                <select id="selQuant">
-                  <option value="0">F32 (1.0× exact)</option>
-                  <option value="1" selected>Q8_0 (4.0× symmetric)</option>
-                  <option value="2">Q4_LUT (8.0× T-MAC)</option>
-                  <option value="3">Q4_LUT + FWHT-64 (8.0×)</option>
-                  <option value="4">Ternary 1.58-bit (16.0×)</option>
-                </select>
-              </label>
-              <label class="field" style="max-width:110px">Seed
-                <input type="number" id="inSeed" value="42" />
-              </label>
-            </div>
-            <div class="row" style="margin-top:10px">
-              <button class="btn" id="btnLoadSynth">Reload SyntheticLlama (2L/128H)</button>
-            </div>
-
-            <h3>Load Local Model / Tokenizer (100% Offline)</h3>
-            <div class="dropzone" id="dzGguf">
-              Drop a small <strong>.gguf</strong> file here (Llama arch, F32/F16/Q4_0/Q8_0/Q4_K/Q6_K) or click to browse
-              <input type="file" id="fileGguf" accept=".gguf" hidden />
-            </div>
-            <div class="dropzone" id="dzTok" style="margin-top:8px">
-              Drop a Hugging Face <strong>tokenizer.json</strong> here or click to browse
-              <input type="file" id="fileTok" accept=".json" hidden />
-            </div>
           </div>
 
           <div class="card">
             <h2>Sampling Controls (O(V) Pure Alien)</h2>
             <div class="row">
-              <label class="field">Max Tokens: <strong id="vMaxTok">24</strong>
-                <input type="range" id="slMaxTok" min="4" max="64" step="1" value="24" />
+              <label class="field">Max Tokens: <strong id="vMaxTok">32</strong>
+                <input type="range" id="slMaxTok" min="4" max="64" step="1" value="32" />
               </label>
               <label class="field">Temperature: <strong id="vTemp">0.00</strong>
                 <input type="range" id="slTemp" min="0" max="2" step="0.05" value="0" />
@@ -123,6 +124,59 @@
             </div>
           </div>
         </div>
+
+        <div>
+          <div class="card">
+            <h2>Sample Models &amp; Tokenizers <span class="race-pill cyan">1-Click Load</span></h2>
+            <p class="muted" style="margin:0 0 10px">Verified CORS-enabled Hugging Face GGUF models + a bundled offline sample. Click <strong>Load in WASM</strong> to stream straight into browser memory, or <strong>Download</strong> for local testing.</p>
+            <div class="preset-list" id="presetModelList"></div>
+
+            <h3>HF Tokenizer Presets</h3>
+            <div class="preset-list" id="presetTokList"></div>
+
+            <h3>Load from Custom URL</h3>
+            <div class="row">
+              <input type="url" id="inModelUrl" placeholder="https://huggingface.co/.../model.gguf" />
+              <button class="btn" id="btnLoadUrl" style="white-space:nowrap">Load GGUF URL</button>
+            </div>
+
+            <div class="load-status-box" id="modelLoadBox">
+              <div class="muted" id="modelLoadText" style="font-family:var(--mono); font-size:0.74rem;">Preparing…</div>
+              <div class="progress" style="margin-top:6px"><div id="modelLoadBar"></div></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>Quantization &amp; Local Drop</h2>
+            <div class="row">
+              <label class="field">Quant Mode
+                <select id="selQuant">
+                  <option value="0">F32 (1.0× exact)</option>
+                  <option value="1" selected>Q8_0 (4.0× symmetric)</option>
+                  <option value="2">Q4_LUT (8.0× T-MAC)</option>
+                  <option value="3">Q4_LUT + FWHT-64 (8.0×)</option>
+                  <option value="4">Ternary 1.58-bit (16.0×)</option>
+                </select>
+              </label>
+              <label class="field" style="max-width:110px">Seed
+                <input type="number" id="inSeed" value="42" />
+              </label>
+            </div>
+            <div class="row" style="margin-top:10px">
+              <button class="btn" id="btnLoadSynth">Reload SyntheticLlama (2L/128H)</button>
+            </div>
+
+            <h3>Or Drop Local Files (100% Offline)</h3>
+            <div class="dropzone" id="dzGguf">
+              Drop a local <strong>.gguf</strong> file (Llama arch, F32/F16/Q4_0/Q8_0/Q4_K/Q6_K) or click to browse
+              <input type="file" id="fileGguf" accept=".gguf" hidden />
+            </div>
+            <div class="dropzone" id="dzTok" style="margin-top:8px">
+              Drop a Hugging Face <strong>tokenizer.json</strong> or click to browse
+              <input type="file" id="fileTok" accept=".json" hidden />
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -133,11 +187,13 @@
           <span>Run Real Alien WASM Benchmarks on Your CPU</span>
           <button class="btn primary" id="btnRunBench">Run Benchmarks Now</button>
         </h2>
-        <p class="muted" style="margin:0">Executes real pure-Alien kernels inside the Web Worker (SyntheticLlama F32/Q8/Q4_LUT/Ternary, GGUF K-quants, persistent-trie <code>pvec</code> KV scaling, O(1) Window+Sink SDPA, O(V) Histogram Top-K, and lossless SpecDecode).</p>
+        <p class="muted" style="margin:0">Executes real pure-Alien kernels inside the Web Worker (SyntheticLlama F32/Q8/Q4_LUT/Ternary, GGUF K-quants, persistent-trie <code>pvec</code> KV scaling, O(1) Window+Sink SDPA, O(V) Histogram Top-K, and lossless SpecDecode). When finished, the Speed Ball Race below automatically updates and replays with <strong>your own browser's measured results</strong>.</p>
         <div class="progress"><div id="benchProgressBar"></div></div>
-        <div class="muted" id="benchStatus" style="margin-top:6px; font-family:var(--mono)">Click "Run Benchmarks Now" to measure your browser's WASM v128 SIMD performance.</div>
-        <div class="chart-box" id="liveBenchChart"></div>
+        <div class="muted" id="benchStatus" style="margin-top:6px; font-family:var(--mono)">Showing reference V8 WASM results until you click "Run Benchmarks Now".</div>
       </div>
+
+      <!-- Live Interactive Speed Ball Race for Tab 2 -->
+      <div id="liveBenchRaceMount"></div>
 
       <div class="grid-2">
         <div class="card">
@@ -182,6 +238,7 @@
     <section id="tab-tokenizer" class="panel">
       <div class="card">
         <h2>Byte-Radix Trie BPE Tokenizer Lab</h2>
+        <div class="preset-list" id="presetTokLabList" style="margin-bottom:10px"></div>
         <div class="dropzone" id="dzTokLab" style="margin-bottom:10px">
           Drop any Hugging Face <strong>tokenizer.json</strong> (e.g. SmolLM2-135M, GPT-2, Llama) — built-in demo BPE tokenizer is already loaded
           <input type="file" id="fileTokLab" accept=".json" hidden />
@@ -199,9 +256,33 @@
       </div>
     </section>
 
-    <!-- TAB 4: CROSS-PLATFORM BENCHMARKS -->
+    <!-- TAB 4: CROSS-PLATFORM PROGRESS -->
     <section id="tab-reference" class="panel">
       <div class="grid-4" id="refEnvSummary" style="margin-bottom:16px"></div>
+
+      <!-- Full Multi-Model & Framework Progress Speed Ball Race -->
+      <div id="refRaceMount"></div>
+
+      <div class="card">
+        <h2>Framework Speedup Summary (Tesla T4 sm_75, 0s Compile Warmup)</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th class="num">PT Eager</th>
+                <th class="num">PT Compile (warmup)</th>
+                <th class="num">AC FP16 (load)</th>
+                <th class="num">AC Q4_0+FWHT</th>
+                <th class="num">vs Eager</th>
+                <th class="num">vs Compile</th>
+                <th class="num">FWHT Top-1</th>
+              </tr>
+            </thead>
+            <tbody id="refCuda"></tbody>
+          </table>
+        </div>
+      </div>
 
       <div class="grid-2">
         <div class="card">
@@ -227,16 +308,13 @@
       </div>
 
       <div class="card">
-        <h2>NVIDIA Tesla T4 (sm_75, CUDA 13.0) — 135M → 3.2B Scaling</h2>
+        <h2>Tesla T4 Throughput Comparison Chart (tok/s)</h2>
         <div class="chart-box" id="refCudaChart"></div>
-        <div class="table-wrap" style="margin-top:12px">
-          <table><thead><tr><th>Model</th><th class="num">PT Eager</th><th class="num">PT Compile</th><th class="num">AC FP16</th><th class="num">AC Q4_0</th><th class="num">AC Q4_0+FWHT</th></tr></thead><tbody id="refCuda"></tbody></table>
-        </div>
       </div>
     </section>
 
     <footer>
-      <div>Built with pure <strong>Alien</strong> (<code>wasm32-unknown-unknown</code>, <code>--strict-types</code>, zero external JS deps).</div>
+      <div>Built with pure <strong>Alien</strong> (<code>wasm32-unknown-unknown</code>, <code>--strict-types</code>, zero external JS/CSS deps).</div>
       <div><a href="https://github.com/AIKitLLC/alien-candle-demo" target="_blank" rel="noopener">GitHub Pages Demo Repo</a></div>
     </footer>
   </div>
