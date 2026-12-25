@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>alien-candle — Pure-Alien WebAssembly LLM Inference Demo</title>
+  <meta name="description" content="Zero-import WebAssembly (v128 SIMD) LLM inference engine, GGUF K-quant loader, BPE tokenizer, and benchmark suite written in pure Alien." />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="hero">
+      <div class="brand">
+        <h1>alien-candle <span class="tag">WASM v128 SIMD</span></h1>
+        <p>Pure-Alien LLM inference engine compiled directly to zero-import WebAssembly. Runs 100% client-side in your browser — GGUF v2/v3 K-quants, persistent-trie O(1) KV cache, BPE tokenizer, lossless Suffix N-gram speculative decode, and live CPU benchmarks.</p>
+      </div>
+      <div class="badges">
+        <span class="badge ok">0 Host Imports</span>
+        <span class="badge info" id="badgeWasmSize">WASM loading…</span>
+        <span class="badge">Lean 4: 56/56 (0 sorry)</span>
+        <span class="badge">rulite-mcp: 0 SCC · 0 cyc≥10</span>
+      </div>
+    </header>
+
+    <div class="status-bar">
+      <div><span class="status-dot" id="statusDot"></span><span id="statusText">Loading alien_candle.wasm…</span></div>
+      <div class="muted">All files &amp; models stay strictly in your browser memory (zero server uploads).</div>
+    </div>
+
+    <div class="grid-4" style="margin-bottom:16px">
+      <div class="stat"><div class="label">Active Model</div><div class="value" id="statModel">Loading…</div><div class="sub" id="statModelSub">—</div></div>
+      <div class="stat"><div class="label">Weight Payload</div><div class="value" id="statWeights">—</div><div class="sub" id="statWeightsSub">—</div></div>
+      <div class="stat"><div class="label">Throughput</div><div class="value" id="statSpeed">—</div><div class="sub" id="statSpeedSub">run Generate or SpecDecode</div></div>
+      <div class="stat"><div class="label">KV Cache / Tokenizer</div><div class="value" id="statKv">0</div><div class="sub" id="statTok">loading…</div></div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="active" data-tab="playground" role="tab">1. Playground</button>
+      <button data-tab="livebench" role="tab">2. Live WASM Benchmarks</button>
+      <button data-tab="tokenizer" role="tab">3. BPE Tokenizer Lab</button>
+      <button data-tab="reference" role="tab">4. Cross-Platform Benchmarks</button>
+    </nav>
+
+    <!-- TAB 1: PLAYGROUND -->
+    <section id="tab-playground" class="panel active">
+      <div class="grid-2">
+        <div>
+          <div class="card">
+            <h2>Prompt &amp; Streaming Output</h2>
+            <label class="field">Prompt text (uses loaded tokenizer)
+              <textarea id="inPrompt">The capital of France is Paris</textarea>
+            </label>
+            <label class="field" style="margin-top:8px">Fallback Token IDs (when no tokenizer is loaded)
+              <input type="text" id="inFallbackIds" value="1, 2, 3, 4, 5, 12, 33, 77, 5, 12, 33, 77" />
+            </label>
+            <div class="row" style="margin-top:12px">
+              <button class="btn primary" id="btnGenerate">Generate (Stream)</button>
+              <button class="btn accent" id="btnSpec">SpecDecode (N-gram k=4)</button>
+            </div>
+            <h3>Generated Output</h3>
+            <div class="output" id="genOut">Click "Generate (Stream)" or "SpecDecode" to run pure-Alien inference directly in WebAssembly…</div>
+            <div class="muted" id="genIds" style="margin-top:8px; font-family: var(--mono); word-break: break-all;"></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="card">
+            <h2>Model &amp; Quantization</h2>
+            <div class="row">
+              <label class="field">Quant Mode
+                <select id="selQuant">
+                  <option value="0">F32 (1.0× exact)</option>
+                  <option value="1" selected>Q8_0 (4.0× symmetric)</option>
+                  <option value="2">Q4_LUT (8.0× T-MAC)</option>
+                  <option value="3">Q4_LUT + FWHT-64 (8.0×)</option>
+                  <option value="4">Ternary 1.58-bit (16.0×)</option>
+                </select>
+              </label>
+              <label class="field" style="max-width:110px">Seed
+                <input type="number" id="inSeed" value="42" />
+              </label>
+            </div>
+            <div class="row" style="margin-top:10px">
+              <button class="btn" id="btnLoadSynth">Reload SyntheticLlama (2L/128H)</button>
+            </div>
+
+            <h3>Load Local Model / Tokenizer (100% Offline)</h3>
+            <div class="dropzone" id="dzGguf">
+              Drop a small <strong>.gguf</strong> file here (Llama arch, F32/F16/Q4_0/Q8_0/Q4_K/Q6_K) or click to browse
+              <input type="file" id="fileGguf" accept=".gguf" hidden />
+            </div>
+            <div class="dropzone" id="dzTok" style="margin-top:8px">
+              Drop a Hugging Face <strong>tokenizer.json</strong> here or click to browse
+              <input type="file" id="fileTok" accept=".json" hidden />
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>Sampling Controls (O(V) Pure Alien)</h2>
+            <div class="row">
+              <label class="field">Max Tokens: <strong id="vMaxTok">24</strong>
+                <input type="range" id="slMaxTok" min="4" max="64" step="1" value="24" />
+              </label>
+              <label class="field">Temperature: <strong id="vTemp">0.00</strong>
+                <input type="range" id="slTemp" min="0" max="2" step="0.05" value="0" />
+              </label>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <label class="field">Top-K (0=off): <strong id="vTopK">0</strong>
+                <input type="range" id="slTopK" min="0" max="128" step="4" value="0" />
+              </label>
+              <label class="field">Top-P (0=off): <strong id="vTopP">0.00</strong>
+                <input type="range" id="slTopP" min="0" max="1" step="0.05" value="0" />
+              </label>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <label class="field">Min-P (0=off): <strong id="vMinP">0.00</strong>
+                <input type="range" id="slMinP" min="0" max="0.5" step="0.01" value="0" />
+              </label>
+              <label class="field">Repeat Penalty: <strong id="vRepPen">1.00</strong>
+                <input type="range" id="slRepPen" min="1.0" max="1.6" step="0.05" value="1.0" />
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: LIVE WASM BENCHMARKS -->
+    <section id="tab-livebench" class="panel">
+      <div class="card">
+        <h2>
+          <span>Run Real Alien WASM Benchmarks on Your CPU</span>
+          <button class="btn primary" id="btnRunBench">Run Benchmarks Now</button>
+        </h2>
+        <p class="muted" style="margin:0">Executes real pure-Alien kernels inside the Web Worker (SyntheticLlama F32/Q8/Q4_LUT/Ternary, GGUF K-quants, persistent-trie <code>pvec</code> KV scaling, O(1) Window+Sink SDPA, O(V) Histogram Top-K, and lossless SpecDecode).</p>
+        <div class="progress"><div id="benchProgressBar"></div></div>
+        <div class="muted" id="benchStatus" style="margin-top:6px; font-family:var(--mono)">Click "Run Benchmarks Now" to measure your browser's WASM v128 SIMD performance.</div>
+        <div class="chart-box" id="liveBenchChart"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>SyntheticLlama (16 tok, 2L/128H/2048V)</h2>
+          <div class="table-wrap">
+            <table><thead><tr><th>Mode</th><th class="num">Total</th><th class="num">tok/s</th><th class="num">Weights</th><th class="num">Cos vs F32</th></tr></thead><tbody id="liveBenchSynth"></tbody></table>
+          </div>
+        </div>
+        <div class="card">
+          <h2>GGUF K-Quants ([16×256], fused M=1)</h2>
+          <div class="table-wrap">
+            <table><thead><tr><th>Type</th><th class="num">Size</th><th class="num">RMSE</th><th class="num">MM Diff</th><th class="num">Roundtrip</th></tr></thead><tbody id="liveBenchGguf"></tbody></table>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Persistent-Trie (pvec) KV Append</h2>
+          <div class="table-wrap">
+            <table><thead><tr><th>Seq Len S</th><th class="num">Total</th><th class="num">µs/tok</th></tr></thead><tbody id="liveBenchKv"></tbody></table>
+          </div>
+        </div>
+        <div class="card">
+          <h2>O(1) Window+Sink vs Exact SDPA</h2>
+          <div class="table-wrap">
+            <table><thead><tr><th>Seq Len L</th><th class="num">Exact</th><th class="num">Window</th><th class="num">Speedup</th></tr></thead><tbody id="liveBenchSdpa"></tbody></table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>O(V) 256-bin Histogram vs Partial-Select Top-K (V=49,152)</h2>
+        <div class="table-wrap">
+          <table><thead><tr><th>K</th><th class="num">Hist-256</th><th class="num">Partial-Select</th><th>Winner</th></tr></thead><tbody id="liveBenchTopk"></tbody></table>
+        </div>
+        <div class="muted" id="liveBenchSpec" style="margin-top:10px; font-family:var(--mono)"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: TOKENIZER LAB -->
+    <section id="tab-tokenizer" class="panel">
+      <div class="card">
+        <h2>Byte-Radix Trie BPE Tokenizer Lab</h2>
+        <div class="dropzone" id="dzTokLab" style="margin-bottom:10px">
+          Drop any Hugging Face <strong>tokenizer.json</strong> (e.g. SmolLM2-135M, GPT-2, Llama) — built-in demo BPE tokenizer is already loaded
+          <input type="file" id="fileTokLab" accept=".json" hidden />
+        </div>
+        <div class="muted" id="tokStatus" style="margin-bottom:8px; font-family:var(--mono)">Demo ByteLevel BPE loaded (offline, 0 host imports).</div>
+        <label class="field">Input Text
+          <textarea id="inTokText">The capital of France is Paris! Alien WASM SIMD candle &lt;|im_end|&gt;</textarea>
+        </label>
+        <div class="row" style="margin-top:8px">
+          <button class="btn primary" id="btnTokenize">Tokenize</button>
+          <span class="muted" id="tokMetrics" style="font-family:var(--mono)"></span>
+        </div>
+        <h3>Token Chips (first 200)</h3>
+        <div class="chips" id="tokChips"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: CROSS-PLATFORM BENCHMARKS -->
+    <section id="tab-reference" class="panel">
+      <div class="grid-4" id="refEnvSummary" style="margin-bottom:16px"></div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Node v24 V8 WASM (v128 SIMD, 0 Imports)</h2>
+          <div class="table-wrap">
+            <table><thead><tr><th>Mode</th><th class="num">Total</th><th class="num">tok/s</th><th class="num">Ratio</th><th class="num">Cos vs F32</th></tr></thead><tbody id="refWasmSynth"></tbody></table>
+          </div>
+          <p class="muted" id="refWasmTok" style="margin:10px 0 0; font-family:var(--mono)"></p>
+        </div>
+        <div class="card">
+          <h2>WASM O(1) Window+Sink vs Exact SDPA</h2>
+          <div class="table-wrap">
+            <table><thead><tr><th>Seq Len L</th><th class="num">Exact</th><th class="num">Window</th><th class="num">Speedup</th></tr></thead><tbody id="refWasmSdpa"></tbody></table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Apple M1 Max Metal GPU — Wave 4 (SmolLM2-135M vs MLX-FP32)</h2>
+        <div class="table-wrap">
+          <table><thead><tr><th>Mode</th><th class="num">Before</th><th class="num">After (tok/s)</th><th class="num">Speedup / Size</th><th>Quality vs MLX-FP32</th></tr></thead><tbody id="refMetal"></tbody></table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>NVIDIA Tesla T4 (sm_75, CUDA 13.0) — 135M → 3.2B Scaling</h2>
+        <div class="chart-box" id="refCudaChart"></div>
+        <div class="table-wrap" style="margin-top:12px">
+          <table><thead><tr><th>Model</th><th class="num">PT Eager</th><th class="num">PT Compile</th><th class="num">AC FP16</th><th class="num">AC Q4_0</th><th class="num">AC Q4_0+FWHT</th></tr></thead><tbody id="refCuda"></tbody></table>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <div>Built with pure <strong>Alien</strong> (<code>wasm32-unknown-unknown</code>, <code>--strict-types</code>, zero external JS deps).</div>
+      <div><a href="https://github.com/AIKitLLC/alien-candle-demo" target="_blank" rel="noopener">GitHub Pages Demo Repo</a></div>
+    </footer>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

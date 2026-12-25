@@ -1,0 +1,365 @@
+{
+  "wasm": {
+    "environment": {
+      "runtime": "Node.js v24.19.0 (V8 WASM v128 SIMD)",
+      "target": "wasm32-unknown-unknown",
+      "raw_bytes": 827502,
+      "gzip_bytes": 296795,
+      "cold_init_ms": 1.9,
+      "host_imports": 0,
+      "measured_at": "2026-12-25T17:01:53.175Z"
+    },
+    "synthetic_llama": [
+      {
+        "mode": "F32",
+        "quant_mode": 0,
+        "tokens": 16,
+        "total_ms": 30.07,
+        "ms_per_tok": 1.88,
+        "tok_s": 532.1,
+        "weight_bytes": 2228224,
+        "total_bytes": 2228224,
+        "compression_x": 1,
+        "cos_vs_f32": 1
+      },
+      {
+        "mode": "Q8_0",
+        "quant_mode": 1,
+        "tokens": 16,
+        "total_ms": 13.8,
+        "ms_per_tok": 0.86,
+        "tok_s": 1159.28,
+        "weight_bytes": 557056,
+        "total_bytes": 626688,
+        "compression_x": 4,
+        "cos_vs_f32": 0.99995
+      },
+      {
+        "mode": "Q4_LUT",
+        "quant_mode": 2,
+        "tokens": 16,
+        "total_ms": 16.59,
+        "ms_per_tok": 1.04,
+        "tok_s": 964.51,
+        "weight_bytes": 278528,
+        "total_bytes": 294912,
+        "compression_x": 8,
+        "cos_vs_f32": 0.98884
+      },
+      {
+        "mode": "Q4_LUT+FWHT64",
+        "quant_mode": 3,
+        "tokens": 16,
+        "total_ms": 20.75,
+        "ms_per_tok": 1.3,
+        "tok_s": 770.96,
+        "weight_bytes": 278528,
+        "total_bytes": 294912,
+        "compression_x": 8,
+        "cos_vs_f32": 0.98267
+      },
+      {
+        "mode": "Ternary-1.58b",
+        "quant_mode": 4,
+        "tokens": 16,
+        "total_ms": 18.2,
+        "ms_per_tok": 1.14,
+        "tok_s": 879.24,
+        "weight_bytes": 139264,
+        "total_bytes": 155648,
+        "compression_x": 16,
+        "cos_vs_f32": 0.82371
+      }
+    ],
+    "gguf_quants": [
+      {
+        "name": "F32",
+        "ggml_type": 0,
+        "bytes": 16384,
+        "compression_x": 1,
+        "rmse": 0,
+        "matmul_max_diff": 2.98e-8,
+        "roundtrip_us": 103.7
+      },
+      {
+        "name": "F16",
+        "ggml_type": 1,
+        "bytes": 8192,
+        "compression_x": 2,
+        "rmse": 0.00002023,
+        "matmul_max_diff": 2.98e-8,
+        "roundtrip_us": 205.2
+      },
+      {
+        "name": "Q8_0",
+        "ggml_type": 8,
+        "bytes": 4352,
+        "compression_x": 3.76,
+        "rmse": 0.0004742,
+        "matmul_max_diff": 2.98e-8,
+        "roundtrip_us": 153.9
+      },
+      {
+        "name": "Q6_K",
+        "ggml_type": 14,
+        "bytes": 3360,
+        "compression_x": 4.88,
+        "rmse": 0.001726,
+        "matmul_max_diff": 2.98e-8,
+        "roundtrip_us": 154.4
+      },
+      {
+        "name": "Q4_K",
+        "ggml_type": 12,
+        "bytes": 2304,
+        "compression_x": 7.11,
+        "rmse": 0.007337,
+        "matmul_max_diff": 3.353e-8,
+        "roundtrip_us": 182.7
+      },
+      {
+        "name": "Q4_0",
+        "ggml_type": 2,
+        "bytes": 2304,
+        "compression_x": 7.11,
+        "rmse": 0.007733,
+        "matmul_max_diff": 2.98e-8,
+        "roundtrip_us": 111.5
+      }
+    ],
+    "pvec_kv_scaling": [
+      {
+        "seq_len": 64,
+        "total_ms": 0.113,
+        "us_per_tok": 1.77
+      },
+      {
+        "seq_len": 256,
+        "total_ms": 0.416,
+        "us_per_tok": 1.63
+      },
+      {
+        "seq_len": 1024,
+        "total_ms": 1.032,
+        "us_per_tok": 1.01
+      },
+      {
+        "seq_len": 4096,
+        "total_ms": 3.493,
+        "us_per_tok": 0.85
+      }
+    ],
+    "sdpa_scaling": [
+      {
+        "seq_len": 64,
+        "exact_ms": 0.31,
+        "window_ms": 0.181,
+        "speedup_x": 1.72
+      },
+      {
+        "seq_len": 256,
+        "exact_ms": 1.203,
+        "window_ms": 0.22,
+        "speedup_x": 5.46
+      },
+      {
+        "seq_len": 1024,
+        "exact_ms": 4.776,
+        "window_ms": 0.385,
+        "speedup_x": 12.4
+      },
+      {
+        "seq_len": 2048,
+        "exact_ms": 9.67,
+        "window_ms": 0.582,
+        "speedup_x": 16.62
+      }
+    ],
+    "topk_scaling": [
+      {
+        "k": 16,
+        "hist256_ms": 0.84,
+        "partial_select_ms": 0.22,
+        "winner": "partial-select",
+        "ratio_ps_over_hist": 0.26
+      },
+      {
+        "k": 64,
+        "hist256_ms": 0.46,
+        "partial_select_ms": 0.24,
+        "winner": "partial-select",
+        "ratio_ps_over_hist": 0.52
+      },
+      {
+        "k": 200,
+        "hist256_ms": 0.47,
+        "partial_select_ms": 0.29,
+        "winner": "partial-select",
+        "ratio_ps_over_hist": 0.62
+      },
+      {
+        "k": 1000,
+        "hist256_ms": 0.64,
+        "partial_select_ms": 0.56,
+        "winner": "partial-select",
+        "ratio_ps_over_hist": 0.87
+      }
+    ],
+    "spec_decode": {
+      "draft_k": 4,
+      "tokens": 32,
+      "total_ms": 96.02,
+      "drafted": 8,
+      "accepted": 5,
+      "steps": 27,
+      "exact_match": true
+    },
+    "tokenizer": {
+      "model": "HuggingFaceTB/SmolLM2-135M-Instruct",
+      "vocab": 49152,
+      "input_bytes": 10900,
+      "tokens": 2801,
+      "load_ms": 108.86,
+      "encode_ms": 0.916,
+      "encode_mb_s": 11.9,
+      "decode_ms": 0.093,
+      "decode_mtok_s": 29.96,
+      "roundtrip_ok": true
+    }
+  },
+  "native": {
+    "verification": {
+      "test_suites": 22,
+      "format_clean": true,
+      "lean_theorems": 56,
+      "lean_sorry": 0,
+      "hf_tokenizer_diff": "279/279 EXACT",
+      "rulite_nodes": 2247,
+      "rulite_edges": 8493,
+      "rulite_scc": 0,
+      "rulite_hotspots": 0,
+      "rulite_nested_loops": 0,
+      "asan_ubsan": "13/13 PASS (0 leaks)"
+    },
+    "metal_wave4": [
+      {
+        "mode": "FP16 Split-K (kv=64)",
+        "tok_s": 456.7,
+        "before_tok_s": 465.1,
+        "speedup": "0.98x",
+        "quality": "KL=3.6e-7, ΔPPL=+0.0057%, NIAH 5/5"
+      },
+      {
+        "mode": "FP16 Split-K (kv=1024)",
+        "tok_s": 409.8,
+        "before_tok_s": 184.8,
+        "speedup": "2.22x (2.52x @n=64)",
+        "quality": "KL=2.6e-7, ΔPPL=+0.0169%, 192/192 greedy, NIAH 5/5"
+      },
+      {
+        "mode": "FP16 Split-K (kv=2048)",
+        "tok_s": 387.4,
+        "before_tok_s": 104.7,
+        "speedup": "3.70x",
+        "quality": "Exact FP16 parity"
+      },
+      {
+        "mode": "Q8_0 (qm=3, 136.4 MB, kv=256)",
+        "tok_s": 538.8,
+        "before_tok_s": null,
+        "speedup": "1.88x smaller",
+        "quality": "KL=0.001744, ΔPPL=-0.8078%, NIAH 5/5"
+      },
+      {
+        "mode": "Q8_0 (qm=3, 136.4 MB, kv=1024)",
+        "tok_s": 456.1,
+        "before_tok_s": null,
+        "speedup": "—",
+        "quality": "97.27% top-1, 100% top-5"
+      },
+      {
+        "mode": "INT8 KV (FP16 wts, kv=1024)",
+        "tok_s": 401.8,
+        "before_tok_s": null,
+        "speedup": "2x smaller KV",
+        "quality": "KL=0.000624, ΔPPL=+0.0926%, 100% top-1, NIAH 5/5"
+      },
+      {
+        "mode": "Q4_0 (85.8 MB, decode_n)",
+        "tok_s": 718.3,
+        "before_tok_s": null,
+        "speedup": "3x smaller",
+        "quality": "Coherent \"Paris...\", NIAH 5/5"
+      },
+      {
+        "mode": "--sam-only FP16 (k=4, rep)",
+        "tok_s": 1050.9,
+        "before_tok_s": 475.5,
+        "speedup": "2.21x",
+        "quality": "0/64 mismatches (exact)"
+      },
+      {
+        "mode": "--sam-only Q8_0 (k=4, rep)",
+        "tok_s": 1042.3,
+        "before_tok_s": 547,
+        "speedup": "1.91x",
+        "quality": "0/64 mismatches (exact)"
+      }
+    ],
+    "cuda_t4_ladder": [
+      {
+        "model": "SmolLM2-135M",
+        "params": "135M",
+        "eager": 33.7,
+        "compile": 218.7,
+        "fp16": 516.2,
+        "q4": 746.1,
+        "q4_fwht": 777.8,
+        "tc_prefill_64_ms": 3.8,
+        "q8_tok_s": 620.8
+      },
+      {
+        "model": "SmolLM2-360M",
+        "params": "360M",
+        "eager": 31.7,
+        "compile": 152,
+        "fp16": 248.4,
+        "q4": 432.3,
+        "q4_fwht": 468.8,
+        "tc_prefill_64_ms": null,
+        "q8_tok_s": null
+      },
+      {
+        "model": "SmolLM2-1.7B",
+        "params": "1.7B",
+        "eager": 41.9,
+        "compile": 58.7,
+        "fp16": 70.4,
+        "q4": 115.6,
+        "q4_fwht": 119.9,
+        "tc_prefill_64_ms": null,
+        "q8_tok_s": null
+      },
+      {
+        "model": "Llama-3.2-3B",
+        "params": "3.2B",
+        "eager": 29.1,
+        "compile": 30.9,
+        "fp16": 37.4,
+        "q4": 59.3,
+        "q4_fwht": 68.9,
+        "tc_prefill_64_ms": null,
+        "q8_tok_s": null
+      }
+    ],
+    "cpu_comparison": {
+      "m1_max_synth_f32_tok_s": 11891,
+      "xeon_avx2_synth_f32_tok_s": 3638.5,
+      "xeon_avx2_synth_q8_tok_s": 1136.7,
+      "pvec_kv_4096_before_us": 8172,
+      "pvec_kv_4096_after_us": 539,
+      "pvec_quest_4096_before_us": 9365,
+      "pvec_quest_4096_after_us": 935
+    }
+  }
+}
