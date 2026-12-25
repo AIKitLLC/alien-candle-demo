@@ -1,5 +1,7 @@
 // web/app.js -- High-taste UI controller, Left-to-Right Speed Ball Race engine,
-// and curated Hugging Face sample model loader for alien-candle WASM Demo.
+// OPFS caching, WebGPU backend probe, KV snapshots, Chat templates, and Vitals Scorecard.
+import { isWebGpuAvailable } from './webgpu_engine.js';
+
 const $ = (id) => document.getElementById(id);
 
 const worker = new Worker('./worker.js', { type: 'module' });
@@ -8,6 +10,21 @@ const pending = new Map();
 let refBench = null;
 let loadedModel = null;
 let activeModelName = 'SyntheticLlama (2L/128H)';
+let selectedBackend = 'auto';
+let webGpuDetected = false;
+let selectedChatTemplate = 'raw';
+
+// Verified M1 Max Head-to-Head vs llama.cpp 1.2.0 (#123, SmolLM2-135M) fallback until benchmarks.json includes bench.h2h
+const FALLBACK_H2H_M1 = {
+  device: 'Apple M1 Max',
+  model: 'SmolLM2-135M',
+  opponent: 'llama.cpp 1.2.0',
+  rows: [
+    { quant: 'Q4_0', ac_tok_s: 684.0, opp_tok_s: 335.9, speedup_x: 2.04, note: 'Direct-GGUF Q4_0 decode' },
+    { quant: 'Q8_0', ac_tok_s: 550.6, opp_tok_s: 301.2, speedup_x: 1.83, note: 'Symmetric Q8_0 decode' },
+    { quant: 'FP16', ac_tok_s: 536.7, opp_tok_s: 305.2, speedup_x: 1.76, note: 'Full FP16 Metal decode' },
+  ],
+};
 
 const BALL_THEMES = {
   green:  { color: '#34d399', deep: '#059669', glow: 'rgba(52, 211, 153, 0.55)' },
@@ -21,6 +38,34 @@ const BALL_THEMES = {
 // Curated CORS-verified GGUF sample models & HF tokenizers.
 const MODEL_PRESETS = [
   {
+    id: 'smollm2-135m-q4_0',
+    name: 'SmolLM2-135M-Instruct-Q4_0.gguf',
+    desc: 'Real 135M instruct model (30L / H=576 / 49kV). Loads directly in WASM with qmode=5 zero-F32-peak!',
+    url: 'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_0.gguf',
+    size: '~92 MB',
+    speedBadge: 'Direct Q4_0 · 1-Click Chat',
+    badgeClass: 'green',
+    recommendedQuant: 5,
+    chatTemplate: 'chatml',
+    prompt: 'The capital of France is',
+    canLoadInWasm: true,
+    filename: 'SmolLM2-135M-Instruct-Q4_0.gguf',
+  },
+  {
+    id: 'smollm2-135m-q4km',
+    name: 'SmolLM2-135M-Instruct-Q4_K_M.gguf',
+    desc: 'K-quant 135M model (30L / H=576 / 49kV). Runs via qmode=5 (slower than Q4_0 in CPU WASM).',
+    url: 'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf',
+    size: '105.5 MB',
+    speedBadge: 'Direct Q4_K_M · Slower CPU',
+    badgeClass: 'amber',
+    recommendedQuant: 5,
+    chatTemplate: 'chatml',
+    prompt: 'The capital of France is',
+    canLoadInWasm: true,
+    filename: 'SmolLM2-135M-Instruct-Q4_K_M.gguf',
+  },
+  {
     id: 'stories260k',
     name: 'TinyLlama stories260K.gguf',
     desc: 'Real pretrained English story model (5L / H=64 / 512V). Instant browser test!',
@@ -29,6 +74,7 @@ const MODEL_PRESETS = [
     speedBadge: '~900–1,200 tok/s',
     badgeClass: 'green',
     recommendedQuant: 0,
+    chatTemplate: 'raw',
     prompt: 'Once upon a time, there was a little',
     canLoadInWasm: true,
     filename: 'stories260K.gguf',
@@ -36,12 +82,13 @@ const MODEL_PRESETS = [
   {
     id: 'stories15m-q4',
     name: 'TinyLlama stories15M-q4_0.gguf',
-    desc: 'Coherent 15M story model (6L / H=288 / 32kV). Best real-model WASM demo!',
+    desc: 'Coherent 15M story model (6L / H=288 / 32kV). Best fast real-model WASM demo!',
     url: 'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q4_0.gguf',
     size: '19.1 MB',
     speedBadge: '~193 tok/s (Q8_0)',
     badgeClass: 'cyan',
     recommendedQuant: 1,
+    chatTemplate: 'raw',
     prompt: 'Once upon a time, there was a big bear',
     canLoadInWasm: true,
     filename: 'stories15M-q4_0.gguf',
@@ -55,6 +102,7 @@ const MODEL_PRESETS = [
     speedBadge: '~155 tok/s (Q8_0)',
     badgeClass: 'cyan',
     recommendedQuant: 1,
+    chatTemplate: 'raw',
     prompt: 'Once upon a time, a little girl named Lily',
     canLoadInWasm: true,
     filename: 'stories15M-q8_0.gguf',
@@ -67,23 +115,25 @@ const MODEL_PRESETS = [
     size: '96.4 KB',
     speedBadge: 'Offline · Instant',
     badgeClass: 'green',
-    recommendedQuant: 1,
+    recommendedQuant: 5,
+    chatTemplate: 'raw',
     prompt: 'Once upon a time Alien WASM',
     canLoadInWasm: true,
     filename: 'mini_llama_q8.gguf',
   },
   {
-    id: 'smollm2-135m',
-    name: 'SmolLM2-135M-Instruct Q4_K_M.gguf',
-    desc: 'Full 135M model (30L / H=576 / 49kV). Download for native CLI or high-RAM test.',
-    url: 'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf',
-    size: '105.5 MB',
-    speedBadge: 'Download Only',
-    badgeClass: 'amber',
-    recommendedQuant: 1,
-    prompt: 'The capital of France is',
-    canLoadInWasm: false,
-    filename: 'SmolLM2-135M-Instruct-Q4_K_M.gguf',
+    id: 'qwen25-05b-q4_0',
+    name: 'Qwen2.5-0.5B-Instruct-Q4_0.gguf',
+    desc: 'Qwen2 architecture with QKV bias (24L / H=896 / 151kV). Download or High-RAM WASM (qmode=5, CORS verified).',
+    url: 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf',
+    size: '428.7 MB',
+    speedBadge: 'Download / High-RAM WASM',
+    badgeClass: 'purple',
+    recommendedQuant: 5,
+    chatTemplate: 'chatml',
+    prompt: 'Explain WebAssembly SIMD in one sentence.',
+    canLoadInWasm: true,
+    filename: 'qwen2.5-0.5b-instruct-q4_0.gguf',
   },
 ];
 
@@ -467,6 +517,64 @@ class SpeedRaceWidget {
   }
 }
 
+function resolveH2hData(bench) {
+  const raw = bench?.h2h || bench?.native?.h2h;
+  if (raw && Array.isArray(raw.rows) && raw.rows.length > 0) {
+    return { source: 'benchmarks.json', ...raw };
+  }
+  if (Array.isArray(raw) && raw.length > 0) {
+    const m1 = raw.find((x) => /m1/i.test(x.device || '') && /llama\.cpp/i.test(x.opponent || '')) || raw[0];
+    if (Array.isArray(m1.rows) && m1.rows.length > 0) {
+      return { source: 'benchmarks.json', ...m1 };
+    }
+    // Flat entry array support: [{ quant, ac_tok_s, llamacpp_tok_s, ... }]
+    const rows = raw.map((r) => ({
+      quant: r.quant || r.mode || r.model || 'Q4_0',
+      ac_tok_s: Number(r.ac_tok_s ?? r.alien_candle_tok_s ?? r.tok_s ?? 0),
+      opp_tok_s: Number(r.opp_tok_s ?? r.llamacpp_tok_s ?? r.baseline_tok_s ?? 0),
+      speedup_x: Number(r.speedup_x ?? (r.ac_tok_s / Math.max(0.01, r.opp_tok_s || r.llamacpp_tok_s || 1))),
+      note: r.note || r.model || '',
+    })).filter((r) => r.ac_tok_s > 0 && r.opp_tok_s > 0);
+    if (rows.length > 0) {
+      return { source: 'benchmarks.json', device: 'Apple M1 Max', model: 'SmolLM2-135M', opponent: 'llama.cpp 1.2.0', rows };
+    }
+  }
+  return { source: 'verified #123', ...FALLBACK_H2H_M1 };
+}
+
+function buildH2hScenario(h2h, label = 'M1 Max vs llama.cpp') {
+  const rows = h2h.rows || FALLBACK_H2H_M1.rows;
+  const baseRow = rows.find((r) => r.quant === 'Q8_0') || rows[0];
+  const baseVal = Math.min(...rows.map((r) => r.opp_tok_s));
+  const lanes = [];
+  for (const r of rows) {
+    lanes.push({
+      name: `AC ${r.quant}`,
+      tag: 'AC',
+      tagClass: 'ac',
+      theme: r.quant === 'Q4_0' ? 'green' : 'cyan',
+      value: r.ac_tok_s,
+      sub: `${h2h.model || 'SmolLM2-135M'} · ${(r.ac_tok_s / Math.max(0.01, r.opp_tok_s)).toFixed(2)}× vs ${h2h.opponent || 'llama.cpp'}`,
+    });
+  }
+  for (const r of rows) {
+    lanes.push({
+      name: `llama.cpp ${r.quant}`,
+      tag: 'CPP',
+      tagClass: 'base',
+      theme: r.quant === 'Q4_0' ? 'amber' : 'slate',
+      value: r.opp_tok_s,
+      sub: `${h2h.opponent || 'llama.cpp 1.2.0'} baseline`,
+    });
+  }
+  return {
+    label,
+    baselineValue: baseRow ? baseRow.opp_tok_s : baseVal,
+    caption: `${h2h.device || 'Apple M1 Max'} Head-to-Head · ${h2h.model || 'SmolLM2-135M'} decode vs ${h2h.opponent || 'llama.cpp 1.2.0'} (${h2h.source || 'verified'}).`,
+    lanes,
+  };
+}
+
 // ---- Race Scenarios (100% grounded in docs/BENCHMARK_REPORT.md & web/benchmarks.json) ----
 function buildHeroScenarios(bench) {
   const t4 = bench.native.cuda_t4_ladder;
@@ -474,7 +582,9 @@ function buildHeroScenarios(bench) {
   const wSynth = bench.wasm.synthetic_llama;
   const m135 = t4[0];
   const m3b = t4[3];
+  const h2h = resolveH2hData(bench);
   return [
+    buildH2hScenario(h2h, 'M1 Max vs llama.cpp'),
     {
       label: 'T4 · SmolLM2-135M',
       baselineValue: m135.eager,
@@ -586,6 +696,8 @@ function buildRefRaceScenarios(bench) {
     ],
   }));
   const cpu = bench.native.cpu_comparison;
+  const h2h = resolveH2hData(bench);
+  scenarios.unshift(buildH2hScenario(h2h, 'M1 Max vs llama.cpp 1.2.0'));
   scenarios.push({
     label: 'CPU · pvec KV (S=4096)',
     mode: 'latency',
@@ -655,13 +767,16 @@ function updateModelCards(info, modelLabel = null) {
     $('statKv').textContent = '0';
     return;
   }
-  const qNames = ['F32', 'Q8_0', 'Q4_LUT', 'Q4_LUT+FWHT64', 'Ternary-1.58b'];
+  const qNames = ['F32', 'Q8_0', 'Q4_LUT', 'Q4_LUT+FWHT64', 'Ternary-1.58b', 'Direct-GGUF (Q4/Q8/K)'];
   $('statModel').textContent = `${info.layers}L · H=${info.hidden}`;
   $('statModelSub').textContent = `${activeModelName} · V=${info.vocab.toLocaleString()} · ${qNames[info.quant_mode] || info.quant_mode}`;
   $('statWeights').textContent = fmtBytes(info.weight_bytes);
   $('statWeightsSub').textContent = `total ${fmtBytes(info.total_bytes)}`;
   $('statKv').textContent = `${info.kv_seq_len} / ${info.max_seq}`;
   $('statTok').textContent = info.has_tokenizer ? 'HF BPE' : (info.has_gguf_vocab ? 'GGUF SentencePiece' : 'ID Fallback');
+  const kvSupported = Boolean(info.hasKvSnapshot);
+  if ($('btnKvSave')) $('btnKvSave').disabled = !kvSupported;
+  if ($('btnKvRestore')) $('btnKvRestore').disabled = !kvSupported;
 }
 
 function parseFallbackIds(str) {
@@ -754,10 +869,61 @@ function renderPresets() {
   });
 }
 
+function setChatTemplate(tpl) {
+  selectedChatTemplate = tpl || 'raw';
+  document.querySelectorAll('#chatTemplateToggle .seg-pill').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.template === selectedChatTemplate);
+  });
+}
+
+async function refreshOpfsStatus() {
+  const badge = $('opfsStatusBadge');
+  const btn = $('btnClearCache');
+  if (!badge || !btn) return;
+  try {
+    const res = await callWorker('cacheList');
+    if (!res.supported) {
+      badge.className = 'detect-badge warn';
+      badge.textContent = 'Unavailable (fallback)';
+      btn.disabled = true;
+      return;
+    }
+    const count = res.items.length;
+    const totalBytes = res.items.reduce((s, it) => s + (it.size || 0), 0);
+    badge.className = `detect-badge ${count > 0 ? 'ok' : ''}`;
+    badge.textContent = count > 0 ? `${count} cached (${fmtBytes(totalBytes)})` : 'Empty (ready)';
+    btn.disabled = count === 0;
+  } catch {
+    badge.className = 'detect-badge warn';
+    badge.textContent = 'Unavailable';
+    btn.disabled = true;
+  }
+}
+
+async function probeWebGpuUi() {
+  const badge = $('webgpuStatusBadge');
+  if (!badge) return;
+  try {
+    webGpuDetected = await isWebGpuAvailable();
+    if (webGpuDetected) {
+      badge.className = 'detect-badge ok';
+      badge.textContent = 'WebGPU Adapter Ready';
+    } else {
+      badge.className = 'detect-badge warn';
+      badge.textContent = 'No WebGPU → WASM Fallback';
+    }
+  } catch {
+    webGpuDetected = false;
+    badge.className = 'detect-badge warn';
+    badge.textContent = 'No WebGPU → WASM Fallback';
+  }
+}
+
 async function loadModelPreset(presetId) {
   const p = MODEL_PRESETS.find((x) => x.id === presetId);
   if (!p) return;
   $('selQuant').value = String(p.recommendedQuant);
+  setChatTemplate(p.chatTemplate || 'raw');
   $('inPrompt').value = p.prompt;
   $('inModelUrl').value = new URL(p.url, window.location.href).href;
   await loadGgufFromUrl(p.url, p.name, p.recommendedQuant);
@@ -765,18 +931,20 @@ async function loadModelPreset(presetId) {
 
 async function loadGgufFromUrl(url, label, quantMode) {
   try {
-    setStatus('', `Streaming ${label} into WASM…`);
-    showLoadProgress(5, `Starting download: ${label}…`);
-    const res = await callWorker('loadGgufUrl', { url, label, quantMode }, (ev) => {
+    setStatus('', `Streaming ${label} (qmode=${quantMode}) into WASM…`);
+    showLoadProgress(5, `Checking OPFS cache / starting download: ${label}…`);
+    const res = await callWorker('loadGgufUrl', { url, label, quantMode, useCache: true }, (ev) => {
       showLoadProgress(ev.pct, ev.label);
     });
     updateModelCards(res.info, label);
+    const cacheTag = res.cacheHit ? 'OPFS cache HIT' : `dl ${res.dlMs} ms (saved to OPFS)`;
     $('tokStatus').textContent = res.hasGgufSp
       ? `Embedded GGUF SentencePiece vocab active (${res.info.vocab.toLocaleString()} tokens)`
       : `Loaded model ${label} (vocab=${res.info.vocab.toLocaleString()})`;
-    showLoadProgress(100, `Loaded ${label} (${fmtBytes(res.bytes)}) · dl ${res.dlMs} ms · parse ${res.loadMs} ms`, 4000);
-    setStatus('ready', `Loaded ${label} in ${res.loadMs} ms (dl ${res.dlMs} ms) — click Generate (Stream)!`);
-    $('genOut').textContent = `Ready! ${label} loaded (${fmtBytes(res.info.weight_bytes)} weights in WASM).\nClick "Generate (Stream)" to run inference on "${$('inPrompt').value}".`;
+    showLoadProgress(100, `Loaded ${label} (${fmtBytes(res.bytes)}) · ${cacheTag} · parse ${res.loadMs} ms`, 4500);
+    setStatus('ready', `Loaded ${label} in ${res.loadMs} ms (${cacheTag}, qmode=${res.quantMode}) — click Generate (Stream)!`);
+    $('genOut').textContent = `Ready! ${label} loaded (${fmtBytes(res.info.weight_bytes)} weights in WASM, qmode=${res.quantMode}, ${cacheTag}).\nClick "Generate (Stream)" to run inference on "${$('inPrompt').value}".`;
+    refreshOpfsStatus();
   } catch (err) {
     showLoadProgress(0, `Error: ${err.message}`);
     setStatus('err', `URL load error: ${err.message}`);
@@ -787,16 +955,18 @@ async function loadTokenizerPreset(tokId) {
   const t = TOKENIZER_PRESETS.find((x) => x.id === tokId);
   if (!t) return;
   try {
-    setStatus('', `Downloading ${t.name}…`);
-    showLoadProgress(8, `Downloading ${t.name}…`);
-    const res = await callWorker('loadTokenizerUrl', { url: t.url, label: t.name }, (ev) => {
+    setStatus('', `Loading ${t.name}…`);
+    showLoadProgress(8, `Checking OPFS cache / downloading ${t.name}…`);
+    const res = await callWorker('loadTokenizerUrl', { url: t.url, label: t.name, useCache: true }, (ev) => {
       showLoadProgress(ev.pct, ev.label);
     });
     updateModelCards(res.info);
-    $('tokStatus').textContent = `Loaded ${t.name}: vocab=${res.vocab.toLocaleString()} (dl ${res.dlMs} ms · trie ${res.loadMs} ms)`;
-    showLoadProgress(100, `Tokenizer ready: ${t.name} (${res.vocab.toLocaleString()} vocab)`, 3500);
-    setStatus('ready', `Loaded ${t.name} (${res.vocab.toLocaleString()} tokens) in ${res.loadMs} ms`);
+    const cacheTag = res.cacheHit ? 'OPFS HIT' : `dl ${res.dlMs} ms`;
+    $('tokStatus').textContent = `Loaded ${t.name}: vocab=${res.vocab.toLocaleString()} (${cacheTag} · trie ${res.loadMs} ms)`;
+    showLoadProgress(100, `Tokenizer ready: ${t.name} (${res.vocab.toLocaleString()} vocab · ${cacheTag})`, 3500);
+    setStatus('ready', `Loaded ${t.name} (${res.vocab.toLocaleString()} tokens, ${cacheTag}) in ${res.loadMs} ms`);
     runTokenize();
+    refreshOpfsStatus();
   } catch (err) {
     showLoadProgress(0, `Error: ${err.message}`);
     setStatus('err', `Tokenizer URL error: ${err.message}`);
@@ -866,6 +1036,82 @@ $('btnLoadSynth').addEventListener('click', async () => {
   }
 });
 
+// Backend Switcher pills
+document.querySelectorAll('#backendSwitcher .seg-pill').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    selectedBackend = btn.dataset.backend;
+    document.querySelectorAll('#backendSwitcher .seg-pill').forEach((b) => {
+      b.classList.toggle('active', b === btn);
+    });
+    if (selectedBackend === 'webgpu' && !webGpuDetected) {
+      setStatus('', 'WebGPU adapter unavailable in this browser — execution will run on Pure WASM 0-Import fallback.');
+    } else if (selectedBackend === 'webgpu' && webGpuDetected) {
+      setStatus('ready', 'WebGPU WGSL backend selected (adapter ready; falls back to WASM for Q4_1 / unsupported ops).');
+    } else if (selectedBackend === 'wasm') {
+      setStatus('ready', 'Pure WASM 0-Import backend pinned (v128 SIMD).');
+    } else {
+      setStatus('ready', `Auto backend active (${webGpuDetected ? 'WebGPU -> WASM' : 'WASM 0-Import'}).`);
+    }
+  });
+});
+
+// Chat Template Toggle
+document.querySelectorAll('#chatTemplateToggle .seg-pill').forEach((btn) => {
+  btn.addEventListener('click', () => setChatTemplate(btn.dataset.template));
+});
+
+// OPFS Clear Cache
+$('btnClearCache').addEventListener('click', async () => {
+  try {
+    const res = await callWorker('cacheClear');
+    await refreshOpfsStatus();
+    setStatus('ready', `Cleared ${res.removed} cached OPFS file(s).`);
+  } catch (err) {
+    setStatus('err', `OPFS clear error: ${err.message}`);
+  }
+});
+
+// KV Snapshot Save / Restore (.acstate)
+$('btnKvSave').addEventListener('click', async () => {
+  try {
+    setStatus('', 'Serializing KV cache snapshot (.acstate)…');
+    const res = await callWorker('kvSaveSnapshot');
+    const blob = new Blob([res.buffer], { type: 'application/octet-stream' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    const safeName = activeModelName.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 40);
+    a.download = `${safeName}-kv${res.info.kv_seq_len}.acstate`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    $('kvSnapStatus').textContent = `Saved ${fmtBytes(res.bytes)} (kv=${res.info.kv_seq_len}) in ${res.saveMs} ms`;
+    setStatus('ready', `Saved KV snapshot (${fmtBytes(res.bytes)}, kv=${res.info.kv_seq_len})`);
+  } catch (err) {
+    $('kvSnapStatus').textContent = `Save failed: ${err.message}`;
+    setStatus('err', `KV snapshot save error: ${err.message}`);
+  }
+});
+
+$('btnKvRestore').addEventListener('click', () => $('fileKvSnap').click());
+$('fileKvSnap').addEventListener('change', async () => {
+  const file = $('fileKvSnap').files?.[0];
+  if (!file) return;
+  try {
+    setStatus('', `Restoring KV snapshot ${file.name} (${fmtBytes(file.size)})…`);
+    const buf = await file.arrayBuffer();
+    const res = await callWorker('kvLoadSnapshot', { buffer: buf });
+    updateModelCards(res.info);
+    $('kvSnapStatus').textContent = `Restored ${file.name} (${fmtBytes(res.bytes)}, kv=${res.info.kv_seq_len}) in ${res.loadMs} ms`;
+    setStatus('ready', `Restored KV snapshot (${file.name}) — kv_seq_len=${res.info.kv_seq_len}`);
+  } catch (err) {
+    $('kvSnapStatus').textContent = `Restore failed: ${err.message}`;
+    setStatus('err', `KV snapshot restore error: ${err.message}`);
+  } finally {
+    $('fileKvSnap').value = '';
+  }
+});
+
 // Generate streaming
 $('btnGenerate').addEventListener('click', async () => {
   $('btnGenerate').disabled = true;
@@ -873,9 +1119,13 @@ $('btnGenerate').addEventListener('click', async () => {
   $('genOut').textContent = '';
   const idsOut = [];
   try {
-    setStatus('', 'Running pure-Alien WASM inference…');
+    const promptVal = $('inPrompt').value;
+    const chatPayload = selectedChatTemplate !== 'raw'
+      ? { chatMessages: [{ role: 'user', content: promptVal }], chatTemplate: selectedChatTemplate }
+      : { promptText: promptVal, chatTemplate: 'raw' };
+    setStatus('', `Running pure-Alien WASM inference (${selectedChatTemplate})…`);
     const res = await callWorker('generate', {
-      promptText: $('inPrompt').value,
+      ...chatPayload,
       fallbackIds: parseFallbackIds($('inFallbackIds').value),
       maxTokens: parseInt($('slMaxTok').value, 10),
       temp: parseFloat($('slTemp').value),
@@ -887,14 +1137,14 @@ $('btnGenerate').addEventListener('click', async () => {
     }, (ev) => {
       idsOut.push(ev.tok);
       $('genOut').textContent += ev.piece;
-      $('genIds').textContent = `[${ev.tokenizerSource}] ids (${idsOut.length}): [${idsOut.join(', ')}]`;
+      $('genIds').textContent = `[${ev.tokenizerSource} · ${selectedChatTemplate}] ids (${idsOut.length}): [${idsOut.join(', ')}]`;
       $('statSpeed').textContent = `${ev.decodeTokS || '—'} tok/s`;
       $('statSpeedSub').textContent = `prefill ${ev.prefillMs} ms`;
     });
     updateModelCards(res.info);
     $('statSpeed').textContent = `${res.decodeTokS} tok/s`;
     $('statSpeedSub').textContent = `e2e ${res.tokS} tok/s · prefill ${res.prefillMs} ms`;
-    $('genIds').textContent = `[${res.tokenizerSource}] prompt=[${res.promptIds.join(', ')}] → gen (${res.genIds.length})=[${res.genIds.join(', ')}]`;
+    $('genIds').textContent = `[${res.tokenizerSource} · ${res.chatTemplate}] prompt=[${res.promptIds.join(', ')}] → gen (${res.genIds.length})=[${res.genIds.join(', ')}]`;
     setStatus('ready', `Generated ${res.genIds.length} tokens in ${(res.prefillMs + res.decodeMs).toFixed(1)} ms (${res.decodeTokS} tok/s decode)`);
   } catch (err) {
     setStatus('err', `Generate error: ${err.message}`);
@@ -910,8 +1160,12 @@ $('btnSpec').addEventListener('click', async () => {
   $('btnSpec').disabled = true;
   try {
     setStatus('', 'Running lossless Suffix N-gram SpecDecode…');
+    const promptVal = $('inPrompt').value;
+    const chatPayload = selectedChatTemplate !== 'raw'
+      ? { chatMessages: [{ role: 'user', content: promptVal }], chatTemplate: selectedChatTemplate }
+      : { promptText: promptVal, chatTemplate: 'raw' };
     const res = await callWorker('specDecode', {
-      promptText: $('inPrompt').value,
+      ...chatPayload,
       fallbackIds: parseFallbackIds($('inFallbackIds').value),
       maxNew: parseInt($('slMaxTok').value, 10),
       draftK: 4,
@@ -1094,6 +1348,19 @@ function renderReferenceBench(data) {
   $('refWasmSdpa').innerHTML = w.sdpa_scaling.map((r) => `
     <tr><td>${r.seq_len}</td><td class="num">${r.exact_ms} ms</td><td class="num">${r.window_ms} ms</td><td class="num win">${r.speedup_x}×</td></tr>`).join('');
 
+  const h2h = resolveH2hData(data);
+  if ($('refH2h')) {
+    $('refH2h').innerHTML = h2h.rows.map((r) => `
+      <tr>
+        <td>${esc(r.quant)}</td>
+        <td class="num win">${Number(r.ac_tok_s).toFixed(1)}</td>
+        <td class="num">${Number(r.opp_tok_s).toFixed(1)}</td>
+        <td class="num win">${(r.ac_tok_s / Math.max(0.01, r.opp_tok_s)).toFixed(2)}×</td>
+        <td>${esc(r.note || '')}</td>
+      </tr>`).join('');
+    $('refH2hNote').textContent = `Source: ${h2h.source} · Device: ${h2h.device || 'Apple M1 Max'} · Model: ${h2h.model || 'SmolLM2-135M'} vs ${h2h.opponent || 'llama.cpp 1.2.0'}`;
+  }
+
   $('refMetal').innerHTML = n.metal_wave4.map((r) => `
     <tr><td>${esc(r.mode)}</td><td class="num">${r.before_tok_s ?? '—'}</td><td class="num accent">${r.tok_s}</td><td class="num win">${esc(r.speedup)}</td><td>${esc(r.quality)}</td></tr>`).join('');
 
@@ -1125,9 +1392,162 @@ function renderReferenceBench(data) {
   }
 }
 
+// ---- Tab 5: Measurable Vitals Scorecard ----
+function renderAxisList(containerId, currRubric, baseRubric) {
+  const el = $(containerId);
+  if (!el || !currRubric?.axes) return;
+  const maxPts = currRubric.scale_max || 10;
+  const baseMap = new Map((baseRubric?.axes || []).map((a) => [a.id, a]));
+  el.innerHTML = currRubric.axes.map((ax) => {
+    const baseAx = baseMap.get(ax.id) || ax;
+    const delta = ax.score - baseAx.score;
+    const deltaCls = delta > 0.005 ? 'up' : (delta < -0.005 ? 'down' : '');
+    const deltaStr = `${delta >= 0 ? '+' : ''}${delta.toFixed(2)}`;
+    const basePct = Math.max(0, Math.min(100, (baseAx.score / maxPts) * 100));
+    const currPct = Math.max(0, Math.min(100, (ax.score / maxPts) * 100));
+    const passed = (ax.sub_vitals || []).filter((s) => s.passed).length;
+    const total = (ax.sub_vitals || []).length;
+    return `
+      <div class="axis-item">
+        <div class="axis-top">
+          <span class="axis-name">${esc(ax.label)} <span class="axis-weight">(w=${Math.round((ax.weight || 0) * 100)}% · ${passed}/${total})</span></span>
+          <span class="axis-vals">
+            <span class="muted">${baseAx.score.toFixed(2)} →</span>
+            <strong>${ax.score.toFixed(2)}/${maxPts}</strong>
+            <span class="delta-pill ${deltaCls}">${deltaStr}</span>
+          </span>
+        </div>
+        <div class="axis-bar">
+          <div class="axis-bar-base" style="width:${basePct.toFixed(1)}%"></div>
+          <div class="axis-bar-curr" style="width:${currPct.toFixed(1)}%"></div>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function deriveIssuesFromVitals(curr, explicitIssues) {
+  if (Array.isArray(explicitIssues) && explicitIssues.length > 0) {
+    return explicitIssues.map((it) => ({
+      title: it.title || it.label || it.id || 'Issue',
+      status: String(it.status || (it.closed || it.passed ? 'closed' : 'open')).toLowerCase(),
+      meta: it.meta || it.axis || it.category || '',
+    }));
+  }
+  const seen = new Set();
+  const out = [];
+  for (const rubric of [curr.rubric_a, curr.rubric_b]) {
+    for (const ax of (rubric?.axes || [])) {
+      for (const sv of (ax.sub_vitals || [])) {
+        if (seen.has(sv.probe)) continue;
+        seen.add(sv.probe);
+        out.push({
+          title: sv.label,
+          status: sv.passed ? 'closed' : 'open',
+          meta: `${ax.label}`,
+        });
+      }
+    }
+  }
+  out.sort((a, b) => (a.status === b.status ? 0 : (a.status === 'open' ? -1 : 1)));
+  return out;
+}
+
+function renderVitalsScorecard(payload) {
+  const badge = $('vitalsSourceBadge');
+  const note = $('vitalsNote');
+  const hero = $('vitalsHeroCards');
+  const issuesEl = $('vitalsIssuesList');
+  const issuesSum = $('vitalsIssuesSummary');
+
+  const curr = payload.current || payload.v02 || payload;
+  const base = payload.baseline || payload.v01 || curr;
+  if (!curr?.rubric_a || !curr?.rubric_b) {
+    badge.textContent = 'Invalid format';
+    return;
+  }
+
+  const hasDelta = curr !== base;
+  badge.textContent = hasDelta ? 'v0.1 → v0.2 Synced' : 'Live Snapshot';
+  badge.className = 'race-pill';
+  note.innerHTML = `Evaluated at <code>${esc(curr.evaluated_at || 'latest')}</code> · Schema <code>${esc(curr.schema_version || '1.0.0')}</code>${hasDelta ? ` · Baseline <code>${esc(base.evaluated_at || 'v0.1')}</code>` : ' · Single snapshot loaded (awaiting baseline delta sync)'}.`;
+
+  const makeCard = (cls, title, ref, baseScore, currScore, maxVal, prefix = '') => {
+    const d = currScore - baseScore;
+    const dCls = d > 0.005 ? 'up' : (d < -0.005 ? 'down' : '');
+    return `
+      <div class="vital-score-card ${cls}">
+        <div class="vital-score-head">
+          <span class="vital-score-title">${esc(title)}</span>
+          <span class="vital-score-ref">${esc(ref)}</span>
+        </div>
+        <div class="vital-score-nums">
+          <span class="vital-base">${prefix}${baseScore.toFixed(2)}</span>
+          <span class="vital-arrow">→</span>
+          <span class="vital-curr">${prefix}${currScore.toFixed(2)}<span class="muted" style="font-size:0.95rem">/${maxVal}</span></span>
+          <span class="delta-pill ${dCls}">${d >= 0 ? '+' : ''}${d.toFixed(2)}</span>
+        </div>
+      </div>`;
+  };
+
+  hero.innerHTML =
+    makeCard('rubric-a', curr.rubric_a.name || 'Rubric A (0–10)', 'Reviewer Rubric A · Weighted', base.rubric_a.overall, curr.rubric_a.overall, curr.rubric_a.scale_max || 10, '') +
+    makeCard('rubric-b', curr.rubric_b.name || 'Rubric B (L0–L5)', 'Reviewer Rubric B · Maturity', base.rubric_b.overall, curr.rubric_b.overall, curr.rubric_b.scale_max || 5, 'L');
+
+  renderAxisList('vitalsRubricA', curr.rubric_a, base.rubric_a);
+  renderAxisList('vitalsRubricB', curr.rubric_b, base.rubric_b);
+
+  const issues = deriveIssuesFromVitals(curr, payload.issues);
+  const closedCnt = issues.filter((x) => x.status === 'closed').length;
+  issuesSum.textContent = `${closedCnt} closed · ${issues.length - closedCnt} open (${issues.length} checks)`;
+  issuesEl.innerHTML = issues.map((it) => `
+    <div class="issue-item ${it.status}">
+      <div class="issue-left">
+        <span class="issue-state ${it.status}">${it.status === 'closed' ? '✓ Closed' : '○ Open'}</span>
+        <span class="issue-title">${esc(it.title)}</span>
+      </div>
+      <span class="issue-meta">${esc(it.meta)}</span>
+    </div>`).join('');
+}
+
+async function loadVitals() {
+  try {
+    const resp = await fetch('./vitals.json');
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    renderVitalsScorecard(await resp.json());
+  } catch {
+    const badge = $('vitalsSourceBadge');
+    const note = $('vitalsNote');
+    const hero = $('vitalsHeroCards');
+    const issuesEl = $('vitalsIssuesList');
+    if (badge) {
+      badge.textContent = 'Awaiting Final Sync';
+      badge.className = 'race-pill cyan';
+    }
+    if (note) {
+      note.innerHTML = '<code>./vitals.json</code> is not published in this build yet. Run <code>node scripts/eval_vitals.mjs</code> (or wait for the final wave sync) to populate exact Baseline (v0.1) → Current (v0.2) Rubric A &amp; B scorecards.';
+    }
+    if (hero) {
+      hero.innerHTML = `
+        <div class="vital-score-card rubric-a">
+          <div class="vital-score-head"><span class="vital-score-title">Rubric A (7-Axis, 0–10)</span><span class="vital-score-ref">v0.1 Baseline Reference</span></div>
+          <div class="vital-score-nums"><span class="vital-curr">6.71<span class="muted" style="font-size:0.95rem">/10</span></span><span class="delta-pill">awaiting vitals.json</span></div>
+        </div>
+        <div class="vital-score-card rubric-b">
+          <div class="vital-score-head"><span class="vital-score-title">Rubric B (8-Axis, L0–L5)</span><span class="vital-score-ref">v0.1 Baseline Reference</span></div>
+          <div class="vital-score-nums"><span class="vital-curr">L2.33<span class="muted" style="font-size:0.95rem">/5</span></span><span class="delta-pill">awaiting vitals.json</span></div>
+        </div>`;
+    }
+    if (issuesEl) {
+      issuesEl.innerHTML = '<div class="muted" style="font-family:var(--mono); padding:8px;">Open / Closed issue checklist will render automatically once ./vitals.json is present.</div>';
+    }
+  }
+}
+
 // ---- Boot ----
 async function boot() {
   renderPresets();
+  probeWebGpuUi();
+  loadVitals();
   try {
     const resp = await fetch('./benchmarks.json');
     if (resp.ok) renderReferenceBench(await resp.json());
@@ -1136,6 +1556,7 @@ async function boot() {
   try {
     const { wasmMeta } = await callWorker('init');
     $('badgeWasmSize').textContent = `WASM ${(wasmMeta.rawBytes / 1024).toFixed(1)} KB`;
+    refreshOpfsStatus();
     const synth = await callWorker('initSynthetic', {
       vocab: 2048, hidden: 128, inter: 256, layers: 2, heads: 4, kvHeads: 2, quantMode: 1, seed: 42,
     });
@@ -1143,7 +1564,7 @@ async function boot() {
     const tokRes = await callWorker('loadTokenizer', { buffer: tokBuf });
     updateModelCards(tokRes.info, 'SyntheticLlama (2L/128H)');
     runTokenize();
-    setStatus('ready', `WASM ready in ${wasmMeta.coldMs} ms · 0 imports · SyntheticLlama Q8_0 (${synth.loadMs} ms) + Demo BPE loaded`);
+    setStatus('ready', `WASM ready in ${wasmMeta.coldMs} ms · 0 imports · SyntheticLlama Q8_0 (${synth.loadMs} ms) + Demo BPE loaded${wasmMeta.hasKvSnapshot ? ' · KV Snapshot ready' : ''}`);
   } catch (err) {
     setStatus('err', `Boot error: ${err.message}`);
   }

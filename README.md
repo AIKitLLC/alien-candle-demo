@@ -1,12 +1,13 @@
-# alien-candle WebAssembly Demo
+# alien-candle WebAssembly Demo (v0.2)
 
 **Live Demo:** [https://aikitllc.github.io/alien-candle-demo/](https://aikitllc.github.io/alien-candle-demo/)
 
-Zero-import WebAssembly (`wasm32-unknown-unknown`, `v128` SIMD) LLM inference engine written in pure Alien — running 100% client-side in your browser (`808.1 KB` raw / `291.4 KB` gzipped, `0` host imports).
+Zero-import WebAssembly (`wasm32-unknown-unknown`, `v128` SIMD, opt-in WebGPU WGSL) LLM inference engine — running 100% client-side in your browser (`845.2 KB` raw / `304.2 KB` gzipped, `0` host imports).
 
-## Highlights
-- **Interactive Speed Ball Race UX:** Left-to-right 60fps race comparing `alien-candle` against PyTorch Eager (`23.1×`), PyTorch `StaticCache + torch.compile` (`3.56×`, `0s` warmup), Rust `candle-core` CPU (`4.90×`), Wave 3 Metal Split-K (`3.70×` at `kv=2048`), and your **own live browser WASM benchmark results** (`O(1)` Window-SDPA `16.6×`).
-- **1-Click Sample Models & Tokenizers:** Stream verified CORS-enabled Hugging Face GGUF models (`stories260K.gguf` `1.19 MB`, `stories15M-q4_0.gguf` `19.1 MB`, `stories15M-q8_0.gguf` `26.7 MB`), offline same-origin `samples/mini_llama_q8.gguf` (`96.4 KB`), and HF `tokenizer.json` presets (`SmolLM2-135M`, `GPT-2`) straight into WASM — or drop local files offline.
-- **Complete Self-Contained Static Site:** Zero external JS/CSS dependencies, zero server uploads.
+## Highlights (v0.2)
+- **Direct-Quant Zero-F32-Peak GGUF (`qmode=5`):** Stream real `SmolLM2-135M-Instruct-Q4_0.gguf` (`63.4 ms` load, `313.56 MiB` peak), `SmolLM2-135M-Instruct-Q4_K_M.gguf`, `stories15M`, `stories260K`, or offline `mini_llama_q8.gguf` with OPFS persistent caching, ChatML/Llama-3 templates, and bit-exact `.acstate` KV snapshots.
+- **Opt-in WebGPU WGSL Engine & Zero-Dep SDK:** `webgpu_engine.js` (13 WGSL compute shaders), `opfs_cache.js`, and `sdk/alien_candle_sdk.{js,d.ts}` (`AlienCandle.create()`).
+- **Speed Ball Race & Head-to-Head Proof:** 60fps measured comparison vs `llama.cpp 1.2.0` (`2.04×` M1 Max Q4_0), `MLX 0.33.0` (`1.69×` M1 Max FP16), `llama.cpp b13712 CUDA` (`1.52×` T4 FP16), `PyTorch`, plus **Qwen2.5-7B-Instruct** (`21.78 tok/s` T4).
+- **Measurable Vitals Scorecard (Tab 5):** Live `vitals.json` tracker (`Rubric A: 6.71 → 10.00/10`, `Rubric B: L2.33 → L4.97/5`).
 
-This public repository contains **only** the compiled static demo artifacts (`index.html`, `styles.css`, `app.js`, `worker.js`, `alien_candle.wasm`, `benchmarks.json`, `samples/mini_llama_q8.gguf`).
+This public repository contains **only** static compiled demo artifacts.

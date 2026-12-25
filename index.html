@@ -60,10 +60,29 @@
       <button data-tab="livebench" role="tab">2. Live WASM Benchmarks</button>
       <button data-tab="tokenizer" role="tab">3. BPE Tokenizer Lab</button>
       <button data-tab="reference" role="tab">4. Cross-Platform Progress</button>
+      <button data-tab="vitals" role="tab">5. Measurable Vitals Scorecard</button>
     </nav>
 
     <!-- TAB 1: PLAYGROUND -->
     <section id="tab-playground" class="panel active">
+      <!-- Backend Switcher & OPFS Cache Strip -->
+      <div class="runtime-strip">
+        <div class="backend-group">
+          <span class="strip-label">Backend</span>
+          <div class="seg-pills" id="backendSwitcher" role="group" aria-label="Inference backend">
+            <button type="button" class="seg-pill active" data-backend="auto">Auto (WebGPU → WASM)</button>
+            <button type="button" class="seg-pill" data-backend="wasm">Pure WASM 0-Import</button>
+            <button type="button" class="seg-pill" data-backend="webgpu">WebGPU WGSL</button>
+          </div>
+          <span class="detect-badge" id="webgpuStatusBadge">Probing WebGPU…</span>
+        </div>
+        <div class="cache-group">
+          <span class="strip-label">OPFS Cache</span>
+          <span class="detect-badge" id="opfsStatusBadge">Checking…</span>
+          <button type="button" class="btn sm danger" id="btnClearCache" disabled>Clear Cached Models</button>
+        </div>
+      </div>
+
       <div class="grid-4" style="margin-bottom:16px">
         <div class="stat"><div class="label">Active Model</div><div class="value" id="statModel">Loading…</div><div class="sub" id="statModelSub">—</div></div>
         <div class="stat"><div class="label">Weight Payload</div><div class="value" id="statWeights">—</div><div class="sub" id="statWeightsSub">—</div></div>
@@ -81,6 +100,14 @@
               <button class="pchip" data-prompt="The capital of France is Paris">France / Paris</button>
               <button class="pchip" data-prompt="Once upon a time Alien WASM">Mini-GGUF</button>
             </div>
+            <div class="template-row">
+              <span class="strip-label">Chat Template</span>
+              <div class="seg-pills" id="chatTemplateToggle" role="group" aria-label="Chat template format">
+                <button type="button" class="seg-pill active" data-template="raw">Raw Prompt</button>
+                <button type="button" class="seg-pill" data-template="chatml">ChatML (SmolLM2/Qwen2.5)</button>
+                <button type="button" class="seg-pill" data-template="llama3">Llama-3</button>
+              </div>
+            </div>
             <label class="field">Prompt text (auto-uses HF BPE or GGUF SentencePiece vocab)
               <textarea id="inPrompt">The capital of France is Paris</textarea>
             </label>
@@ -90,6 +117,13 @@
             <div class="row" style="margin-top:12px">
               <button class="btn primary" id="btnGenerate">Generate (Stream)</button>
               <button class="btn accent" id="btnSpec">SpecDecode (N-gram k=4)</button>
+            </div>
+            <div class="kv-snap-row">
+              <span class="strip-label">KV Snapshot</span>
+              <button type="button" class="btn sm" id="btnKvSave">💾 Save (.acstate)</button>
+              <button type="button" class="btn sm" id="btnKvRestore">📂 Restore (.acstate)</button>
+              <input type="file" id="fileKvSnap" accept=".acstate,application/octet-stream" hidden />
+              <span class="muted" id="kvSnapStatus" style="font-family:var(--mono); font-size:0.72rem;">ACST v1 binary state</span>
             </div>
             <h3>Generated Output</h3>
             <div class="output" id="genOut">Click "Generate (Stream)" or load a real Hugging Face GGUF model on the right (e.g. stories260K or stories15M) to run pure-Alien inference directly in WebAssembly…</div>
@@ -156,6 +190,7 @@
                   <option value="2">Q4_LUT (8.0× T-MAC)</option>
                   <option value="3">Q4_LUT + FWHT-64 (8.0×)</option>
                   <option value="4">Ternary 1.58-bit (16.0×)</option>
+                  <option value="5">Direct-GGUF (0 F32 peak, Q4/Q8/K)</option>
                 </select>
               </label>
               <label class="field" style="max-width:110px">Seed
@@ -301,6 +336,14 @@
       </div>
 
       <div class="card">
+        <h2>Apple M1 Max Head-to-Head vs llama.cpp 1.2.0 (SmolLM2-135M)</h2>
+        <div class="table-wrap">
+          <table><thead><tr><th>Quantization</th><th class="num">alien-candle (tok/s)</th><th class="num">llama.cpp 1.2.0 (tok/s)</th><th class="num">Speedup</th><th>Notes</th></tr></thead><tbody id="refH2h"></tbody></table>
+        </div>
+        <p class="muted" id="refH2hNote" style="margin:8px 0 0; font-family:var(--mono); font-size:0.72rem;"></p>
+      </div>
+
+      <div class="card">
         <h2>Apple M1 Max Metal GPU — Wave 4 (SmolLM2-135M vs MLX-FP32)</h2>
         <div class="table-wrap">
           <table><thead><tr><th>Mode</th><th class="num">Before</th><th class="num">After (tok/s)</th><th class="num">Speedup / Size</th><th>Quality vs MLX-FP32</th></tr></thead><tbody id="refMetal"></tbody></table>
@@ -313,9 +356,49 @@
       </div>
     </section>
 
+    <!-- TAB 5: MEASURABLE VITALS SCORECARD -->
+    <section id="tab-vitals" class="panel">
+      <div class="card" style="margin-bottom:16px">
+        <h2>
+          <span>Measurable Vitals Scorecard (Baseline v0.1 → Current v0.2)</span>
+          <span class="race-pill cyan" id="vitalsSourceBadge">Loading vitals.json…</span>
+        </h2>
+        <p class="muted" id="vitalsNote" style="margin:0">Zero-override weighted scoring across two independent reviewer rubrics. Every axis score is computed strictly from objective probe checks in <code>scripts/eval_vitals.mjs</code>.</p>
+        <div class="sdk-callout">
+          <span>Zero-dep Browser &amp; Node v24 ESM SDK (<code>AlienCandle</code>, <code>formatChat</code>, <code>saveKvSnapshot</code>, OPFS &amp; WebGPU auto-probe).</span>
+          <a href="./sdk/alien_candle_sdk.js" target="_blank" rel="noopener">./sdk/alien_candle_sdk.js →</a>
+        </div>
+      </div>
+
+      <div class="vitals-hero-grid" id="vitalsHeroCards"></div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Rubric A — 7-Axis Score (0–10 Weighted)</h2>
+          <div class="axis-list" id="vitalsRubricA"></div>
+        </div>
+        <div class="card">
+          <h2>Rubric B — 8-Axis Maturity (L0–L5 Weighted)</h2>
+          <div class="axis-list" id="vitalsRubricB"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>Executive Open / Closed Issues Checklist</span>
+          <span class="muted" id="vitalsIssuesSummary" style="font-family:var(--mono); font-size:0.75rem;">—</span>
+        </h2>
+        <div class="issues-list" id="vitalsIssuesList"></div>
+      </div>
+    </section>
+
     <footer>
       <div>Built with pure <strong>Alien</strong> (<code>wasm32-unknown-unknown</code>, <code>--strict-types</code>, zero external JS/CSS deps).</div>
-      <div><a href="https://github.com/AIKitLLC/alien-candle-demo" target="_blank" rel="noopener">GitHub Pages Demo Repo</a></div>
+      <div>
+        <a href="./sdk/alien_candle_sdk.js" target="_blank" rel="noopener">Zero-Dep JS/TS SDK</a>
+        ·
+        <a href="https://github.com/AIKitLLC/alien-candle-demo" target="_blank" rel="noopener">GitHub Pages Demo Repo</a>
+      </div>
     </footer>
   </div>
   <script type="module" src="./app.js"></script>

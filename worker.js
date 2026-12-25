@@ -1,11 +1,49 @@
 // web/worker.js -- Web Worker hosting alien_candle.wasm (0 host imports, WASM v128 SIMD).
-// Keeps all LLM inference, GGUF parsing, URL streaming, tokenization, and benchmarks off the UI main thread.
+// Keeps all LLM inference, GGUF parsing, OPFS caching, KV snapshots, tokenization, and benchmarks off the UI main thread.
+import { OpfsModelCache } from './opfs_cache.js';
+
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+const opfsCache = new OpfsModelCache();
 
 let e = null;
 let wasmMeta = null;
 let ggufVocab = null;
+
+export function formatChat(messages, template = 'chatml') {
+  if (!Array.isArray(messages)) throw new TypeError('messages must be an array');
+  const tpl = String(template || 'raw').toLowerCase();
+  if (tpl === 'raw') {
+    return messages.map((m) => String(m?.content ?? '')).join('\n');
+  }
+  if (tpl === 'chatml') {
+    let out = '';
+    for (const msg of messages) {
+      const role = String(msg?.role || 'user');
+      const content = String(msg?.content ?? '');
+      out += `<|im_start|>${role}\n${content}<|im_end|>\n`;
+    }
+    out += '<|im_start|>assistant\n';
+    return out;
+  }
+  if (tpl === 'llama3') {
+    let out = '<|begin_of_text|>';
+    for (const msg of messages) {
+      const role = String(msg?.role || 'user');
+      const content = String(msg?.content ?? '');
+      out += `<|start_header_id|>${role}<|end_header_id|>\n\n${content}<|eot_id|>`;
+    }
+    out += '<|start_header_id|>assistant<|end_header_id|>\n\n';
+    return out;
+  }
+  throw new Error(`Unsupported chat template: "${template}" (expected 'raw', 'chatml', or 'llama3')`);
+}
+
+function isCacheableUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  if (url.startsWith('data:') || url.startsWith('blob:')) return false;
+  return true;
+}
 
 function alloc(sz) {
   const n = Math.max(1, sz | 0);
@@ -54,9 +92,9 @@ function lastError() {
   }
 }
 
-function readUtf8(fnCall, initCap = 1024) {
+function readBytes(fnCall, initCap = 1024) {
   let cap = Math.max(1, initCap);
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < 6; attempt++) {
     const a = alloc(cap);
     try {
       const rc = fnCall(a.p, cap);
@@ -65,12 +103,16 @@ function readUtf8(fnCall, initCap = 1024) {
         continue;
       }
       if (rc < 0) throw new Error(`WASM call failed (rc=${rc}) ${lastError()}`);
-      return dec.decode(new Uint8Array(e.memory.buffer, a.p, rc));
+      return new Uint8Array(e.memory.buffer, a.p, rc).slice();
     } finally {
       free(a);
     }
   }
   throw new Error('Exceeded -6 buffer resize retries');
+}
+
+function readUtf8(fnCall, initCap = 1024) {
+  return dec.decode(readBytes(fnCall, initCap));
 }
 
 function readI32s(fnCall, initCap = 128) {
@@ -229,7 +271,14 @@ function formatPiece(piece, isGgufSp) {
 }
 
 function modelInfo() {
-  return JSON.parse(readUtf8((p, c) => e.ac_wasm_model_info(p, c), 512));
+  const raw = JSON.parse(readUtf8((p, c) => e.ac_wasm_model_info(p, c), 512));
+  return {
+    ...raw,
+    hasKvSnapshot: Boolean(
+      typeof e.ac_wasm_kv_save_snapshot === 'function' &&
+      typeof e.ac_wasm_kv_load_snapshot === 'function'
+    ),
+  };
 }
 
 function currentTokenizerSource(info) {
@@ -267,6 +316,11 @@ async function initWasm() {
     imports: imports.length,
     coldMs: Number(coldMs.toFixed(2)),
     memoryBytes: e.memory.buffer.byteLength,
+    hasKvSnapshot: Boolean(
+      typeof e.ac_wasm_kv_save_snapshot === 'function' &&
+      typeof e.ac_wasm_kv_load_snapshot === 'function'
+    ),
+    opfsSupported: opfsCache.isSupported(),
   };
   return { wasmMeta, info: modelInfo() };
 }
@@ -315,14 +369,16 @@ async function fetchArrayBufferWithProgress(url, onProgress) {
 
 function loadGgufBytes(u8, quantMode) {
   const t0 = performance.now();
-  const rc = withBytes(u8, (p, n) => e.ac_wasm_load_gguf(p, n, quantMode || 0));
-  if (rc !== 0) throw new Error(`load_gguf rc=${rc} ${lastError()}`);
+  const qm = quantMode === undefined || quantMode === null ? 0 : (quantMode | 0);
+  const rc = withBytes(u8, (p, n) => e.ac_wasm_load_gguf(p, n, qm));
+  if (rc !== 0) throw new Error(`load_gguf rc=${rc} (quantMode=${qm}) ${lastError()}`);
   const parsed = parseGgufVocab(u8);
   const info = modelInfo();
   ggufVocab = info.has_gguf_vocab ? parsed : null;
   return {
     loadMs: Number((performance.now() - t0).toFixed(2)),
     bytes: u8.byteLength,
+    quantMode: qm,
     info,
     hasGgufSp: Boolean(ggufVocab?.hasSp),
     tokenizerSource: currentTokenizerSource(info),
@@ -373,49 +429,119 @@ function handleMessage(msg) {
   }
   if (cmd === 'loadGgufUrl') {
     const label = msg.label || 'model.gguf';
-    fetchArrayBufferWithProgress(msg.url, (loaded, total, pct) => {
-      postMessage({
-        id,
-        progress: true,
-        phase: 'download',
-        loaded,
-        total,
-        pct,
-        label: total > 0
-          ? `Downloading ${label}: ${(loaded / 1e6).toFixed(2)} / ${(total / 1e6).toFixed(2)} MB (${pct}%)`
-          : `Downloading ${label}: ${(loaded / 1e6).toFixed(2)} MB`,
-      });
-    })
-      .then(({ u8, dlMs }) => {
-        postMessage({ id, progress: true, phase: 'parse', loaded: u8.byteLength, total: u8.byteLength, pct: 98, label: `Parsing & quantizing ${label} in WASM...` });
-        const loadedRes = loadGgufBytes(u8, msg.quantMode || 0);
-        postMessage({ id, progress: true, phase: 'done', loaded: u8.byteLength, total: u8.byteLength, pct: 100, label: `Ready: ${label}` });
-        postMessage({ id, ok: true, res: { dlMs: Number(dlMs.toFixed(1)), ...loadedRes } });
-      })
-      .catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
+    const url = msg.url;
+    const useCache = msg.useCache !== false && opfsCache.isSupported() && isCacheableUrl(url);
+    (async () => {
+      let u8 = null;
+      let dlMs = 0;
+      let cacheHit = false;
+      if (useCache) {
+        const tC0 = performance.now();
+        const cached = await opfsCache.get(url);
+        if (cached && cached.byteLength > 0) {
+          u8 = cached;
+          dlMs = performance.now() - tC0;
+          cacheHit = true;
+          postMessage({
+            id,
+            progress: true,
+            phase: 'cache',
+            loaded: u8.byteLength,
+            total: u8.byteLength,
+            pct: 92,
+            label: `OPFS Cache HIT: ${label} (${(u8.byteLength / 1e6).toFixed(2)} MB) in ${dlMs.toFixed(1)} ms`,
+          });
+        }
+      }
+      if (!u8) {
+        const fetched = await fetchArrayBufferWithProgress(url, (loaded, total, pct) => {
+          postMessage({
+            id,
+            progress: true,
+            phase: 'download',
+            loaded,
+            total,
+            pct,
+            label: total > 0
+              ? `Downloading ${label}: ${(loaded / 1e6).toFixed(2)} / ${(total / 1e6).toFixed(2)} MB (${pct}%)`
+              : `Downloading ${label}: ${(loaded / 1e6).toFixed(2)} MB`,
+          });
+        });
+        u8 = fetched.u8;
+        dlMs = fetched.dlMs;
+        if (useCache) {
+          await opfsCache.put(url, u8);
+        }
+      }
+      postMessage({ id, progress: true, phase: 'parse', loaded: u8.byteLength, total: u8.byteLength, pct: 98, label: `Loading ${label} (qmode=${msg.quantMode ?? 0}) in WASM...` });
+      const loadedRes = loadGgufBytes(u8, msg.quantMode ?? 0);
+      postMessage({ id, progress: true, phase: 'done', loaded: u8.byteLength, total: u8.byteLength, pct: 100, label: `Ready: ${label}${cacheHit ? ' (OPFS cache)' : ''}` });
+      postMessage({ id, ok: true, res: { dlMs: Number(dlMs.toFixed(1)), cacheHit, ...loadedRes } });
+    })().catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
     return;
   }
   if (cmd === 'loadTokenizerUrl') {
     const label = msg.label || 'tokenizer.json';
-    fetchArrayBufferWithProgress(msg.url, (loaded, total, pct) => {
-      postMessage({
-        id,
-        progress: true,
-        phase: 'download',
-        loaded,
-        total,
-        pct,
-        label: total > 0
-          ? `Downloading ${label}: ${(loaded / 1e6).toFixed(2)} / ${(total / 1e6).toFixed(2)} MB (${pct}%)`
-          : `Downloading ${label}: ${(loaded / 1e6).toFixed(2)} MB`,
-      });
-    })
-      .then(({ u8, dlMs }) => {
-        postMessage({ id, progress: true, phase: 'parse', loaded: u8.byteLength, total: u8.byteLength, pct: 98, label: `Building Byte-Radix Trie for ${label}...` });
-        const loadedRes = loadTokenizerBytes(u8);
-        postMessage({ id, progress: true, phase: 'done', loaded: u8.byteLength, total: u8.byteLength, pct: 100, label: `Ready: ${label}` });
-        postMessage({ id, ok: true, res: { dlMs: Number(dlMs.toFixed(1)), ...loadedRes } });
-      })
+    const url = msg.url;
+    const useCache = msg.useCache !== false && opfsCache.isSupported() && isCacheableUrl(url);
+    (async () => {
+      let u8 = null;
+      let dlMs = 0;
+      let cacheHit = false;
+      if (useCache) {
+        const tC0 = performance.now();
+        const cached = await opfsCache.get(url);
+        if (cached && cached.byteLength > 0) {
+          u8 = cached;
+          dlMs = performance.now() - tC0;
+          cacheHit = true;
+          postMessage({
+            id,
+            progress: true,
+            phase: 'cache',
+            loaded: u8.byteLength,
+            total: u8.byteLength,
+            pct: 92,
+            label: `OPFS Cache HIT: ${label} (${(u8.byteLength / 1e6).toFixed(2)} MB)`,
+          });
+        }
+      }
+      if (!u8) {
+        const fetched = await fetchArrayBufferWithProgress(url, (loaded, total, pct) => {
+          postMessage({
+            id,
+            progress: true,
+            phase: 'download',
+            loaded,
+            total,
+            pct,
+            label: total > 0
+              ? `Downloading ${label}: ${(loaded / 1e6).toFixed(2)} / ${(total / 1e6).toFixed(2)} MB (${pct}%)`
+              : `Downloading ${label}: ${(loaded / 1e6).toFixed(2)} MB`,
+          });
+        });
+        u8 = fetched.u8;
+        dlMs = fetched.dlMs;
+        if (useCache) {
+          await opfsCache.put(url, u8);
+        }
+      }
+      postMessage({ id, progress: true, phase: 'parse', loaded: u8.byteLength, total: u8.byteLength, pct: 98, label: `Building Byte-Radix Trie for ${label}...` });
+      const loadedRes = loadTokenizerBytes(u8);
+      postMessage({ id, progress: true, phase: 'done', loaded: u8.byteLength, total: u8.byteLength, pct: 100, label: `Ready: ${label}${cacheHit ? ' (OPFS cache)' : ''}` });
+      postMessage({ id, ok: true, res: { dlMs: Number(dlMs.toFixed(1)), cacheHit, ...loadedRes } });
+    })().catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
+    return;
+  }
+  if (cmd === 'cacheList') {
+    opfsCache.list()
+      .then((items) => postMessage({ id, ok: true, res: { supported: opfsCache.isSupported(), items } }))
+      .catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
+    return;
+  }
+  if (cmd === 'cacheClear') {
+    opfsCache.clear()
+      .then((removed) => postMessage({ id, ok: true, res: { supported: opfsCache.isSupported(), removed } }))
       .catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
     return;
   }
@@ -434,20 +560,60 @@ function handleMessage(msg) {
         res: { loadMs: Number((performance.now() - t0).toFixed(2)), info, tokenizerSource: currentTokenizerSource(info) },
       });
     } else if (cmd === 'loadGguf') {
-      const u8 = new Uint8Array(msg.buffer);
-      postMessage({ id, ok: true, res: loadGgufBytes(u8, msg.quantMode || 0) });
+      const u8 = msg.buffer instanceof Uint8Array ? msg.buffer : new Uint8Array(msg.buffer);
+      postMessage({ id, ok: true, res: loadGgufBytes(u8, msg.quantMode ?? 0) });
     } else if (cmd === 'loadTokenizer') {
-      const u8 = new Uint8Array(msg.buffer);
+      const u8 = msg.buffer instanceof Uint8Array ? msg.buffer : new Uint8Array(msg.buffer);
       postMessage({ id, ok: true, res: loadTokenizerBytes(u8) });
     } else if (cmd === 'resetKv') {
       const rc = e.ac_wasm_reset_kv();
       if (rc !== 0) throw new Error(`reset_kv rc=${rc}`);
       postMessage({ id, ok: true, res: { info: modelInfo() } });
+    } else if (cmd === 'kvSaveSnapshot') {
+      if (typeof e.ac_wasm_kv_save_snapshot !== 'function') {
+        throw new Error('ac_wasm_kv_save_snapshot is not exported by this WASM build');
+      }
+      const t0 = performance.now();
+      const snap = readBytes((p, cap) => e.ac_wasm_kv_save_snapshot(p, cap), 4096);
+      const saveMs = Number((performance.now() - t0).toFixed(2));
+      postMessage({
+        id,
+        ok: true,
+        res: { buffer: snap.buffer, bytes: snap.byteLength, saveMs, info: modelInfo() },
+      });
+    } else if (cmd === 'kvLoadSnapshot') {
+      if (typeof e.ac_wasm_kv_load_snapshot !== 'function') {
+        throw new Error('ac_wasm_kv_load_snapshot is not exported by this WASM build');
+      }
+      const u8 = msg.buffer instanceof Uint8Array
+        ? msg.buffer
+        : (msg.buffer instanceof ArrayBuffer ? new Uint8Array(msg.buffer) : null);
+      if (!u8 || u8.byteLength === 0) throw new Error('kvLoadSnapshot requires a non-empty binary buffer');
+      const t0 = performance.now();
+      const rc = withBytes(u8, (p, n) => e.ac_wasm_kv_load_snapshot(p, n));
+      if (rc !== 0) throw new Error(`kv_load_snapshot rc=${rc} ${lastError()}`);
+      const loadMs = Number((performance.now() - t0).toFixed(2));
+      postMessage({ id, ok: true, res: { bytes: u8.byteLength, loadMs, info: modelInfo() } });
     } else if (cmd === 'generate') {
-      const { promptText, fallbackIds, maxTokens, temp, topK, topP, minP, repeatPenalty, seed } = msg;
+      const {
+        promptText, chatMessages, chatTemplate, fallbackIds,
+        maxTokens, temp, topK, topP, minP, repeatPenalty, seed,
+      } = msg;
+      const tpl = String(chatTemplate || 'raw').toLowerCase();
+      const formattedPrompt = Array.isArray(chatMessages) && chatMessages.length > 0
+        ? formatChat(chatMessages, tpl === 'raw' ? 'raw' : tpl)
+        : (tpl === 'chatml' || tpl === 'llama3'
+          ? formatChat([{ role: 'user', content: promptText || '' }], tpl)
+          : (promptText || ''));
+      const stopStrings = Array.isArray(msg.stopStrings)
+        ? msg.stopStrings
+        : (tpl === 'llama3'
+          ? ['<|eot_id|>', '<|end_of_text|>']
+          : (tpl === 'chatml' ? ['<|im_end|>', '</s>'] : []));
+
       const rcRst = e.ac_wasm_reset_kv();
       if (rcRst !== 0) throw new Error(`reset_kv rc=${rcRst}`);
-      const encRes = encodePrompt(promptText, fallbackIds);
+      const encRes = encodePrompt(formattedPrompt, fallbackIds);
       const ids = encRes.ids;
       const isGgufSp = encRes.isGgufSp;
       const tm = Math.round(temp * 1000);
@@ -463,6 +629,7 @@ function handleMessage(msg) {
       const genIds = [tok];
       const tDec0 = performance.now();
       const firstPiece = formatPiece(decodeIds([tok]), isGgufSp);
+      let accum = firstPiece;
       postMessage({
         id,
         stream: true,
@@ -475,12 +642,14 @@ function handleMessage(msg) {
         tokenizerSource: encRes.source,
       });
 
-      for (let i = 1; i < maxTokens; i++) {
+      let stopped = stopStrings.length > 0 && stopStrings.some((s) => s && accum.includes(s));
+      for (let i = 1; i < maxTokens && !stopped; i++) {
         tok = e.ac_wasm_step(tok, tm, topK | 0, pm, mm, rm, -1);
         if (tok < 0) throw new Error(`step rc=${tok} ${lastError()}`);
         genIds.push(tok);
         const dt = Math.max(0.001, performance.now() - tDec0);
         const piece = formatPiece(decodeIds([tok]), isGgufSp);
+        accum += piece;
         postMessage({
           id,
           stream: true,
@@ -491,6 +660,9 @@ function handleMessage(msg) {
           decodeTokS: Number(((i * 1000) / dt).toFixed(2)),
           tokenizerSource: encRes.source,
         });
+        if (stopStrings.length > 0 && stopStrings.some((s) => s && accum.includes(s))) {
+          stopped = true;
+        }
       }
       const totalDecMs = Math.max(0.001, performance.now() - tDec0);
       postMessage({
@@ -498,6 +670,8 @@ function handleMessage(msg) {
         ok: true,
         res: {
           promptIds: ids,
+          formattedPrompt,
+          chatTemplate: tpl,
           genIds,
           text: formatPiece(decodeIds(genIds), isGgufSp),
           prefillMs: Number(prefillMs.toFixed(2)),
@@ -509,8 +683,14 @@ function handleMessage(msg) {
         },
       });
     } else if (cmd === 'specDecode') {
-      const { promptText, fallbackIds, maxNew, draftK } = msg;
-      const encRes = encodePrompt(promptText, fallbackIds);
+      const { promptText, chatMessages, chatTemplate, fallbackIds, maxNew, draftK } = msg;
+      const tpl = String(chatTemplate || 'raw').toLowerCase();
+      const formattedPrompt = Array.isArray(chatMessages) && chatMessages.length > 0
+        ? formatChat(chatMessages, tpl === 'raw' ? 'raw' : tpl)
+        : (tpl === 'chatml' || tpl === 'llama3'
+          ? formatChat([{ role: 'user', content: promptText || '' }], tpl)
+          : (promptText || ''));
+      const encRes = encodePrompt(formattedPrompt, fallbackIds);
       const ids = encRes.ids;
       const t0 = performance.now();
       const json = JSON.parse(
@@ -676,4 +856,7 @@ function handleMessage(msg) {
   }
 }
 
-self.onmessage = (ev) => handleMessage(ev.data);
+if (typeof self !== 'undefined') {
+  self.onmessage = (ev) => handleMessage(ev.data);
+}
+export { handleMessage };
