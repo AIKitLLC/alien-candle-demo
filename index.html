@@ -541,7 +541,7 @@
           <span>Runnable platform binaries</span>
           <span class="race-pill">v0.3.0</span>
         </h2>
-        <p class="muted" style="margin:0">Download a package for the machine you want to run. Browser and Node packages use the same committed <code>alien_candle.wasm</code> as this demo. Native CLIs are statically linked Linux / macOS executables for the SyntheticLlama smoke test. Real GGUF models run through the Node OpenAI-compatible server; real 4-bit MLX models run through the optional macOS Apple Silicon MLX runtime (macOS 15+, Python 3.11+; wraps upstream MLX-LM).</p>
+        <p class="muted" style="margin:0">Download a package for the machine you want to run. Browser and Node packages use the same committed <code>alien_candle.wasm</code> as this demo. Native CLIs are statically linked Linux / macOS executables for the SyntheticLlama smoke test. Real GGUF models run through the Node OpenAI-compatible server; the native MLX package runs 4-bit models on Apple Silicon with macOS 15 or later.</p>
       </div>
 
       <div class="download-grid">
@@ -591,22 +591,22 @@ xattr -d com.apple.quarantine ./alien-candle-darwin-arm64/alien-candle
 
         <article class="download-card" id="mlxDownloadCard">
           <div class="download-kicker">macOS Apple Silicon · MLX</div>
-          <h3>Apple MLX runtime</h3>
-          <p>Runs real 4-bit models on Apple GPU through upstream MLX-LM. Import new local MLX model directories or Hugging Face repo ids with <code>models import</code>, then use the alias from the CLI or the MCP stdio server (<code>mcp</code>). Requires macOS 15+, Python 3.11+; <code>install</code> builds a local <code>.venv</code> from pinned requirements (network).</p>
+          <h3>Native Apple MLX + Rul</h3>
+          <p>Run models on Metal with the native Swift CLI, HTTP server or MCP. Includes Rul logits policies. Requires Apple Silicon and macOS 15+. No Python setup. The example model downloads on first use. This build is ad hoc signed and has not been notarized by Apple.</p>
           <pre>tar -xzf alien-candle-mlx-darwin-arm64.tar.gz
 cd alien-candle-mlx-darwin-arm64
-./alien-candle-mlx install
-./alien-candle-mlx models import ./my-mlx-model --name my-model
-./alien-candle-mlx generate --model my-model --prompt "Hello"
-./alien-candle-mlx mcp</pre>
-          <a class="btn primary" id="mlxDownloadLink" href="./releases/alien-candle-mlx-darwin-arm64.tar.gz" download>Download macOS MLX</a>
+./alien-candle-mlx selftest --json
+./alien-candle-mlx generate --prompt "Hello"
+./alien-candle-mlx serve --batch-size 4</pre>
+          <a class="btn primary" id="mlxDownloadLink" href="./releases/alien-candle-mlx-darwin-arm64.tar.gz" download>Download macOS MLX + Rul</a>
         </article>
 
         <article class="download-card">
           <div class="download-kicker">Checksums</div>
           <h3>SHA256SUMS</h3>
-          <p>Verify every archive before running it. CUDA <code>sm_75+</code> and Candle Metal GPU engines remain source builds and need <code>nvcc</code> or Xcode. The Apple MLX runtime needs macOS 15+, Python 3.11+, and network for its first install.</p>
-          <pre>sha256sum -c SHA256SUMS</pre>
+          <p>Verify every archive before running it. CUDA <code>sm_75+</code> and Candle Metal GPU engines remain source builds and need <code>nvcc</code> or Xcode. Use the first command for all packages, or the second for just the MLX package on macOS.</p>
+          <pre>sha256sum -c SHA256SUMS
+grep -F '  alien-candle-mlx-darwin-arm64.tar.gz' SHA256SUMS | shasum -a 256 -c -</pre>
           <a class="btn accent" href="./releases/SHA256SUMS" download>Download SHA256SUMS</a>
         </article>
       </div>

@@ -27,26 +27,26 @@ This public repository contains **only** static compiled demo artifacts, plus ru
 | [`alien-candle-linux-x86_64.tar.gz`](./releases/alien-candle-linux-x86_64.tar.gz) | Linux x86_64 | `./alien-candle` |
 | [`alien-candle-linux-aarch64.tar.gz`](./releases/alien-candle-linux-aarch64.tar.gz) | Linux aarch64 | `./alien-candle` |
 | [`alien-candle-darwin-arm64.tar.gz`](./releases/alien-candle-darwin-arm64.tar.gz) | macOS Apple Silicon | `./alien-candle` |
-| [`alien-candle-mlx-darwin-arm64.tar.gz`](./releases/alien-candle-mlx-darwin-arm64.tar.gz) | macOS 15+ Apple Silicon · Python 3.11+ | `./alien-candle-mlx install`, then `./alien-candle-mlx serve` |
+| [`alien-candle-mlx-darwin-arm64.tar.gz`](./releases/alien-candle-mlx-darwin-arm64.tar.gz) | macOS 15+ Apple Silicon · native Swift + Rul | `./alien-candle-mlx install`, then `./alien-candle-mlx serve` |
 
 Verify with [`releases/SHA256SUMS`](./releases/SHA256SUMS). GitHub Releases: [v0.3.0](https://github.com/AIKitLLC/alien-candle-demo/releases/tag/v0.3.0).
 
 ### Apple MLX runtime (macOS Apple Silicon)
 
-An optional runtime package that runs real 4-bit models on Apple GPU through Apple's upstream MLX-LM. It is separate from the `darwin-arm64` SyntheticLlama CLI above.
+Run 4-bit models on Metal with native MLX Swift and bundled Rul logits policies. Keep the executable and its adjacent libraries and bundles together. It is separate from the `darwin-arm64` SyntheticLlama CLI above.
 
 ```bash
 tar -xzf alien-candle-mlx-darwin-arm64.tar.gz
 cd alien-candle-mlx-darwin-arm64
-./alien-candle-mlx install      # one-time: ./.venv + pinned MLX 0.33.0 / MLX-LM 0.32.2 (network)
-./alien-candle-mlx doctor       # Python, macOS, pins, MLX Metal GPU
-./alien-candle-mlx selftest     # real mlx.core Metal matmul + softmax
+./alien-candle-mlx install      # check bundled runtime offline
+./alien-candle-mlx doctor       # runtime versions, Rul and Metal availability
+./alien-candle-mlx selftest     # MLX GPU and policy checks
 ./alien-candle-mlx generate --model mlx-community/Qwen2.5-0.5B-Instruct-4bit \
   --prompt "Explain why the sky is blue in one sentence." --max-tokens 24
 ./alien-candle-mlx serve --model mlx-community/Qwen2.5-0.5B-Instruct-4bit --port 8080
 ```
 
-`serve` exposes `GET /health`, `GET /v1/models`, and `POST /v1/chat/completions` (JSON and `stream:true` SSE) from upstream `mlx_lm server` on `127.0.0.1:8080`. Requirements: Apple Silicon (`arm64`), macOS 15+, Python 3.11+; model weights are fetched from Hugging Face on first use. The example model is not gated. Build source and checks live in [AIKitLLC/alien-candle](https://github.com/AIKitLLC/alien-candle) (`docs/RELEASE.md`); tracking issue [#5](https://github.com/AIKitLLC/alien-candle-demo/issues/5).
+`serve` exposes `GET /health`, `GET /v1/models`, `POST /v1/completions` and `POST /v1/chat/completions` with JSON and SSE. Keep the unauthenticated server on loopback. The default is `127.0.0.1:8080`. Use `--batch-size 4` for concurrent greedy requests and `--prefix-cache` only within a trusted session. The package requires Apple Silicon and macOS 15+. No Python environment is required. The MLX executable is ad hoc signed and has not been notarized by Apple. Weights download on first use. Build source and checks live in [AIKitLLC/alien-candle](https://github.com/AIKitLLC/alien-candle) (`docs/RELEASE.md`, source commit `b27af91`). Tracking issue [#5](https://github.com/AIKitLLC/alien-candle-demo/issues/5).
 
 ### Import new model files + MCP (CLI and stdio)
 
@@ -63,7 +63,7 @@ The MLX runtime keeps a named model registry in `~/.alien-candle-mlx` (override 
 
 Local imports are linked by absolute path; add `--copy` to copy into the managed store, and `--delete-files` only removes a copied folder there (linked sources are never deleted). `.gguf` files are rejected — convert them to MLX format first. Duplicate names are not overwritten.
 
-`./alien-candle-mlx mcp` starts a local MCP stdio server (JSON-RPC 2.0) with six tools: `runtime_info`, `list_models`, `import_model`, `generate`, `chat`, `remove_model`. Example client entry:
+`./alien-candle-mlx mcp` starts a local MCP stdio server (JSON-RPC 2.0) with six tools: `runtime_info`, `list_models`, `import_model`, `generate`, `chat`, `remove_model`. The `generate` and `chat` tools accept a request-local `seed` and optional Rul policies such as `"logits":{"preset":"guardrail_gate","top_k":32}`. Example client entry follows.
 
 ```json
 { "mcpServers": { "alien-candle-mlx": {

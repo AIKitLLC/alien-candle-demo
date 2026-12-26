@@ -10,13 +10,26 @@ permissions:
   contents: write
 
 jobs:
+  macos-mlx:
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check native Apple MLX version on macOS
+        run: |
+          (cd releases && shasum -a 256 -c SHA256SUMS)
+          tar -xzf releases/alien-candle-mlx-darwin-arm64.tar.gz -C /tmp
+          /tmp/alien-candle-mlx-darwin-arm64/alien-candle-mlx version
+
   publish:
+    needs: macos-mlx
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: "3.12"
+          node-version: "24"
 
       - name: Check committed release archives
         run: |
@@ -34,8 +47,6 @@ jobs:
           mkdir -p /tmp/ac-rel
           tar -xzf releases/alien-candle-linux-x86_64.tar.gz -C /tmp/ac-rel
           /tmp/ac-rel/alien-candle-linux-x86_64/alien-candle
-          tar -xzf releases/alien-candle-mlx-darwin-arm64.tar.gz -C /tmp/ac-rel
-          /tmp/ac-rel/alien-candle-mlx-darwin-arm64/alien-candle-mlx version
           tar -xzf releases/alien-candle-node.tar.gz -C /tmp/ac-rel
           node /tmp/ac-rel/alien-candle-node/scripts/ac_openai_server.mjs --synthetic --host 127.0.0.1 --port 18080 &
           for i in $(seq 1 30); do
