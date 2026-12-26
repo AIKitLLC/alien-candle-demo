@@ -93,13 +93,14 @@
       <div class="grid-2">
         <div>
           <div class="card">
-            <h2>Prompt &amp; Streaming Output</h2>
-            <div class="prompt-chips" aria-label="Quick sample prompts">
-              <button class="pchip" data-prompt="Once upon a time, there was a little">Story: Once upon a time…</button>
-              <button class="pchip" data-prompt="Once upon a time, there was a big bear">Story: big bear</button>
-              <button class="pchip" data-prompt="The capital of France is Paris">France / Paris</button>
-              <button class="pchip" data-prompt="Once upon a time Alien WASM">Mini-GGUF</button>
-            </div>
+            <h2 class="chat-card-head">
+              <span id="playgroundCardTitle">Direct Chat &amp; Completion</span>
+              <div class="seg-pills" id="modeSwitcher" role="group" aria-label="Playground mode">
+                <button type="button" class="seg-pill active" data-mode="chat">Chat</button>
+                <button type="button" class="seg-pill" data-mode="raw">Raw / SpecDecode</button>
+              </div>
+            </h2>
+
             <div class="template-row">
               <span class="strip-label">Chat Template</span>
               <div class="seg-pills" id="chatTemplateToggle" role="group" aria-label="Chat template format">
@@ -108,15 +109,46 @@
                 <button type="button" class="seg-pill" data-template="llama3">Llama-3</button>
               </div>
             </div>
-            <label class="field">Prompt text (auto-uses HF BPE or GGUF SentencePiece vocab)
-              <textarea id="inPrompt">The capital of France is Paris</textarea>
+
+            <!-- Direct Multi-Turn Chat View -->
+            <div id="chatPane">
+              <details class="sys-prompt-details">
+                <summary>System Prompt <span class="muted">(optional)</span></summary>
+                <textarea id="inSystemPrompt" rows="2" placeholder="You are a concise, helpful assistant.">You are a helpful, concise assistant.</textarea>
+              </details>
+              <div class="chat-messages" id="chatMessages" aria-live="polite">
+                <div class="chat-empty" id="chatEmpty">
+                  Load any GGUF chat model on the right (<strong>SmolLM2-135M</strong>, <strong>Qwen2.5-0.5B</strong>, <strong>Llama-3.2-1B</strong>, or <strong>Qwen2.5-1.5B</strong>), then start chatting directly on <strong>WebGPU WGSL</strong> or <strong>Pure WASM 0-Import</strong>.<br />
+                  <span class="muted">Multi-turn KV cache stays live between turns — zero server uploads.</span>
+                </div>
+              </div>
+              <div class="chat-quick-chips" aria-label="Quick chat prompts">
+                <button type="button" class="pchip" data-chat="What is the capital of France? Answer in one sentence.">Capital of France?</button>
+                <button type="button" class="pchip" data-chat="Explain WebAssembly SIMD in two short sentences.">WebAssembly SIMD?</button>
+                <button type="button" class="pchip" data-chat="Thủ đô của Việt Nam là gì? Trả lời ngắn gọn.">Tiếng Việt: Thủ đô?</button>
+              </div>
+            </div>
+
+            <!-- Composer (shared #inPrompt across Chat and Raw modes) -->
+            <div class="prompt-chips" id="rawPromptChips" style="display:none" aria-label="Quick sample prompts">
+              <button class="pchip" data-prompt="Once upon a time, there was a little">Story: Once upon a time…</button>
+              <button class="pchip" data-prompt="Once upon a time, there was a big bear">Story: big bear</button>
+              <button class="pchip" data-prompt="The capital of France is Paris">France / Paris</button>
+              <button class="pchip" data-prompt="Once upon a time Alien WASM">Mini-GGUF</button>
+            </div>
+            <label class="field" style="margin-top:8px">
+              <span id="promptLabel">Message (Enter to send · Shift+Enter for newline)</span>
+              <textarea id="inPrompt" rows="2">What is the capital of France? Answer in one sentence.</textarea>
             </label>
-            <label class="field" style="margin-top:8px">Fallback Token IDs (only if no tokenizer/vocab is loaded)
+            <label class="field" id="fallbackIdsWrap" style="margin-top:8px; display:none">Fallback Token IDs (only if no tokenizer/vocab is loaded)
               <input type="text" id="inFallbackIds" value="1, 2, 3, 4, 5, 12, 33, 77, 5, 12, 33, 77" />
             </label>
-            <div class="row" style="margin-top:12px">
-              <button class="btn primary" id="btnGenerate">Generate (Stream)</button>
-              <button class="btn accent" id="btnSpec">SpecDecode (N-gram k=4)</button>
+            <div class="row" style="margin-top:10px">
+              <button class="btn primary" id="btnSendChat">Send</button>
+              <button class="btn danger" id="btnStop" style="display:none">■ Stop</button>
+              <button class="btn" id="btnNewChat">New Chat (Reset KV)</button>
+              <button class="btn primary" id="btnGenerate" style="display:none">Generate (Stream)</button>
+              <button class="btn accent" id="btnSpec" style="display:none">SpecDecode (N-gram k=4)</button>
             </div>
             <div class="kv-snap-row">
               <span class="strip-label">KV Snapshot</span>
@@ -125,35 +157,38 @@
               <input type="file" id="fileKvSnap" accept=".acstate,application/octet-stream" hidden />
               <span class="muted" id="kvSnapStatus" style="font-family:var(--mono); font-size:0.72rem;">ACST v1 binary state</span>
             </div>
-            <h3>Generated Output</h3>
-            <div class="output" id="genOut">Click "Generate (Stream)" or load a real Hugging Face GGUF model on the right (e.g. stories260K or stories15M) to run pure-Alien inference directly in WebAssembly…</div>
-            <div class="muted" id="genIds" style="margin-top:8px; font-family: var(--mono); word-break: break-all;"></div>
+
+            <div id="rawOutPane" style="display:none">
+              <h3>Generated Output</h3>
+              <div class="output" id="genOut">Click "Generate (Stream)" or load a real Hugging Face GGUF model on the right (e.g. SmolLM2-135M or stories15M) to run pure-Alien inference directly in WebAssembly or WebGPU…</div>
+              <div class="muted" id="genIds" style="margin-top:8px; font-family: var(--mono); word-break: break-all;"></div>
+            </div>
           </div>
 
           <div class="card">
-            <h2>Sampling Controls (O(V) Pure Alien)</h2>
+            <h2>Sampling Controls (O(V) Pure Alien / WebGPU)</h2>
             <div class="row">
-              <label class="field">Max Tokens: <strong id="vMaxTok">32</strong>
-                <input type="range" id="slMaxTok" min="4" max="64" step="1" value="32" />
+              <label class="field">Max Tokens: <strong id="vMaxTok">128</strong>
+                <input type="range" id="slMaxTok" min="4" max="256" step="4" value="128" />
               </label>
               <label class="field">Temperature: <strong id="vTemp">0.00</strong>
                 <input type="range" id="slTemp" min="0" max="2" step="0.05" value="0" />
               </label>
             </div>
             <div class="row" style="margin-top:8px">
-              <label class="field">Top-K (0=off): <strong id="vTopK">0</strong>
-                <input type="range" id="slTopK" min="0" max="128" step="4" value="0" />
+              <label class="field">Top-K (0=off): <strong id="vTopK">40</strong>
+                <input type="range" id="slTopK" min="0" max="128" step="4" value="40" />
               </label>
-              <label class="field">Top-P (0=off): <strong id="vTopP">0.00</strong>
-                <input type="range" id="slTopP" min="0" max="1" step="0.05" value="0" />
+              <label class="field">Top-P (0=off): <strong id="vTopP">0.90</strong>
+                <input type="range" id="slTopP" min="0" max="1" step="0.05" value="0.9" />
               </label>
             </div>
             <div class="row" style="margin-top:8px">
               <label class="field">Min-P (0=off): <strong id="vMinP">0.00</strong>
                 <input type="range" id="slMinP" min="0" max="0.5" step="0.01" value="0" />
               </label>
-              <label class="field">Repeat Penalty: <strong id="vRepPen">1.00</strong>
-                <input type="range" id="slRepPen" min="1.0" max="1.6" step="0.05" value="1.0" />
+              <label class="field">Repeat Penalty: <strong id="vRepPen">1.05</strong>
+                <input type="range" id="slRepPen" min="1.0" max="1.6" step="0.05" value="1.05" />
               </label>
             </div>
           </div>

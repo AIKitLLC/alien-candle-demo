@@ -1,7 +1,7 @@
 // web/sdk/alien_candle_sdk.d.ts -- TypeScript declarations for alien-candle zero-dep ESM SDK.
 
 export type BackendPreference = 'auto' | 'webgpu' | 'wasm';
-export type ChatTemplate = 'chatml' | 'llama3';
+export type ChatTemplate = 'raw' | 'chatml' | 'llama3';
 
 export interface AlienCandleCreateOptions {
   wasmUrl?: string | URL;

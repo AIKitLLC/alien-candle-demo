@@ -1,6 +1,7 @@
 // web/app.js -- High-taste UI controller, Left-to-Right Speed Ball Race engine,
 // OPFS caching, WebGPU backend probe, KV snapshots, Chat templates, and Vitals Scorecard.
-import { isWebGpuAvailable } from './webgpu_engine.js';
+import { WebGpuLlamaEngine, isWebGpuAvailable } from './webgpu_engine.js';
+import { buildGgufTokenizer, detectChatTemplate, formatChatTurn, getStopTokenIds } from './gguf_tokenizer.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -11,8 +12,17 @@ let refBench = null;
 let loadedModel = null;
 let activeModelName = 'SyntheticLlama (2L/128H)';
 let selectedBackend = 'auto';
+let activeEngineBackend = 'wasm';
 let webGpuDetected = false;
+let workerWebGpuReady = false;
+let mainThreadGpu = null;
+let mainThreadTok = null;
+let mainThreadAbort = false;
+let mainThreadLastUrl = null;
 let selectedChatTemplate = 'raw';
+let playgroundMode = 'chat';
+let chatHistory = [];
+let isGenerating = false;
 
 // Verified M1 Max Head-to-Head vs llama.cpp 1.2.0 (#123, SmolLM2-135M) fallback until benchmarks.json includes bench.h2h
 const FALLBACK_H2H_M1 = {
@@ -35,77 +45,91 @@ const BALL_THEMES = {
   slate:  { color: '#94a3b8', deep: '#475569', glow: 'rgba(148, 163, 184, 0.38)' },
 };
 
-// Curated CORS-verified GGUF sample models & HF tokenizers.
+// Curated CORS-verified (HTTP/2 200) GGUF chat & story presets (96 KB → 1.12 GB).
 const MODEL_PRESETS = [
   {
     id: 'smollm2-135m-q4_0',
     name: 'SmolLM2-135M-Instruct-Q4_0.gguf',
-    desc: 'Real 135M instruct model (30L / H=576 / 49kV). Loads directly in WASM with qmode=5 zero-F32-peak!',
+    desc: 'Real 135M instruct model (30L / H=576 / 49kV). Fastest 1-click chat on both WASM & WebGPU.',
     url: 'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_0.gguf',
-    size: '~92 MB',
-    speedBadge: 'Direct Q4_0 · 1-Click Chat',
+    size: '91.9 MB',
+    speedBadge: 'WASM + WebGPU · Fastest Chat',
     badgeClass: 'green',
     recommendedQuant: 5,
     chatTemplate: 'chatml',
-    prompt: 'The capital of France is',
+    prompt: 'What is the capital of France? Answer in one sentence.',
     canLoadInWasm: true,
     filename: 'SmolLM2-135M-Instruct-Q4_0.gguf',
   },
   {
-    id: 'smollm2-135m-q4km',
-    name: 'SmolLM2-135M-Instruct-Q4_K_M.gguf',
-    desc: 'K-quant 135M model (30L / H=576 / 49kV). Runs via qmode=5 (slower than Q4_0 in CPU WASM).',
-    url: 'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf',
-    size: '105.5 MB',
-    speedBadge: 'Direct Q4_K_M · Slower CPU',
-    badgeClass: 'amber',
+    id: 'smollm2-360m-q4_0',
+    name: 'SmolLM2-360M-Instruct-Q4_0.gguf',
+    desc: 'Balanced 360M instruct chat model (32L / H=960 / 49kV). Runs smoothly on WebGPU & WASM.',
+    url: 'https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/main/SmolLM2-360M-Instruct-Q4_0.gguf',
+    size: '229.7 MB',
+    speedBadge: 'WASM + WebGPU · Balanced',
+    badgeClass: 'green',
     recommendedQuant: 5,
     chatTemplate: 'chatml',
-    prompt: 'The capital of France is',
+    prompt: 'Explain WebAssembly SIMD in two short sentences.',
     canLoadInWasm: true,
-    filename: 'SmolLM2-135M-Instruct-Q4_K_M.gguf',
+    filename: 'SmolLM2-360M-Instruct-Q4_0.gguf',
   },
   {
-    id: 'stories260k',
-    name: 'TinyLlama stories260K.gguf',
-    desc: 'Real pretrained English story model (5L / H=64 / 512V). Instant browser test!',
-    url: 'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories260K.gguf',
-    size: '1.19 MB',
-    speedBadge: '~900–1,200 tok/s',
-    badgeClass: 'green',
-    recommendedQuant: 0,
-    chatTemplate: 'raw',
-    prompt: 'Once upon a time, there was a little',
+    id: 'qwen25-05b-q4_0',
+    name: 'Qwen2.5-0.5B-Instruct-Q4_0.gguf',
+    desc: 'Qwen2 with QKV bias (24L / H=896 / 151kV). Strong multilingual & Vietnamese chat.',
+    url: 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf',
+    size: '428.7 MB',
+    speedBadge: 'Multilingual · WebGPU / WASM',
+    badgeClass: 'cyan',
+    recommendedQuant: 5,
+    chatTemplate: 'chatml',
+    prompt: 'Thủ đô của Việt Nam là gì? Trả lời ngắn gọn.',
     canLoadInWasm: true,
-    filename: 'stories260K.gguf',
+    filename: 'qwen2.5-0.5b-instruct-q4_0.gguf',
+  },
+  {
+    id: 'llama32-1b-q4_0',
+    name: 'Llama-3.2-1B-Instruct-Q4_0.gguf',
+    desc: 'Meta 1B flagship instruct model (16L / H=2048 / 128kV). WebGPU fast / WASM 2 GiB.',
+    url: 'https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_0.gguf',
+    size: '773.0 MB',
+    speedBadge: '1B Flagship · WebGPU Fast',
+    badgeClass: 'purple',
+    recommendedQuant: 5,
+    chatTemplate: 'llama3',
+    prompt: 'What is the capital of France? Answer in one sentence.',
+    canLoadInWasm: true,
+    filename: 'Llama-3.2-1B-Instruct-Q4_0.gguf',
+  },
+  {
+    id: 'qwen25-15b-q4km',
+    name: 'Qwen2.5-1.5B-Instruct-Q4_K_M.gguf',
+    desc: 'Qwen2.5 1.5B K-quant chat model (28L / H=1536 / 151kV). WebGPU recommended (1.12 GB).',
+    url: 'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf',
+    size: '1.12 GB',
+    speedBadge: '1.5B Smart · WebGPU Fast',
+    badgeClass: 'purple',
+    recommendedQuant: 5,
+    chatTemplate: 'chatml',
+    prompt: 'Compare WebGPU and WebAssembly SIMD in two bullet points.',
+    canLoadInWasm: true,
+    filename: 'qwen2.5-1.5b-instruct-q4_k_m.gguf',
   },
   {
     id: 'stories15m-q4',
     name: 'TinyLlama stories15M-q4_0.gguf',
-    desc: 'Coherent 15M story model (6L / H=288 / 32kV). Best fast real-model WASM demo!',
+    desc: 'Coherent 15M story model (6L / H=288 / 32kV). Fast raw completion demo.',
     url: 'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q4_0.gguf',
     size: '19.1 MB',
-    speedBadge: '~193 tok/s (Q8_0)',
+    speedBadge: 'Instant Story Test',
     badgeClass: 'cyan',
-    recommendedQuant: 1,
+    recommendedQuant: 5,
     chatTemplate: 'raw',
     prompt: 'Once upon a time, there was a big bear',
     canLoadInWasm: true,
     filename: 'stories15M-q4_0.gguf',
-  },
-  {
-    id: 'stories15m-q8',
-    name: 'TinyLlama stories15M-q8_0.gguf',
-    desc: 'Higher-precision 15M GGUF weights (6L / H=288 / 32kV).',
-    url: 'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf',
-    size: '26.7 MB',
-    speedBadge: '~155 tok/s (Q8_0)',
-    badgeClass: 'cyan',
-    recommendedQuant: 1,
-    chatTemplate: 'raw',
-    prompt: 'Once upon a time, a little girl named Lily',
-    canLoadInWasm: true,
-    filename: 'stories15M-q8_0.gguf',
   },
   {
     id: 'mini-local',
@@ -113,27 +137,13 @@ const MODEL_PRESETS = [
     desc: 'Same-origin offline GGUF v3 sample (2L / H=64 / 64V) — zero external fetch.',
     url: './samples/mini_llama_q8.gguf',
     size: '96.4 KB',
-    speedBadge: 'Offline · Instant',
+    speedBadge: 'Offline · Zero Fetch',
     badgeClass: 'green',
     recommendedQuant: 5,
     chatTemplate: 'raw',
     prompt: 'Once upon a time Alien WASM',
     canLoadInWasm: true,
     filename: 'mini_llama_q8.gguf',
-  },
-  {
-    id: 'qwen25-05b-q4_0',
-    name: 'Qwen2.5-0.5B-Instruct-Q4_0.gguf',
-    desc: 'Qwen2 architecture with QKV bias (24L / H=896 / 151kV). Download or High-RAM WASM (qmode=5, CORS verified).',
-    url: 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf',
-    size: '428.7 MB',
-    speedBadge: 'Download / High-RAM WASM',
-    badgeClass: 'purple',
-    recommendedQuant: 5,
-    chatTemplate: 'chatml',
-    prompt: 'Explain WebAssembly SIMD in one sentence.',
-    canLoadInWasm: true,
-    filename: 'qwen2.5-0.5b-instruct-q4_0.gguf',
   },
 ];
 
@@ -780,14 +790,18 @@ function updateModelCards(info, modelLabel = null) {
     $('statKv').textContent = '0';
     return;
   }
+  activeEngineBackend = info.backend || activeEngineBackend || 'wasm';
+  const isGpu = activeEngineBackend === 'webgpu';
   const qNames = ['F32', 'Q8_0', 'Q4_LUT', 'Q4_LUT+FWHT64', 'Ternary-1.58b', 'Direct-GGUF (Q4/Q8/K)'];
+  const backendLabel = isGpu ? `WebGPU (${info.adapterName || 'WGSL'})` : 'Pure WASM 0-Import';
   $('statModel').textContent = `${info.layers}L · H=${info.hidden}`;
-  $('statModelSub').textContent = `${activeModelName} · V=${info.vocab.toLocaleString()} · ${qNames[info.quant_mode] || info.quant_mode}`;
-  $('statWeights').textContent = fmtBytes(info.weight_bytes);
-  $('statWeightsSub').textContent = `total ${fmtBytes(info.total_bytes)}`;
-  $('statKv').textContent = `${info.kv_seq_len} / ${info.max_seq}`;
-  $('statTok').textContent = info.has_tokenizer ? 'HF BPE' : (info.has_gguf_vocab ? 'GGUF SentencePiece' : 'ID Fallback');
-  const kvSupported = Boolean(info.hasKvSnapshot);
+  $('statModelSub').textContent = `${activeModelName} · V=${(info.vocab || 0).toLocaleString()} · ${backendLabel}`;
+  $('statWeights').textContent = fmtBytes(info.weight_bytes || info.weightBytes || 0);
+  $('statWeightsSub').textContent = `total ${fmtBytes(info.total_bytes || info.weight_bytes || 0)} · ${qNames[info.quant_mode] || 'Direct-GGUF'}`;
+  $('statKv').textContent = `${info.kv_seq_len ?? info.kvSeqLen ?? 0} / ${info.max_seq ?? info.maxSeq ?? 0}`;
+  const tokSrc = info.tokenizer_source || (info.has_tokenizer ? 'hf-bpe' : (info.has_gguf_vocab ? 'gguf-vocab' : 'fallback'));
+  $('statTok').textContent = `${isGpu ? '⚡ ' : ''}${tokSrc}`;
+  const kvSupported = Boolean(info.hasKvSnapshot) && !isGpu;
   if ($('btnKvSave')) $('btnKvSave').disabled = !kvSupported;
   if ($('btnKvRestore')) $('btnKvRestore').disabled = !kvSupported;
 }
@@ -836,7 +850,7 @@ function renderPresets() {
         </div>
       </div>
       <div class="preset-actions">
-        ${p.canLoadInWasm ? `<button class="preset-btn load" data-load-preset="${esc(p.id)}">▶ Load in WASM</button>` : ''}
+        ${p.canLoadInWasm ? `<button class="preset-btn load" data-load-preset="${esc(p.id)}">▶ Load &amp; Chat</button>` : ''}
         <a class="preset-btn" href="${esc(p.url)}" target="_blank" rel="noopener" download="${esc(p.filename)}">⬇ Download</a>
         <button class="preset-btn" data-copy-url="${esc(p.url)}">⧉ Copy URL</button>
       </div>
@@ -942,21 +956,165 @@ async function loadModelPreset(presetId) {
   await loadGgufFromUrl(p.url, p.name, p.recommendedQuant);
 }
 
+function setPlaygroundMode(mode) {
+  playgroundMode = mode === 'raw' ? 'raw' : 'chat';
+  document.querySelectorAll('#modeSwitcher .seg-pill').forEach((b) => {
+    b.classList.toggle('active', b.dataset.mode === playgroundMode);
+  });
+  const isChat = playgroundMode === 'chat';
+  if ($('chatPane')) $('chatPane').style.display = isChat ? '' : 'none';
+  if ($('rawOutPane')) $('rawOutPane').style.display = isChat ? 'none' : '';
+  if ($('rawPromptChips')) $('rawPromptChips').style.display = isChat ? 'none' : '';
+  if ($('fallbackIdsWrap')) $('fallbackIdsWrap').style.display = isChat ? 'none' : '';
+  if ($('btnSendChat')) $('btnSendChat').style.display = isChat ? '' : 'none';
+  if ($('btnNewChat')) $('btnNewChat').style.display = isChat ? '' : 'none';
+  if ($('btnGenerate')) $('btnGenerate').style.display = isChat ? 'none' : '';
+  if ($('btnSpec')) $('btnSpec').style.display = isChat ? 'none' : '';
+  if ($('promptLabel')) {
+    $('promptLabel').textContent = isChat
+      ? 'Message (Enter to send · Shift+Enter for newline)'
+      : 'Prompt text (auto-uses HF BPE or GGUF tokenizer)';
+  }
+}
+
+function setGeneratingState(busy) {
+  isGenerating = busy;
+  if ($('btnSendChat')) $('btnSendChat').disabled = busy;
+  if ($('btnGenerate')) $('btnGenerate').disabled = busy;
+  if ($('btnSpec')) $('btnSpec').disabled = busy;
+  if ($('btnStop')) $('btnStop').style.display = busy ? '' : 'none';
+}
+
+function clearChatUi() {
+  chatHistory = [];
+  const box = $('chatMessages');
+  if (!box) return;
+  box.innerHTML = `<div class="chat-empty" id="chatEmpty">Ready for a new conversation with <strong>${esc(activeModelName)}</strong> (${activeEngineBackend === 'webgpu' ? '⚡ WebGPU WGSL' : 'Pure WASM 0-Import'}).</div>`;
+}
+
+function appendChatBubble(role, text, metaHtml = '') {
+  const box = $('chatMessages');
+  const empty = $('chatEmpty');
+  if (empty) empty.remove();
+  const el = document.createElement('div');
+  el.className = `chat-bubble ${role}`;
+  const body = document.createElement('div');
+  body.className = 'chat-body';
+  body.textContent = text;
+  el.appendChild(body);
+  const meta = document.createElement('div');
+  meta.className = 'chat-meta';
+  meta.innerHTML = metaHtml;
+  el.appendChild(meta);
+  box.appendChild(el);
+  box.scrollTop = box.scrollHeight;
+  return { el, body, meta };
+}
+
+function renderBackendMeta(backend, text) {
+  const cls = backend === 'webgpu' ? 'webgpu' : 'wasm';
+  const label = backend === 'webgpu' ? '⚡ WebGPU' : 'WASM';
+  return `<span class="chat-backend-pill ${cls}">${label}</span><span>${esc(text)}</span>`;
+}
+
+async function fetchUrlWithProgressMain(url, label) {
+  const resp = await fetch(url, { mode: 'cors' });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
+  const total = parseInt(resp.headers.get('content-length') || '0', 10) || 0;
+  if (!resp.body?.getReader) {
+    const ab = await resp.arrayBuffer();
+    return new Uint8Array(ab);
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  let lastEmit = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.byteLength;
+    const now = performance.now();
+    if (now - lastEmit > 60 || (total > 0 && loaded >= total)) {
+      lastEmit = now;
+      const pct = total > 0 ? Math.min(92, Math.round((loaded / total) * 92)) : 50;
+      showLoadProgress(pct, `Downloading ${label}: ${(loaded / 1e6).toFixed(2)} MB (${pct}%)`);
+    }
+  }
+  const out = new Uint8Array(loaded);
+  let pos = 0;
+  for (const c of chunks) { out.set(c, pos); pos += c.byteLength; }
+  return out;
+}
+
+async function loadModelOnMainThreadWebGpu(u8, label) {
+  const t0 = performance.now();
+  if (!mainThreadGpu) {
+    mainThreadGpu = new WebGpuLlamaEngine({ maxSeq: 2048 });
+    await mainThreadGpu.init();
+  }
+  showLoadProgress(93, `Uploading ${label} to WebGPU VRAM…`);
+  await mainThreadGpu.loadGguf(u8, (pct, name) => {
+    showLoadProgress(92 + Math.round(pct * 0.07), `WebGPU upload ${pct}% (${name})`);
+  });
+  mainThreadTok = buildGgufTokenizer(mainThreadGpu.header);
+  activeEngineBackend = 'webgpu';
+  const gi = mainThreadGpu.getInfo();
+  const info = {
+    ...gi,
+    recommended_template: mainThreadTok?.recommendedTemplate || detectChatTemplate(mainThreadGpu.header),
+    tokenizer_source: mainThreadTok?.source || 'fallback',
+  };
+  return { info, loadMs: Number((performance.now() - t0).toFixed(2)) };
+}
+
+async function disposeMainThreadWebGpu() {
+  if (mainThreadGpu) {
+    try { mainThreadGpu.dispose(); } catch { /* ignore */ }
+    mainThreadGpu = null;
+  }
+  mainThreadTok = null;
+  mainThreadLastUrl = null;
+}
+
 async function loadGgufFromUrl(url, label, quantMode) {
   try {
-    setStatus('', `Streaming ${label} (qmode=${quantMode}) into WASM…`);
+    const useMainGpu = !workerWebGpuReady && webGpuDetected && (selectedBackend === 'auto' || selectedBackend === 'webgpu');
+    if (useMainGpu) {
+      setStatus('', `Downloading ${label} for WebGPU WGSL…`);
+      showLoadProgress(5, `Downloading ${label} for main-thread WebGPU…`);
+      const u8 = await fetchUrlWithProgressMain(url, label);
+      const { info, loadMs } = await loadModelOnMainThreadWebGpu(u8, label);
+      mainThreadLastUrl = { url, label, quantMode };
+      updateModelCards(info, label);
+      setChatTemplate(info.recommended_template || selectedChatTemplate || 'chatml');
+      setPlaygroundMode((info.recommended_template && info.recommended_template !== 'raw') ? 'chat' : 'raw');
+      clearChatUi();
+      showLoadProgress(100, `Ready: ${label} [WebGPU] · ${loadMs} ms`, 4500);
+      setStatus('ready', `Loaded ${label} on WebGPU (${info.adapterName}) in ${loadMs} ms`);
+      return;
+    }
+
+    await disposeMainThreadWebGpu();
+    setStatus('', `Loading ${label} (${selectedBackend})…`);
     showLoadProgress(5, `Checking OPFS cache / starting download: ${label}…`);
-    const res = await callWorker('loadGgufUrl', { url, label, quantMode, useCache: true }, (ev) => {
+    const res = await callWorker('loadGgufUrl', { url, label, quantMode, backend: selectedBackend, useCache: true }, (ev) => {
       showLoadProgress(ev.pct, ev.label);
     });
     updateModelCards(res.info, label);
+    if (res.recommendedTemplate) setChatTemplate(res.recommendedTemplate);
+    setPlaygroundMode((res.recommendedTemplate && res.recommendedTemplate !== 'raw') ? 'chat' : 'raw');
+    clearChatUi();
     const cacheTag = res.cacheHit ? 'OPFS cache HIT' : `dl ${res.dlMs} ms (saved to OPFS)`;
-    $('tokStatus').textContent = res.hasGgufSp
-      ? `Embedded GGUF SentencePiece vocab active (${res.info.vocab.toLocaleString()} tokens)`
-      : `Loaded model ${label} (vocab=${res.info.vocab.toLocaleString()})`;
-    showLoadProgress(100, `Loaded ${label} (${fmtBytes(res.bytes)}) · ${cacheTag} · parse ${res.loadMs} ms`, 4500);
-    setStatus('ready', `Loaded ${label} in ${res.loadMs} ms (${cacheTag}, qmode=${res.quantMode}) — click Generate (Stream)!`);
-    $('genOut').textContent = `Ready! ${label} loaded (${fmtBytes(res.info.weight_bytes)} weights in WASM, qmode=${res.quantMode}, ${cacheTag}).\nClick "Generate (Stream)" to run inference on "${$('inPrompt').value}".`;
+    const fbNote = res.fallbackReason ? ` · ${res.fallbackReason}` : '';
+    $('tokStatus').textContent = res.tokenizerSource !== 'fallback'
+      ? `GGUF tokenizer active: ${res.tokenizerSource} (${(res.info.vocab || 0).toLocaleString()} tokens)`
+      : `Loaded model ${label} (vocab=${(res.info.vocab || 0).toLocaleString()})`;
+    showLoadProgress(100, `Loaded ${label} [${res.backend.toUpperCase()}] (${fmtBytes(res.bytes)}) · ${cacheTag} · ${res.loadMs} ms`, 4500);
+    setStatus('ready', `Loaded ${label} on ${res.backend.toUpperCase()} in ${res.loadMs} ms (${cacheTag})${fbNote}`);
+    if ($('genOut')) {
+      $('genOut').textContent = `Ready! ${label} loaded on ${res.backend.toUpperCase()} (${fmtBytes(res.info.weight_bytes)} weights, ${cacheTag}).`;
+    }
     refreshOpfsStatus();
   } catch (err) {
     showLoadProgress(0, `Error: ${err.message}`);
@@ -1049,21 +1207,55 @@ $('btnLoadSynth').addEventListener('click', async () => {
   }
 });
 
-// Backend Switcher pills
+// Mode Switcher (Chat vs Raw / SpecDecode)
+document.querySelectorAll('#modeSwitcher .seg-pill').forEach((btn) => {
+  btn.addEventListener('click', () => setPlaygroundMode(btn.dataset.mode));
+});
+
+// Quick Chat Prompt Chips
+document.querySelectorAll('[data-chat]').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    $('inPrompt').value = chip.dataset.chat;
+    if (playgroundMode !== 'chat') setPlaygroundMode('chat');
+  });
+});
+
+// Backend Switcher pills (actually reloads cached model on chosen backend!)
 document.querySelectorAll('#backendSwitcher .seg-pill').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    selectedBackend = btn.dataset.backend;
+  btn.addEventListener('click', async () => {
+    const nextPref = btn.dataset.backend;
+    selectedBackend = nextPref;
     document.querySelectorAll('#backendSwitcher .seg-pill').forEach((b) => {
       b.classList.toggle('active', b === btn);
     });
-    if (selectedBackend === 'webgpu' && !webGpuDetected) {
-      setStatus('', 'WebGPU adapter unavailable in this browser — execution will run on Pure WASM 0-Import fallback.');
-    } else if (selectedBackend === 'webgpu' && webGpuDetected) {
-      setStatus('ready', 'WebGPU WGSL backend selected (adapter ready; falls back to WASM for Q4_1 / unsupported ops).');
-    } else if (selectedBackend === 'wasm') {
-      setStatus('ready', 'Pure WASM 0-Import backend pinned (v128 SIMD).');
-    } else {
-      setStatus('ready', `Auto backend active (${webGpuDetected ? 'WebGPU -> WASM' : 'WASM 0-Import'}).`);
+    if (nextPref === 'webgpu' && !webGpuDetected) {
+      setStatus('', 'WebGPU adapter unavailable in this browser — staying on Pure WASM 0-Import.');
+      return;
+    }
+    try {
+      if (nextPref === 'wasm' && mainThreadGpu) {
+        const last = mainThreadLastUrl;
+        await disposeMainThreadWebGpu();
+        await callWorker('setBackendPref', { backend: 'wasm' });
+        if (last) await loadGgufFromUrl(last.url, last.label, last.quantMode);
+        else setStatus('ready', 'Pure WASM 0-Import backend active.');
+        return;
+      }
+      if (!workerWebGpuReady && webGpuDetected && (nextPref === 'webgpu' || nextPref === 'auto')) {
+        setStatus('ready', 'WebGPU ready (main-thread fallback) — load any model to run on GPU.');
+        return;
+      }
+      setStatus('', `Switching backend to ${nextPref.toUpperCase()}…`);
+      const res = await callWorker('switchBackend', { backend: nextPref });
+      if (res.switched && res.info) {
+        updateModelCards(res.info, activeModelName);
+        clearChatUi();
+        setStatus('ready', `Switched ${activeModelName} to ${res.backend.toUpperCase()} in ${res.loadMs} ms (OPFS cached).`);
+      } else {
+        setStatus('ready', `Backend preference set to ${nextPref.toUpperCase()} (active: ${res.activeBackend.toUpperCase()}).`);
+      }
+    } catch (err) {
+      setStatus('err', `Backend switch error: ${err.message}`);
     }
   });
 });
@@ -1125,10 +1317,151 @@ $('fileKvSnap').addEventListener('change', async () => {
   }
 });
 
-// Generate streaming
+// Stop active generation
+$('btnStop').addEventListener('click', async () => {
+  mainThreadAbort = true;
+  try { await callWorker('abort'); } catch { /* ignore */ }
+});
+
+// New Chat (Reset KV cache)
+$('btnNewChat').addEventListener('click', async () => {
+  if (isGenerating) return;
+  try {
+    if (mainThreadGpu?.header) {
+      mainThreadGpu.resetKv();
+      updateModelCards(mainThreadGpu.getInfo());
+    } else {
+      const res = await callWorker('resetKv');
+      if (res?.info) updateModelCards(res.info);
+    }
+    clearChatUi();
+    setStatus('ready', 'Conversation cleared (KV cache reset to 0).');
+  } catch (err) {
+    setStatus('err', `Reset KV error: ${err.message}`);
+  }
+});
+
+async function runMainThreadChatTurn(userText, systemPrompt, tpl, isFirstTurn, assistantBubble) {
+  mainThreadAbort = false;
+  if (isFirstTurn) mainThreadGpu.resetKv();
+  const formatted = formatChatTurn('user', userText, tpl, isFirstTurn, systemPrompt);
+  const addBos = tpl === 'llama3' ? false : (isFirstTurn ? undefined : false);
+  const promptIds = mainThreadTok ? mainThreadTok.encode(formatted, { addBos }) : [1];
+  const stopList = tpl === 'llama3'
+    ? ['<|eot_id|>', '<|end_of_text|>', '<|eom_id|>']
+    : (tpl === 'chatml' ? ['<|im_end|>', '<|endoftext|>', '</s>'] : []);
+  const stopIds = new Set(mainThreadTok ? getStopTokenIds(mainThreadTok, tpl) : []);
+  const sd = mainThreadTok ? mainThreadTok.createStreamDecoder({ skipSpecial: false }) : null;
+  const maxTokens = parseInt($('slMaxTok').value, 10);
+  const samplerOpts = {
+    temperature: parseFloat($('slTemp').value),
+    topK: parseInt($('slTopK').value, 10),
+    topP: parseFloat($('slTopP').value),
+    minP: parseFloat($('slMinP').value),
+    repeatPenalty: parseFloat($('slRepPen').value),
+    seed: parseInt($('inSeed').value, 10) || 42,
+  };
+  const tPf0 = performance.now();
+  let tok = await mainThreadGpu.prefill(promptIds, samplerOpts);
+  const prefillMs = performance.now() - tPf0;
+  const tDec0 = performance.now();
+  let accum = '';
+  let emitted = 0;
+  for (let i = 0; i < maxTokens && !mainThreadAbort; i++) {
+    if (i > 0) tok = await mainThreadGpu.step(tok, { ...samplerOpts, seed: -1 });
+    if (stopIds.has(tok)) break;
+    const piece = sd ? sd.push(tok) : `<tok:${tok}>`;
+    accum += piece;
+    emitted++;
+    let cut = -1;
+    for (const s of stopList) {
+      const idx = accum.indexOf(s);
+      if (idx >= 0 && (cut < 0 || idx < cut)) cut = idx;
+    }
+    const dt = Math.max(0.001, performance.now() - tDec0);
+    const decTokS = emitted > 1 ? (((emitted - 1) * 1000) / dt).toFixed(2) : '—';
+    if (cut >= 0) {
+      accum = accum.slice(0, cut);
+      assistantBubble.body.textContent = accum;
+      assistantBubble.meta.innerHTML = renderBackendMeta('webgpu', `${decTokS} tok/s · prefill ${prefillMs.toFixed(1)} ms`);
+      break;
+    }
+    assistantBubble.body.textContent = accum;
+    assistantBubble.meta.innerHTML = renderBackendMeta('webgpu', `${decTokS} tok/s · prefill ${prefillMs.toFixed(1)} ms`);
+    $('statSpeed').textContent = `${decTokS} tok/s`;
+    $('statSpeedSub').textContent = `WebGPU · prefill ${prefillMs.toFixed(1)} ms`;
+  }
+  updateModelCards(mainThreadGpu.getInfo());
+  return { text: accum, prefillMs, emitted };
+}
+
+async function sendChatTurn() {
+  if (isGenerating) return;
+  const userText = $('inPrompt').value.trim();
+  if (!userText) return;
+  const systemPrompt = $('inSystemPrompt')?.value || '';
+  const tpl = selectedChatTemplate === 'raw' ? 'chatml' : selectedChatTemplate;
+  const isFirstTurn = chatHistory.length === 0;
+
+  appendChatBubble('user', userText, `<span>Turn ${Math.floor(chatHistory.length / 2) + 1} · ${esc(tpl)}</span>`);
+  const aBubble = appendChatBubble('assistant', '…', renderBackendMeta(activeEngineBackend, 'prefilling…'));
+  $('inPrompt').value = '';
+  setGeneratingState(true);
+  setStatus('', `Generating reply on ${activeEngineBackend.toUpperCase()}…`);
+
+  try {
+    let finalText = '';
+    if (mainThreadGpu?.header) {
+      const r = await runMainThreadChatTurn(userText, systemPrompt, tpl, isFirstTurn, aBubble);
+      finalText = r.text;
+      setStatus('ready', `Replied on WebGPU (${r.emitted} tok, prefill ${r.prefillMs.toFixed(1)} ms)`);
+    } else {
+      const res = await callWorker('chatTurn', {
+        userText,
+        systemPrompt,
+        chatTemplate: tpl,
+        isFirstTurn,
+        fallbackIds: parseFallbackIds($('inFallbackIds').value),
+        maxTokens: parseInt($('slMaxTok').value, 10),
+        temp: parseFloat($('slTemp').value),
+        topK: parseInt($('slTopK').value, 10),
+        topP: parseFloat($('slTopP').value),
+        minP: parseFloat($('slMinP').value),
+        repeatPenalty: parseFloat($('slRepPen').value),
+        seed: parseInt($('inSeed').value, 10) || 42,
+      }, (ev) => {
+        aBubble.body.textContent = ev.fullText ?? (aBubble.body.textContent + ev.piece);
+        aBubble.meta.innerHTML = renderBackendMeta(ev.backend || activeEngineBackend, `${ev.decodeTokS || '—'} tok/s · prefill ${ev.prefillMs} ms · ${ev.tokenizerSource}`);
+        $('statSpeed').textContent = `${ev.decodeTokS || '—'} tok/s`;
+        $('statSpeedSub').textContent = `${(ev.backend || activeEngineBackend).toUpperCase()} · prefill ${ev.prefillMs} ms`;
+        $('chatMessages').scrollTop = $('chatMessages').scrollHeight;
+      });
+      finalText = res.text;
+      aBubble.body.textContent = finalText || '(empty reply)';
+      aBubble.meta.innerHTML = renderBackendMeta(res.backend, `${res.decodeTokS} tok/s · ${res.genIds.length} tok · prefill ${res.prefillMs} ms · ${res.tokenizerSource}`);
+      updateModelCards(res.info);
+      setStatus('ready', `Replied on ${res.backend.toUpperCase()} (${res.genIds.length} tok, ${res.decodeTokS} tok/s decode)`);
+    }
+    chatHistory.push({ role: 'user', content: userText }, { role: 'assistant', content: finalText });
+  } catch (err) {
+    aBubble.body.textContent = `Error: ${err.message}`;
+    setStatus('err', `Chat error: ${err.message}`);
+  } finally {
+    setGeneratingState(false);
+  }
+}
+
+$('btnSendChat').addEventListener('click', sendChatTurn);
+$('inPrompt').addEventListener('keydown', (ev) => {
+  if (playgroundMode === 'chat' && ev.key === 'Enter' && !ev.shiftKey) {
+    ev.preventDefault();
+    sendChatTurn();
+  }
+});
+
+// Generate streaming (Raw / SpecDecode mode)
 $('btnGenerate').addEventListener('click', async () => {
-  $('btnGenerate').disabled = true;
-  $('btnSpec').disabled = true;
+  setGeneratingState(true);
   $('genOut').textContent = '';
   const idsOut = [];
   try {
@@ -1136,7 +1469,7 @@ $('btnGenerate').addEventListener('click', async () => {
     const chatPayload = selectedChatTemplate !== 'raw'
       ? { chatMessages: [{ role: 'user', content: promptVal }], chatTemplate: selectedChatTemplate }
       : { promptText: promptVal, chatTemplate: 'raw' };
-    setStatus('', `Running pure-Alien WASM inference (${selectedChatTemplate})…`);
+    setStatus('', `Running ${activeEngineBackend.toUpperCase()} inference (${selectedChatTemplate})…`);
     const res = await callWorker('generate', {
       ...chatPayload,
       fallbackIds: parseFallbackIds($('inFallbackIds').value),
@@ -1149,21 +1482,20 @@ $('btnGenerate').addEventListener('click', async () => {
       seed: parseInt($('inSeed').value, 10) || 42,
     }, (ev) => {
       idsOut.push(ev.tok);
-      $('genOut').textContent += ev.piece;
-      $('genIds').textContent = `[${ev.tokenizerSource} · ${selectedChatTemplate}] ids (${idsOut.length}): [${idsOut.join(', ')}]`;
+      $('genOut').textContent = ev.fullText ?? ($('genOut').textContent + ev.piece);
+      $('genIds').textContent = `[${ev.backend || activeEngineBackend} · ${ev.tokenizerSource} · ${selectedChatTemplate}] ids (${idsOut.length}): [${idsOut.join(', ')}]`;
       $('statSpeed').textContent = `${ev.decodeTokS || '—'} tok/s`;
       $('statSpeedSub').textContent = `prefill ${ev.prefillMs} ms`;
     });
     updateModelCards(res.info);
     $('statSpeed').textContent = `${res.decodeTokS} tok/s`;
     $('statSpeedSub').textContent = `e2e ${res.tokS} tok/s · prefill ${res.prefillMs} ms`;
-    $('genIds').textContent = `[${res.tokenizerSource} · ${res.chatTemplate}] prompt=[${res.promptIds.join(', ')}] → gen (${res.genIds.length})=[${res.genIds.join(', ')}]`;
-    setStatus('ready', `Generated ${res.genIds.length} tokens in ${(res.prefillMs + res.decodeMs).toFixed(1)} ms (${res.decodeTokS} tok/s decode)`);
+    $('genIds').textContent = `[${res.backend} · ${res.tokenizerSource} · ${res.chatTemplate}] prompt=[${res.promptIds.join(', ')}] → gen (${res.genIds.length})=[${res.genIds.join(', ')}]`;
+    setStatus('ready', `Generated ${res.genIds.length} tokens on ${res.backend.toUpperCase()} in ${(res.prefillMs + res.decodeMs).toFixed(1)} ms (${res.decodeTokS} tok/s decode)`);
   } catch (err) {
     setStatus('err', `Generate error: ${err.message}`);
   } finally {
-    $('btnGenerate').disabled = false;
-    $('btnSpec').disabled = false;
+    setGeneratingState(false);
   }
 });
 
@@ -1212,13 +1544,35 @@ function wireDropzone(zoneId, inputId, onFile) {
 
 wireDropzone('dzGguf', 'fileGguf', async (file) => {
   try {
-    setStatus('', `Parsing ${file.name} (${fmtBytes(file.size)}) locally in WASM…`);
-    const buf = await file.arrayBuffer();
     const qm = parseInt($('selQuant').value, 10);
-    const res = await callWorker('loadGguf', { buffer: buf, quantMode: qm });
+    const useMainGpu = !workerWebGpuReady && webGpuDetected && (selectedBackend === 'auto' || selectedBackend === 'webgpu');
+    if (useMainGpu) {
+      setStatus('', `Loading local ${file.name} (${fmtBytes(file.size)}) into WebGPU WGSL…`);
+      const u8 = new Uint8Array(await file.arrayBuffer());
+      const { info, loadMs } = await loadModelOnMainThreadWebGpu(u8, file.name);
+      mainThreadLastUrl = null;
+      updateModelCards(info, file.name);
+      if (info.recommended_template) setChatTemplate(info.recommended_template);
+      setPlaygroundMode((info.recommended_template && info.recommended_template !== 'raw') ? 'chat' : 'raw');
+      clearChatUi();
+      showLoadProgress(100, `Loaded ${file.name} [WebGPU] · ${loadMs} ms`, 4500);
+      setStatus('ready', `Loaded local GGUF ${file.name} on WebGPU (${info.adapterName}) in ${loadMs} ms (0 bytes uploaded)`);
+      return;
+    }
+    await disposeMainThreadWebGpu();
+    setStatus('', `Parsing ${file.name} (${fmtBytes(file.size)}) locally on ${selectedBackend.toUpperCase()}…`);
+    const buf = await file.arrayBuffer();
+    const res = await callWorker('loadGguf', { buffer: buf, quantMode: qm, backend: selectedBackend }, (ev) => {
+      showLoadProgress(ev.pct, ev.label);
+    });
     updateModelCards(res.info, file.name);
-    setStatus('ready', `Loaded GGUF ${file.name} in ${res.loadMs} ms (0 bytes uploaded)`);
+    if (res.recommendedTemplate) setChatTemplate(res.recommendedTemplate);
+    setPlaygroundMode((res.recommendedTemplate && res.recommendedTemplate !== 'raw') ? 'chat' : 'raw');
+    clearChatUi();
+    showLoadProgress(100, `Loaded ${file.name} [${res.backend.toUpperCase()}] · ${res.loadMs} ms`, 4500);
+    setStatus('ready', `Loaded local GGUF ${file.name} on ${res.backend.toUpperCase()} in ${res.loadMs} ms (0 bytes uploaded)`);
   } catch (err) {
+    showLoadProgress(0, `Error: ${err.message}`);
     setStatus('err', `GGUF load error: ${err.message}`);
   }
 });
@@ -1559,6 +1913,7 @@ async function loadVitals() {
 // ---- Boot ----
 async function boot() {
   renderPresets();
+  setPlaygroundMode('chat');
   probeWebGpuUi();
   loadVitals();
   try {
@@ -1568,6 +1923,7 @@ async function boot() {
 
   try {
     const { wasmMeta } = await callWorker('init');
+    workerWebGpuReady = Boolean(wasmMeta.webgpuAvailable);
     $('badgeWasmSize').textContent = `WASM ${(wasmMeta.rawBytes / 1024).toFixed(1)} KB`;
     refreshOpfsStatus();
     const synth = await callWorker('initSynthetic', {
@@ -1577,7 +1933,7 @@ async function boot() {
     const tokRes = await callWorker('loadTokenizer', { buffer: tokBuf });
     updateModelCards(tokRes.info, 'SyntheticLlama (2L/128H)');
     runTokenize();
-    setStatus('ready', `WASM ready in ${wasmMeta.coldMs} ms · 0 imports · SyntheticLlama Q8_0 (${synth.loadMs} ms) + Demo BPE loaded${wasmMeta.hasKvSnapshot ? ' · KV Snapshot ready' : ''}`);
+    setStatus('ready', `WASM ready in ${wasmMeta.coldMs} ms · 0 imports${wasmMeta.chunkedIngest ? ' · 2 GiB chunked GGUF' : ''}${workerWebGpuReady ? ' · WebGPU Ready' : ''} · SyntheticLlama Q8_0 (${synth.loadMs} ms)`);
   } catch (err) {
     setStatus('err', `Boot error: ${err.message}`);
   }

@@ -1,43 +1,32 @@
-// web/worker.js -- Web Worker hosting alien_candle.wasm (0 host imports, WASM v128 SIMD).
-// Keeps all LLM inference, GGUF parsing, OPFS caching, KV snapshots, tokenization, and benchmarks off the UI main thread.
+// web/worker.js -- Web Worker hosting alien_candle.wasm (0 host imports, v128 SIMD)
+// and WebGpuLlamaEngine (16 WGSL kernels). Runs ALL model loading, OPFS caching,
+// chunked GGUF streaming, BPE/SentencePiece tokenization, and multi-turn chat off the UI thread.
 import { OpfsModelCache } from './opfs_cache.js';
+import { WebGpuLlamaEngine, isWebGpuAvailable } from './webgpu_engine.js';
+import {
+  buildGgufTokenizer,
+  detectChatTemplate,
+  formatChat,
+  formatChatTurn,
+  getStopTokenIds,
+} from './gguf_tokenizer.js';
+
+export { formatChat };
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const opfsCache = new OpfsModelCache();
+const CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB chunked WASM ingest staging buffer
 
 let e = null;
 let wasmMeta = null;
-let ggufVocab = null;
-
-export function formatChat(messages, template = 'chatml') {
-  if (!Array.isArray(messages)) throw new TypeError('messages must be an array');
-  const tpl = String(template || 'raw').toLowerCase();
-  if (tpl === 'raw') {
-    return messages.map((m) => String(m?.content ?? '')).join('\n');
-  }
-  if (tpl === 'chatml') {
-    let out = '';
-    for (const msg of messages) {
-      const role = String(msg?.role || 'user');
-      const content = String(msg?.content ?? '');
-      out += `<|im_start|>${role}\n${content}<|im_end|>\n`;
-    }
-    out += '<|im_start|>assistant\n';
-    return out;
-  }
-  if (tpl === 'llama3') {
-    let out = '<|begin_of_text|>';
-    for (const msg of messages) {
-      const role = String(msg?.role || 'user');
-      const content = String(msg?.content ?? '');
-      out += `<|start_header_id|>${role}<|end_header_id|>\n\n${content}<|eot_id|>`;
-    }
-    out += '<|start_header_id|>assistant<|end_header_id|>\n\n';
-    return out;
-  }
-  throw new Error(`Unsupported chat template: "${template}" (expected 'raw', 'chatml', or 'llama3')`);
-}
+let webgpuEngine = null;
+let workerWebGpuReady = false;
+let activeBackend = 'wasm'; // 'wasm' | 'webgpu'
+let requestedBackend = 'auto'; // 'auto' | 'wasm' | 'webgpu'
+let ggufTok = null;
+let lastLoadedSource = null; // { kind: 'url', url, label, quantMode } | null
+let abortRequested = false;
 
 function isCacheableUrl(url) {
   if (!url || typeof url !== 'string') return false;
@@ -47,8 +36,8 @@ function isCacheableUrl(url) {
 
 function alloc(sz) {
   const n = Math.max(1, sz | 0);
-  const p = e.alien_wasm_alloc(n);
-  if (p <= 0) throw new Error(`alien_wasm_alloc(${n}) failed`);
+  const p = e.alien_wasm_alloc(n) >>> 0;
+  if (p === 0) throw new Error(`alien_wasm_alloc(${n}) failed (WASM linear memory limit reached)`);
   return { p, n };
 }
 
@@ -82,7 +71,7 @@ function withI32s(arr, fn) {
 
 function lastError() {
   try {
-    const p = e.alien_last_error ? e.alien_last_error() : 0;
+    const p = e.alien_last_error ? (e.alien_last_error() >>> 0) : 0;
     if (!p) return '';
     const u8 = new Uint8Array(e.memory.buffer, p, Math.min(256, e.memory.buffer.byteLength - p));
     const z = u8.indexOf(0);
@@ -137,143 +126,64 @@ function readI32s(fnCall, initCap = 128) {
   throw new Error('Exceeded encode -6 resize retries');
 }
 
-// Parse GGUF v2/v3 metadata header in pure JS to enable SentencePiece prompt encoding
-// for embedded-vocab GGUF models (e.g., stories260K.gguf, stories15M-q4_0.gguf, mini_llama_q8.gguf).
-function parseGgufVocab(u8) {
+function hasChunkedIngest() {
+  return Boolean(
+    e &&
+    typeof e.ac_wasm_gguf_begin === 'function' &&
+    typeof e.ac_wasm_gguf_chunk === 'function' &&
+    typeof e.ac_wasm_gguf_finish === 'function'
+  );
+}
+
+function loadGgufIntoWasmChunked(u8, qm, onProgress) {
+  const total = u8.byteLength;
+  if (!hasChunkedIngest()) {
+    const rc = withBytes(u8, (p, n) => e.ac_wasm_load_gguf(p, n, qm));
+    if (rc !== 0) throw new Error(`load_gguf rc=${rc} (quantMode=${qm}) ${lastError()}`);
+    return;
+  }
+  const rcB = e.ac_wasm_gguf_begin(total);
+  if (rcB !== 0) throw new Error(`gguf_begin(${total}) rc=${rcB} ${lastError()}`);
+
+  const stageSz = Math.min(CHUNK_BYTES, total);
+  const stage = alloc(stageSz);
   try {
-    if (u8.byteLength < 24) return null;
-    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-    if (u8[0] !== 0x47 || u8[1] !== 0x47 || u8[2] !== 0x55 || u8[3] !== 0x46) return null;
-    const ver = dv.getUint32(4, true);
-    if (ver < 2 || ver > 3) return null;
-    let off = 16; // magic(4) + ver(4) + tensor_count(8)
-    const nkv = Number(dv.getBigUint64(off, true));
-    off += 8;
-    const readStr = () => {
-      if (off + 8 > u8.byteLength) throw new Error('eof');
-      const n = Number(dv.getBigUint64(off, true));
-      off += 8;
-      if (n < 0 || off + n > u8.byteLength) throw new Error('eof');
-      const s = dec.decode(u8.subarray(off, off + n));
+    let off = 0;
+    while (off < total) {
+      const n = Math.min(CHUNK_BYTES, total - off);
+      new Uint8Array(e.memory.buffer, stage.p, n).set(u8.subarray(off, off + n));
+      const rcC = e.ac_wasm_gguf_chunk(stage.p, n);
+      if (rcC < 0) throw new Error(`gguf_chunk(${off}, ${n}) rc=${rcC} ${lastError()}`);
       off += n;
-      return s;
-    };
-    const skipVal = (t) => {
-      if (t === 0 || t === 1 || t === 7) off += 1;
-      else if (t === 2 || t === 3) off += 2;
-      else if (t === 4 || t === 5 || t === 6) off += 4;
-      else if (t === 10 || t === 11 || t === 12) off += 8;
-      else if (t === 8) readStr();
-      else if (t === 9) {
-        const et = dv.getUint32(off, true); off += 4;
-        const n = Number(dv.getBigUint64(off, true)); off += 8;
-        if (et === 0 || et === 1 || et === 7) off += n;
-        else if (et === 2 || et === 3) off += n * 2;
-        else if (et === 4 || et === 5 || et === 6) off += n * 4;
-        else if (et === 10 || et === 11 || et === 12) off += n * 8;
-        else for (let i = 0; i < n; i++) skipVal(et);
-      } else {
-        throw new Error('bad type');
-      }
-    };
-    let tokens = null;
-    let bosId = -1;
-    let eosId = 2;
-    let modelType = 'llama';
-    for (let i = 0; i < nkv; i++) {
-      if (off + 8 > u8.byteLength) break;
-      const key = readStr();
-      const vt = dv.getUint32(off, true);
-      off += 4;
-      if (key === 'tokenizer.ggml.tokens' && vt === 9) {
-        const et = dv.getUint32(off, true); off += 4;
-        const n = Number(dv.getBigUint64(off, true)); off += 8;
-        if (et !== 8 || n > 300000) return null;
-        tokens = new Array(n);
-        for (let j = 0; j < n; j++) tokens[j] = readStr();
-      } else if (key === 'tokenizer.ggml.bos_token_id' && (vt === 4 || vt === 5)) {
-        bosId = dv.getUint32(off, true); off += 4;
-      } else if (key === 'tokenizer.ggml.eos_token_id' && (vt === 4 || vt === 5)) {
-        eosId = dv.getUint32(off, true); off += 4;
-      } else if (key === 'tokenizer.ggml.model' && vt === 8) {
-        modelType = readStr();
-      } else {
-        skipVal(vt);
-      }
+      onProgress?.(off, total);
     }
-    if (!tokens || tokens.length === 0) return null;
-    const tokenToId = new Map();
-    const byteToId = new Map();
-    let maxTokenLen = 1;
-    let hasSp = false;
-    for (let i = 0; i < tokens.length; i++) {
-      const tok = tokens[i];
-      if (!tokenToId.has(tok)) tokenToId.set(tok, i);
-      if (tok.includes('\u2581')) hasSp = true;
-      if (tok.length <= 48 && tok.length > maxTokenLen) maxTokenLen = tok.length;
-      if (tok.length === 6 && tok.startsWith('<0x') && tok.endsWith('>')) {
-        const bv = parseInt(tok.slice(3, 5), 16);
-        if (Number.isFinite(bv)) byteToId.set(bv, i);
-      }
-    }
-    if (bosId < 0 && tokenToId.has('<s>')) bosId = tokenToId.get('<s>');
-    if (bosId >= tokens.length) bosId = -1;
-    return { tokens, tokenToId, byteToId, maxTokenLen, hasSp, bosId, eosId, modelType };
-  } catch {
-    return null;
+  } finally {
+    free(stage);
   }
-}
-
-function encodeWithGgufVocab(text, vocab) {
-  const ids = [];
-  if (vocab.bosId >= 0) ids.push(vocab.bosId);
-  if (!text || text.length === 0) return ids.length > 0 ? ids : [1];
-  const norm = vocab.hasSp
-    ? (text.startsWith(' ') || text.startsWith('\u2581') ? text : ` ${text}`).replace(/ /g, '\u2581').replace(/\n/g, '<0x0A>')
-    : text;
-  let i = 0;
-  while (i < norm.length) {
-    const maxL = Math.min(vocab.maxTokenLen, norm.length - i);
-    let matchedId = -1;
-    let matchedLen = 0;
-    for (let l = maxL; l >= 1; l--) {
-      const cand = norm.slice(i, i + l);
-      const id = vocab.tokenToId.get(cand);
-      if (id !== undefined) {
-        matchedId = id;
-        matchedLen = l;
-        break;
-      }
-    }
-    if (matchedId >= 0) {
-      ids.push(matchedId);
-      i += matchedLen;
-    } else {
-      const ch = norm[i];
-      const bs = enc.encode(ch);
-      for (const b of bs) {
-        const bid = vocab.byteToId.get(b);
-        if (bid !== undefined) ids.push(bid);
-      }
-      i += 1;
-    }
-  }
-  return ids.length > 0 ? ids : [vocab.bosId >= 0 ? vocab.bosId : 1];
-}
-
-function formatPiece(piece, isGgufSp) {
-  if (!isGgufSp) return piece;
-  return piece
-    .replaceAll('<s>', '')
-    .replaceAll('</s>', '')
-    .replaceAll('\u2581', ' ')
-    .replaceAll('<0x0A>', '\n');
+  const rcF = e.ac_wasm_gguf_finish(qm);
+  if (rcF !== 0) throw new Error(`gguf_finish(qmode=${qm}) rc=${rcF} ${lastError()}`);
 }
 
 function modelInfo() {
+  if (activeBackend === 'webgpu' && webgpuEngine?.header) {
+    const gi = webgpuEngine.getInfo();
+    return {
+      ...gi,
+      backend: 'webgpu',
+      has_gguf_vocab: Boolean(ggufTok),
+      has_tokenizer: false,
+      recommended_template: ggufTok?.recommendedTemplate || detectChatTemplate(webgpuEngine.header),
+      tokenizer_source: ggufTok?.source || 'fallback',
+      hasKvSnapshot: false,
+    };
+  }
   const raw = JSON.parse(readUtf8((p, c) => e.ac_wasm_model_info(p, c), 512));
+  const recTpl = ggufTok?.recommendedTemplate || 'raw';
   return {
     ...raw,
+    backend: 'wasm',
+    recommended_template: raw.has_tokenizer ? recTpl : recTpl,
+    tokenizer_source: currentTokenizerSource(raw),
     hasKvSnapshot: Boolean(
       typeof e.ac_wasm_kv_save_snapshot === 'function' &&
       typeof e.ac_wasm_kv_load_snapshot === 'function'
@@ -282,8 +192,8 @@ function modelInfo() {
 }
 
 function currentTokenizerSource(info) {
-  if (info.has_tokenizer) return 'hf-bpe';
-  if (info.has_gguf_vocab && ggufVocab) return ggufVocab.hasSp ? 'gguf-sp' : 'gguf-vocab';
+  if (activeBackend !== 'webgpu' && info?.has_tokenizer) return 'hf-bpe';
+  if (ggufTok) return ggufTok.source;
   return 'fallback';
 }
 
@@ -309,6 +219,7 @@ async function initWasm() {
   if (imports.length !== 0) throw new Error(`Unexpected host imports: ${imports.length}`);
   const inst = await WebAssembly.instantiate(mod, {});
   e = inst.exports;
+  workerWebGpuReady = await isWebGpuAvailable();
   const coldMs = performance.now() - t0;
   wasmMeta = {
     abi: e.ac_wasm_abi_version(),
@@ -316,6 +227,8 @@ async function initWasm() {
     imports: imports.length,
     coldMs: Number(coldMs.toFixed(2)),
     memoryBytes: e.memory.buffer.byteLength,
+    chunkedIngest: hasChunkedIngest(),
+    webgpuAvailable: workerWebGpuReady,
     hasKvSnapshot: Boolean(
       typeof e.ac_wasm_kv_save_snapshot === 'function' &&
       typeof e.ac_wasm_kv_load_snapshot === 'function'
@@ -367,21 +280,80 @@ async function fetchArrayBufferWithProgress(url, onProgress) {
   return { u8: out, dlMs: performance.now() - t0 };
 }
 
-function loadGgufBytes(u8, quantMode) {
+function chooseTargetBackend(pref) {
+  const p = String(pref || requestedBackend || 'auto').toLowerCase();
+  if (p === 'wasm') return 'wasm';
+  if (p === 'webgpu') return workerWebGpuReady ? 'webgpu' : 'wasm';
+  return workerWebGpuReady ? 'webgpu' : 'wasm';
+}
+
+async function loadGgufBytesAsync(u8, quantMode, backendPref, onProgress) {
   const t0 = performance.now();
-  const qm = quantMode === undefined || quantMode === null ? 0 : (quantMode | 0);
-  const rc = withBytes(u8, (p, n) => e.ac_wasm_load_gguf(p, n, qm));
-  if (rc !== 0) throw new Error(`load_gguf rc=${rc} (quantMode=${qm}) ${lastError()}`);
-  const parsed = parseGgufVocab(u8);
+  const qm = quantMode === undefined || quantMode === null ? 5 : (quantMode | 0);
+  let target = chooseTargetBackend(backendPref);
+  let fallbackReason = null;
+
+  if (target === 'webgpu') {
+    try {
+      if (!webgpuEngine) {
+        webgpuEngine = new WebGpuLlamaEngine({ maxSeq: 2048 });
+        await webgpuEngine.init();
+      }
+      onProgress?.(94, 'Uploading quantized tensors to WebGPU VRAM…');
+      await webgpuEngine.loadGguf(u8, (pct, name) => {
+        if (pct % 25 === 0 || pct === 100) {
+          onProgress?.(90 + Math.round(pct * 0.09), `WebGPU upload ${pct}% (${name})`);
+        }
+      });
+      ggufTok = buildGgufTokenizer(webgpuEngine.header);
+      activeBackend = 'webgpu';
+      const info = modelInfo();
+      return {
+        loadMs: Number((performance.now() - t0).toFixed(2)),
+        bytes: u8.byteLength,
+        quantMode: qm,
+        backend: 'webgpu',
+        fallbackReason: null,
+        info,
+        hasGgufSp: Boolean(ggufTok?.hasSp),
+        tokenizerSource: ggufTok?.source || 'fallback',
+        recommendedTemplate: info.recommended_template,
+      };
+    } catch (err) {
+      if (String(backendPref || requestedBackend).toLowerCase() === 'webgpu') {
+        fallbackReason = `WebGPU unavailable/failed (${err.message}) — fell back to Pure WASM`;
+      } else {
+        fallbackReason = `Auto fallback to Pure WASM (${err.message})`;
+      }
+      target = 'wasm';
+    }
+  }
+
+  // Free any prior WebGPU VRAM when switching to WASM.
+  if (webgpuEngine) {
+    try { webgpuEngine.dispose(); } catch { /* ignore */ }
+    webgpuEngine = null;
+  }
+
+  activeBackend = 'wasm';
+  onProgress?.(95, `Streaming ${(u8.byteLength / 1e6).toFixed(1)} MB into WASM (qmode=${qm})…`);
+  loadGgufIntoWasmChunked(u8, qm, (done, total) => {
+    const pct = 90 + Math.round((done / Math.max(1, total)) * 9);
+    onProgress?.(pct, `WASM chunk ingest: ${(done / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`);
+  });
   const info = modelInfo();
-  ggufVocab = info.has_gguf_vocab ? parsed : null;
+  ggufTok = info.has_gguf_vocab ? buildGgufTokenizer(u8) : null;
+  const infoFinal = modelInfo();
   return {
     loadMs: Number((performance.now() - t0).toFixed(2)),
     bytes: u8.byteLength,
     quantMode: qm,
-    info,
-    hasGgufSp: Boolean(ggufVocab?.hasSp),
-    tokenizerSource: currentTokenizerSource(info),
+    backend: 'wasm',
+    fallbackReason,
+    info: infoFinal,
+    hasGgufSp: Boolean(ggufTok?.hasSp),
+    tokenizerSource: currentTokenizerSource(infoFinal),
+    recommendedTemplate: infoFinal.recommended_template,
   };
 }
 
@@ -389,7 +361,7 @@ function loadTokenizerBytes(u8) {
   const t0 = performance.now();
   const vocab = withBytes(u8, (p, n) => e.ac_wasm_load_tokenizer(p, n));
   if (vocab < 0) throw new Error(`load_tokenizer rc=${vocab} ${lastError()}`);
-  ggufVocab = null;
+  ggufTok = null;
   const info = modelInfo();
   return {
     vocab,
@@ -400,27 +372,212 @@ function loadTokenizerBytes(u8) {
   };
 }
 
-function encodePrompt(promptText, fallbackIds) {
-  const info = modelInfo();
-  if (info.has_tokenizer && promptText && promptText.length > 0) {
-    const u8 = enc.encode(promptText);
-    const ids = readI32s((op, oc) => withBytes(u8, (ip, il) => e.ac_wasm_encode(ip, il, op, oc)), 128);
-    if (ids.length > 0) return { ids, source: 'hf-bpe', isGgufSp: false };
+function encodePrompt(promptText, fallbackIds, opts = {}) {
+  if (activeBackend === 'wasm') {
+    const rawInfo = JSON.parse(readUtf8((p, c) => e.ac_wasm_model_info(p, c), 512));
+    if (rawInfo.has_tokenizer && promptText && promptText.length > 0) {
+      const u8 = enc.encode(promptText);
+      const ids = readI32s((op, oc) => withBytes(u8, (ip, il) => e.ac_wasm_encode(ip, il, op, oc)), 128);
+      if (ids.length > 0) return { ids, source: 'hf-bpe', useGgufTok: false };
+    }
   }
-  if (!info.has_tokenizer && ggufVocab) {
-    const ids = encodeWithGgufVocab(promptText || '', ggufVocab);
-    return { ids, source: ggufVocab.hasSp ? 'gguf-sp' : 'gguf-vocab', isGgufSp: ggufVocab.hasSp };
+  if (ggufTok) {
+    const ids = ggufTok.encode(promptText || '', opts);
+    return { ids, source: ggufTok.source, useGgufTok: true };
   }
   const fb = fallbackIds && fallbackIds.length > 0 ? fallbackIds : [1, 2, 3, 4];
-  return { ids: fb, source: 'fallback', isGgufSp: false };
+  return { ids: fb, source: 'fallback', useGgufTok: false };
 }
 
 function decodeIds(ids) {
+  if (ggufTok && (activeBackend === 'webgpu' || !JSON.parse(readUtf8((p, c) => e.ac_wasm_model_info(p, c), 512)).has_tokenizer)) {
+    return ggufTok.decode(ids);
+  }
   return readUtf8((op, oc) => withI32s(ids, (ip, il) => e.ac_wasm_decode(ip, il, op, oc)), Math.max(64, ids.length * 16));
+}
+
+function makePieceDecoder(useGgufTok) {
+  if (useGgufTok && ggufTok) {
+    const sd = ggufTok.createStreamDecoder({ skipSpecial: false });
+    return {
+      push: (tid) => sd.push(tid),
+      flush: () => sd.flush(),
+    };
+  }
+  return {
+    push: (tid) => decodeIds([tid]),
+    flush: () => '',
+  };
+}
+
+function findStopTrim(accum, stopStrings) {
+  let best = -1;
+  for (const s of stopStrings) {
+    if (!s) continue;
+    const idx = accum.indexOf(s);
+    if (idx >= 0 && (best < 0 || idx < best)) best = idx;
+  }
+  return best;
+}
+
+async function runGenerationLoop(id, {
+  formattedPrompt,
+  chatTemplate,
+  fallbackIds,
+  maxTokens,
+  temp,
+  topK,
+  topP,
+  minP,
+  repeatPenalty,
+  seed,
+  resetKvFlag,
+  stopStrings,
+  addBos,
+}) {
+  abortRequested = false;
+  const tpl = String(chatTemplate || 'raw').toLowerCase();
+  const stopList = Array.isArray(stopStrings)
+    ? stopStrings
+    : (tpl === 'llama3'
+      ? ['<|eot_id|>', '<|end_of_text|>', '<|eom_id|>']
+      : (tpl === 'chatml' ? ['<|im_end|>', '<|endoftext|>', '</s>'] : []));
+  const stopIds = new Set(ggufTok ? getStopTokenIds(ggufTok, tpl) : []);
+
+  const encRes = encodePrompt(formattedPrompt, fallbackIds, addBos !== undefined ? { addBos } : {});
+  const ids = encRes.ids;
+  const decoder = makePieceDecoder(encRes.useGgufTok);
+  const useGpu = activeBackend === 'webgpu' && webgpuEngine?.header;
+
+  if (resetKvFlag) {
+    if (useGpu) webgpuEngine.resetKv();
+    else {
+      const rcRst = e.ac_wasm_reset_kv();
+      if (rcRst !== 0) throw new Error(`reset_kv rc=${rcRst}`);
+    }
+  }
+
+  const samplerOpts = {
+    temperature: temp,
+    topK: topK | 0,
+    topP,
+    minP,
+    repeatPenalty,
+    seed: seed | 0,
+  };
+  const tm = Math.round(temp * 1000);
+  const pm = Math.round(topP * 1000);
+  const mm = Math.round(minP * 1000);
+  const rm = Math.round(repeatPenalty * 1000);
+
+  const tPf0 = performance.now();
+  let tok;
+  if (useGpu) {
+    tok = await webgpuEngine.prefill(ids, samplerOpts);
+  } else {
+    tok = withI32s(ids, (p, n) => e.ac_wasm_prefill(p, n, tm, topK | 0, pm, mm, rm, seed | 0));
+    if (tok < 0) throw new Error(`prefill rc=${tok} ${lastError()}`);
+  }
+  const prefillMs = performance.now() - tPf0;
+
+  const genIds = [];
+  let accum = '';
+  let stoppedBy = null;
+  const tDec0 = performance.now();
+
+  for (let i = 0; i < maxTokens; i++) {
+    if (abortRequested) { stoppedBy = 'abort'; break; }
+    if (i > 0) {
+      if (useGpu) {
+        tok = await webgpuEngine.step(tok, { ...samplerOpts, seed: -1 });
+      } else {
+        tok = e.ac_wasm_step(tok, tm, topK | 0, pm, mm, rm, -1);
+        if (tok < 0) throw new Error(`step rc=${tok} ${lastError()}`);
+      }
+    }
+    if (stopIds.has(tok) && i >= 0) {
+      stoppedBy = 'eos';
+      break;
+    }
+    genIds.push(tok);
+    const piece = decoder.push(tok);
+    accum += piece;
+    const stopIdx = findStopTrim(accum, stopList);
+    const dt = Math.max(0.001, performance.now() - tDec0);
+    const decTokS = genIds.length > 1 ? Number((((genIds.length - 1) * 1000) / dt).toFixed(2)) : 0;
+
+    if (stopIdx >= 0) {
+      const clean = accum.slice(0, stopIdx);
+      stoppedBy = 'stop_string';
+      postMessage({
+        id,
+        stream: true,
+        promptIds: i === 0 ? ids : undefined,
+        tok,
+        piece: '',
+        fullText: clean,
+        step: genIds.length,
+        prefillMs: Number(prefillMs.toFixed(2)),
+        decodeTokS: decTokS,
+        backend: activeBackend,
+        tokenizerSource: encRes.source,
+      });
+      accum = clean;
+      break;
+    }
+
+    postMessage({
+      id,
+      stream: true,
+      promptIds: i === 0 ? ids : undefined,
+      tok,
+      piece,
+      fullText: accum,
+      step: genIds.length,
+      prefillMs: Number(prefillMs.toFixed(2)),
+      decodeTokS: decTokS,
+      backend: activeBackend,
+      tokenizerSource: encRes.source,
+    });
+  }
+
+  const tail = decoder.flush();
+  if (tail && !stoppedBy) accum += tail;
+  const totalDecMs = Math.max(0.001, performance.now() - tDec0);
+  const decCount = Math.max(0, genIds.length - 1);
+  return {
+    promptIds: ids,
+    formattedPrompt,
+    chatTemplate: tpl,
+    genIds,
+    text: accum,
+    stoppedBy,
+    backend: activeBackend,
+    prefillMs: Number(prefillMs.toFixed(2)),
+    decodeMs: Number(totalDecMs.toFixed(2)),
+    tokS: Number(((Math.max(1, genIds.length) * 1000) / (prefillMs + totalDecMs)).toFixed(2)),
+    decodeTokS: decCount > 0 ? Number(((decCount * 1000) / totalDecMs).toFixed(2)) : 0,
+    tokenizerSource: encRes.source,
+    info: modelInfo(),
+  };
 }
 
 function handleMessage(msg) {
   const { id, cmd } = msg;
+  if (cmd === 'abort') {
+    abortRequested = true;
+    postMessage({ id, ok: true, res: { aborted: true } });
+    return;
+  }
+  if (cmd === 'setBackendPref') {
+    requestedBackend = String(msg.backend || 'auto').toLowerCase();
+    postMessage({
+      id,
+      ok: true,
+      res: { requestedBackend, activeBackend, workerWebGpuReady },
+    });
+    return;
+  }
   if (cmd === 'init') {
     initWasm()
       .then((res) => postMessage({ id, ok: true, res }))
@@ -430,6 +587,7 @@ function handleMessage(msg) {
   if (cmd === 'loadGgufUrl') {
     const label = msg.label || 'model.gguf';
     const url = msg.url;
+    const pref = msg.backend || requestedBackend;
     const useCache = msg.useCache !== false && opfsCache.isSupported() && isCacheableUrl(url);
     (async () => {
       let u8 = null;
@@ -448,7 +606,7 @@ function handleMessage(msg) {
             phase: 'cache',
             loaded: u8.byteLength,
             total: u8.byteLength,
-            pct: 92,
+            pct: 88,
             label: `OPFS Cache HIT: ${label} (${(u8.byteLength / 1e6).toFixed(2)} MB) in ${dlMs.toFixed(1)} ms`,
           });
         }
@@ -461,7 +619,7 @@ function handleMessage(msg) {
             phase: 'download',
             loaded,
             total,
-            pct,
+            pct: Math.round(pct * 0.88),
             label: total > 0
               ? `Downloading ${label}: ${(loaded / 1e6).toFixed(2)} / ${(total / 1e6).toFixed(2)} MB (${pct}%)`
               : `Downloading ${label}: ${(loaded / 1e6).toFixed(2)} MB`,
@@ -473,10 +631,45 @@ function handleMessage(msg) {
           await opfsCache.put(url, u8);
         }
       }
-      postMessage({ id, progress: true, phase: 'parse', loaded: u8.byteLength, total: u8.byteLength, pct: 98, label: `Loading ${label} (qmode=${msg.quantMode ?? 0}) in WASM...` });
-      const loadedRes = loadGgufBytes(u8, msg.quantMode ?? 0);
-      postMessage({ id, progress: true, phase: 'done', loaded: u8.byteLength, total: u8.byteLength, pct: 100, label: `Ready: ${label}${cacheHit ? ' (OPFS cache)' : ''}` });
+      lastLoadedSource = { kind: 'url', url, label, quantMode: msg.quantMode ?? 5 };
+      const loadedRes = await loadGgufBytesAsync(u8, msg.quantMode ?? 5, pref, (pct, text) => {
+        postMessage({ id, progress: true, phase: 'parse', loaded: u8.byteLength, total: u8.byteLength, pct, label: text });
+      });
+      postMessage({ id, progress: true, phase: 'done', loaded: u8.byteLength, total: u8.byteLength, pct: 100, label: `Ready: ${label} [${loadedRes.backend.toUpperCase()}]${cacheHit ? ' (OPFS cache)' : ''}` });
       postMessage({ id, ok: true, res: { dlMs: Number(dlMs.toFixed(1)), cacheHit, ...loadedRes } });
+    })().catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
+    return;
+  }
+  if (cmd === 'loadGguf') {
+    const u8 = msg.buffer instanceof Uint8Array ? msg.buffer : new Uint8Array(msg.buffer);
+    const pref = msg.backend || requestedBackend;
+    lastLoadedSource = null;
+    loadGgufBytesAsync(u8, msg.quantMode ?? 5, pref, (pct, label) => {
+      postMessage({ id, progress: true, phase: 'parse', loaded: u8.byteLength, total: u8.byteLength, pct, label });
+    })
+      .then((res) => postMessage({ id, ok: true, res }))
+      .catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
+    return;
+  }
+  if (cmd === 'switchBackend') {
+    requestedBackend = String(msg.backend || 'auto').toLowerCase();
+    if (!lastLoadedSource || lastLoadedSource.kind !== 'url') {
+      postMessage({ id, ok: true, res: { switched: false, requestedBackend, activeBackend, workerWebGpuReady } });
+      return;
+    }
+    const { url, label, quantMode } = lastLoadedSource;
+    (async () => {
+      let u8 = opfsCache.isSupported() && isCacheableUrl(url) ? await opfsCache.get(url) : null;
+      if (!u8) {
+        const fetched = await fetchArrayBufferWithProgress(url, (loaded, total, pct) => {
+          postMessage({ id, progress: true, phase: 'download', loaded, total, pct: Math.round(pct * 0.88), label: `Reloading ${label}: ${pct}%` });
+        });
+        u8 = fetched.u8;
+      }
+      const loadedRes = await loadGgufBytesAsync(u8, quantMode, requestedBackend, (pct, text) => {
+        postMessage({ id, progress: true, phase: 'parse', loaded: u8.byteLength, total: u8.byteLength, pct, label: text });
+      });
+      postMessage({ id, ok: true, res: { switched: true, requestedBackend, ...loadedRes } });
     })().catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
     return;
   }
@@ -495,15 +688,7 @@ function handleMessage(msg) {
           u8 = cached;
           dlMs = performance.now() - tC0;
           cacheHit = true;
-          postMessage({
-            id,
-            progress: true,
-            phase: 'cache',
-            loaded: u8.byteLength,
-            total: u8.byteLength,
-            pct: 92,
-            label: `OPFS Cache HIT: ${label} (${(u8.byteLength / 1e6).toFixed(2)} MB)`,
-          });
+          postMessage({ id, progress: true, phase: 'cache', loaded: u8.byteLength, total: u8.byteLength, pct: 92, label: `OPFS Cache HIT: ${label}` });
         }
       }
       if (!u8) {
@@ -522,15 +707,79 @@ function handleMessage(msg) {
         });
         u8 = fetched.u8;
         dlMs = fetched.dlMs;
-        if (useCache) {
-          await opfsCache.put(url, u8);
-        }
+        if (useCache) await opfsCache.put(url, u8);
       }
-      postMessage({ id, progress: true, phase: 'parse', loaded: u8.byteLength, total: u8.byteLength, pct: 98, label: `Building Byte-Radix Trie for ${label}...` });
       const loadedRes = loadTokenizerBytes(u8);
       postMessage({ id, progress: true, phase: 'done', loaded: u8.byteLength, total: u8.byteLength, pct: 100, label: `Ready: ${label}${cacheHit ? ' (OPFS cache)' : ''}` });
       postMessage({ id, ok: true, res: { dlMs: Number(dlMs.toFixed(1)), cacheHit, ...loadedRes } });
     })().catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
+    return;
+  }
+  if (cmd === 'chatTurn') {
+    const {
+      userText,
+      systemPrompt,
+      chatTemplate,
+      isFirstTurn,
+      maxTokens = 128,
+      temp = 0.0,
+      topK = 40,
+      topP = 0.9,
+      minP = 0.0,
+      repeatPenalty = 1.05,
+      seed = 42,
+    } = msg;
+    const tpl = String(chatTemplate || ggufTok?.recommendedTemplate || 'chatml').toLowerCase();
+    const formattedPrompt = formatChatTurn('user', userText || '', tpl, Boolean(isFirstTurn), systemPrompt || '');
+    const addBos = tpl === 'llama3' ? false : (isFirstTurn ? undefined : false);
+    runGenerationLoop(id, {
+      formattedPrompt,
+      chatTemplate: tpl,
+      fallbackIds: msg.fallbackIds,
+      maxTokens,
+      temp,
+      topK,
+      topP,
+      minP,
+      repeatPenalty,
+      seed,
+      resetKvFlag: Boolean(isFirstTurn),
+      stopStrings: msg.stopStrings,
+      addBos,
+    })
+      .then((res) => postMessage({ id, ok: true, res }))
+      .catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
+    return;
+  }
+  if (cmd === 'generate') {
+    const {
+      promptText, chatMessages, chatTemplate, fallbackIds,
+      maxTokens, temp, topK, topP, minP, repeatPenalty, seed,
+    } = msg;
+    const tpl = String(chatTemplate || 'raw').toLowerCase();
+    const formattedPrompt = Array.isArray(chatMessages) && chatMessages.length > 0
+      ? formatChat(chatMessages, tpl === 'raw' ? 'raw' : tpl)
+      : (tpl === 'chatml' || tpl === 'llama3'
+        ? formatChat([{ role: 'user', content: promptText || '' }], tpl)
+        : (promptText || ''));
+    const addBos = tpl === 'llama3' ? false : undefined;
+    runGenerationLoop(id, {
+      formattedPrompt,
+      chatTemplate: tpl,
+      fallbackIds,
+      maxTokens,
+      temp,
+      topK,
+      topP,
+      minP,
+      repeatPenalty,
+      seed,
+      resetKvFlag: msg.resetKv !== false,
+      stopStrings: msg.stopStrings,
+      addBos,
+    })
+      .then((res) => postMessage({ id, ok: true, res }))
+      .catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
     return;
   }
   if (cmd === 'cacheList') {
@@ -549,27 +798,36 @@ function handleMessage(msg) {
   try {
     if (cmd === 'initSynthetic') {
       const { vocab, hidden, inter, layers, heads, kvHeads, quantMode, seed } = msg;
+      if (webgpuEngine) {
+        try { webgpuEngine.dispose(); } catch { /* ignore */ }
+        webgpuEngine = null;
+      }
+      activeBackend = 'wasm';
       const t0 = performance.now();
       const rc = e.ac_wasm_init_synthetic(vocab, hidden, inter, layers, heads, kvHeads, quantMode, seed);
       if (rc !== 0) throw new Error(`init_synthetic rc=${rc} ${lastError()}`);
-      ggufVocab = null;
+      ggufTok = null;
       const info = modelInfo();
       postMessage({
         id,
         ok: true,
         res: { loadMs: Number((performance.now() - t0).toFixed(2)), info, tokenizerSource: currentTokenizerSource(info) },
       });
-    } else if (cmd === 'loadGguf') {
-      const u8 = msg.buffer instanceof Uint8Array ? msg.buffer : new Uint8Array(msg.buffer);
-      postMessage({ id, ok: true, res: loadGgufBytes(u8, msg.quantMode ?? 0) });
     } else if (cmd === 'loadTokenizer') {
       const u8 = msg.buffer instanceof Uint8Array ? msg.buffer : new Uint8Array(msg.buffer);
       postMessage({ id, ok: true, res: loadTokenizerBytes(u8) });
     } else if (cmd === 'resetKv') {
-      const rc = e.ac_wasm_reset_kv();
-      if (rc !== 0) throw new Error(`reset_kv rc=${rc}`);
+      if (activeBackend === 'webgpu' && webgpuEngine?.header) {
+        webgpuEngine.resetKv();
+      } else {
+        const rc = e.ac_wasm_reset_kv();
+        if (rc !== 0) throw new Error(`reset_kv rc=${rc}`);
+      }
       postMessage({ id, ok: true, res: { info: modelInfo() } });
     } else if (cmd === 'kvSaveSnapshot') {
+      if (activeBackend === 'webgpu') {
+        throw new Error('KV snapshot (.acstate) is currently supported on Pure WASM backend only');
+      }
       if (typeof e.ac_wasm_kv_save_snapshot !== 'function') {
         throw new Error('ac_wasm_kv_save_snapshot is not exported by this WASM build');
       }
@@ -582,6 +840,9 @@ function handleMessage(msg) {
         res: { buffer: snap.buffer, bytes: snap.byteLength, saveMs, info: modelInfo() },
       });
     } else if (cmd === 'kvLoadSnapshot') {
+      if (activeBackend === 'webgpu') {
+        throw new Error('KV snapshot (.acstate) is currently supported on Pure WASM backend only');
+      }
       if (typeof e.ac_wasm_kv_load_snapshot !== 'function') {
         throw new Error('ac_wasm_kv_load_snapshot is not exported by this WASM build');
       }
@@ -594,95 +855,10 @@ function handleMessage(msg) {
       if (rc !== 0) throw new Error(`kv_load_snapshot rc=${rc} ${lastError()}`);
       const loadMs = Number((performance.now() - t0).toFixed(2));
       postMessage({ id, ok: true, res: { bytes: u8.byteLength, loadMs, info: modelInfo() } });
-    } else if (cmd === 'generate') {
-      const {
-        promptText, chatMessages, chatTemplate, fallbackIds,
-        maxTokens, temp, topK, topP, minP, repeatPenalty, seed,
-      } = msg;
-      const tpl = String(chatTemplate || 'raw').toLowerCase();
-      const formattedPrompt = Array.isArray(chatMessages) && chatMessages.length > 0
-        ? formatChat(chatMessages, tpl === 'raw' ? 'raw' : tpl)
-        : (tpl === 'chatml' || tpl === 'llama3'
-          ? formatChat([{ role: 'user', content: promptText || '' }], tpl)
-          : (promptText || ''));
-      const stopStrings = Array.isArray(msg.stopStrings)
-        ? msg.stopStrings
-        : (tpl === 'llama3'
-          ? ['<|eot_id|>', '<|end_of_text|>']
-          : (tpl === 'chatml' ? ['<|im_end|>', '</s>'] : []));
-
-      const rcRst = e.ac_wasm_reset_kv();
-      if (rcRst !== 0) throw new Error(`reset_kv rc=${rcRst}`);
-      const encRes = encodePrompt(formattedPrompt, fallbackIds);
-      const ids = encRes.ids;
-      const isGgufSp = encRes.isGgufSp;
-      const tm = Math.round(temp * 1000);
-      const pm = Math.round(topP * 1000);
-      const mm = Math.round(minP * 1000);
-      const rm = Math.round(repeatPenalty * 1000);
-
-      const tPf0 = performance.now();
-      let tok = withI32s(ids, (p, n) => e.ac_wasm_prefill(p, n, tm, topK | 0, pm, mm, rm, seed | 0));
-      const prefillMs = performance.now() - tPf0;
-      if (tok < 0) throw new Error(`prefill rc=${tok} ${lastError()}`);
-
-      const genIds = [tok];
-      const tDec0 = performance.now();
-      const firstPiece = formatPiece(decodeIds([tok]), isGgufSp);
-      let accum = firstPiece;
-      postMessage({
-        id,
-        stream: true,
-        promptIds: ids,
-        tok,
-        piece: firstPiece,
-        step: 1,
-        prefillMs: Number(prefillMs.toFixed(2)),
-        decodeTokS: 0,
-        tokenizerSource: encRes.source,
-      });
-
-      let stopped = stopStrings.length > 0 && stopStrings.some((s) => s && accum.includes(s));
-      for (let i = 1; i < maxTokens && !stopped; i++) {
-        tok = e.ac_wasm_step(tok, tm, topK | 0, pm, mm, rm, -1);
-        if (tok < 0) throw new Error(`step rc=${tok} ${lastError()}`);
-        genIds.push(tok);
-        const dt = Math.max(0.001, performance.now() - tDec0);
-        const piece = formatPiece(decodeIds([tok]), isGgufSp);
-        accum += piece;
-        postMessage({
-          id,
-          stream: true,
-          tok,
-          piece,
-          step: i + 1,
-          prefillMs: Number(prefillMs.toFixed(2)),
-          decodeTokS: Number(((i * 1000) / dt).toFixed(2)),
-          tokenizerSource: encRes.source,
-        });
-        if (stopStrings.length > 0 && stopStrings.some((s) => s && accum.includes(s))) {
-          stopped = true;
-        }
-      }
-      const totalDecMs = Math.max(0.001, performance.now() - tDec0);
-      postMessage({
-        id,
-        ok: true,
-        res: {
-          promptIds: ids,
-          formattedPrompt,
-          chatTemplate: tpl,
-          genIds,
-          text: formatPiece(decodeIds(genIds), isGgufSp),
-          prefillMs: Number(prefillMs.toFixed(2)),
-          decodeMs: Number(totalDecMs.toFixed(2)),
-          tokS: Number(((genIds.length * 1000) / (prefillMs + totalDecMs)).toFixed(2)),
-          decodeTokS: Number((((genIds.length - 1) * 1000) / totalDecMs).toFixed(2)),
-          tokenizerSource: encRes.source,
-          info: modelInfo(),
-        },
-      });
     } else if (cmd === 'specDecode') {
+      if (activeBackend === 'webgpu') {
+        throw new Error('N-gram SpecDecode runs on the Pure WASM backend — switch Backend to Pure WASM 0-Import.');
+      }
       const { promptText, chatMessages, chatTemplate, fallbackIds, maxNew, draftK } = msg;
       const tpl = String(chatTemplate || 'raw').toLowerCase();
       const formattedPrompt = Array.isArray(chatMessages) && chatMessages.length > 0
@@ -702,7 +878,7 @@ function handleMessage(msg) {
         ok: true,
         res: {
           ...json,
-          text: formatPiece(decodeIds(json.tokens), encRes.isGgufSp),
+          text: encRes.useGgufTok && ggufTok ? ggufTok.decode(json.tokens) : decodeIds(json.tokens),
           totalMs: Number(dtMs.toFixed(2)),
           tokS: Number(((json.tokens.length * 1000) / Math.max(0.001, dtMs)).toFixed(2)),
           tokenizerSource: encRes.source,
@@ -710,15 +886,15 @@ function handleMessage(msg) {
       });
     } else if (cmd === 'tokenize') {
       const info = modelInfo();
-      if (!info.has_tokenizer && ggufVocab) {
+      if ((activeBackend === 'webgpu' || !info.has_tokenizer) && ggufTok) {
         const text = msg.text || '';
         const tEnc0 = performance.now();
-        const ids = encodeWithGgufVocab(text, ggufVocab);
+        const ids = ggufTok.encode(text, { addBos: false });
         const encMs = Math.max(0.001, performance.now() - tEnc0);
         const tDec0 = performance.now();
-        const back = formatPiece(decodeIds(ids), ggufVocab.hasSp);
+        const back = ggufTok.decode(ids);
         const decMs = Math.max(0.001, performance.now() - tDec0);
-        const pieces = ids.slice(0, 200).map((tid) => ({ id: tid, text: formatPiece(decodeIds([tid]), ggufVocab.hasSp) }));
+        const pieces = ids.slice(0, 200).map((tid) => ({ id: tid, text: ggufTok.decode([tid]) }));
         postMessage({
           id,
           ok: true,
@@ -731,7 +907,7 @@ function handleMessage(msg) {
             encMbS: Number(((enc.encode(text).length / 1e6) / (encMs / 1000)).toFixed(2)),
             decMs: Number(decMs.toFixed(3)),
             decMtokS: Number(((ids.length / 1e6) / (decMs / 1000)).toFixed(2)),
-            source: ggufVocab.hasSp ? 'gguf-sp' : 'gguf-vocab',
+            source: ggufTok.source,
           },
         });
       } else {

@@ -1,14 +1,13 @@
-// web/webgpu_engine.js -- Zero-dep opt-in WebGPU WGSL inference engine for alien-candle.
+// web/webgpu_engine.js -- Zero-dep WebGPU WGSL inference engine for alien-candle.
 //
-// Exports:
-//   - isWebGpuAvailable()          : probes navigator.gpu + requestAdapter()
-//   - GGML_TYPES, ggmlRowBytes()   : GGML type codes and row-byte calculations
-//   - parseGgufHeader(input)       : pure JS GGUF v2/v3 parser (llama & qwen2 + QKV biases)
-//   - f16ToF32(h)                  : IEEE-754 binary16 -> float32 helper
-//   - dequantF16/Q4_0/Q8_0/Q4_K    : CPU reference decoders (exact parity with lib/ac_gguf.aln)
-//   - dequantQ6_K                  : additional CPU reference decoder for Q6_K
-//   - WGSL_SHADERS                 : 13 WGSL compute shaders (rmsnorm..argmax)
-//   - WebGpuLlamaEngine            : GPU-resident quantized weights & KV-cache engine
+// Features:
+//   - 16 WGSL compute shaders (all 7 GEMVs coalesced 16 threads/row, tiled parallel GQA SDPA,
+//     NeoX & interleaved RoPE, RMSNorm, SwiGLU, bias add, residual add, KV append, argmax)
+//   - Full GGML quant support: F32 (0), F16 (1), Q4_0 (2), Q4_1 (3), Q8_0 (8), Q4_K (12), Q6_K (14)
+//   - High adapter limits (maxBufferSize / maxStorageBufferBindingSize) for 1B-1.7B+ models
+//   - Zero-churn prebuilt per-layer GPUBindGroups & static uniforms (4 tiny dynamic writes/token)
+//   - Minimal RAM/VRAM: drops full rawGguf after upload, skips embedding VRAM upload when untied
+//   - Full sampling (greedy GPU argmax fast path + CPU top-k/top-p/min-p/temp/repeat_penalty)
 
 const dec = new TextDecoder();
 
@@ -16,6 +15,7 @@ export const GGML_TYPES = Object.freeze({
   F32: 0,
   F16: 1,
   Q4_0: 2,
+  Q4_1: 3,
   Q8_0: 8,
   Q4_K: 12,
   Q6_K: 14,
@@ -25,6 +25,7 @@ const GGML_TYPE_NAMES = Object.freeze({
   0: 'F32',
   1: 'F16',
   2: 'Q4_0',
+  3: 'Q4_1',
   8: 'Q8_0',
   12: 'Q4_K',
   14: 'Q6_K',
@@ -34,6 +35,7 @@ const GGML_BLOCK_INFO = Object.freeze({
   0: { blockSize: 1, typeSize: 4 },     // F32
   1: { blockSize: 1, typeSize: 2 },     // F16
   2: { blockSize: 32, typeSize: 18 },   // Q4_0
+  3: { blockSize: 32, typeSize: 20 },   // Q4_1
   8: { blockSize: 32, typeSize: 34 },   // Q8_0
   12: { blockSize: 256, typeSize: 144 }, // Q4_K
   14: { blockSize: 256, typeSize: 210 }, // Q6_K
@@ -46,7 +48,7 @@ const _u32View = new Uint32Array(_f32Buf);
 
 /**
  * Converts an IEEE-754 binary16 bit pattern (uint16) to JS number (float32 value).
- * Matches lib/ac_gguf.aln f16-bits->f32 including subnormals, inf, and NaN.
+ * Matches lib/ac_ggml.aln f16-bits->f32 including subnormals, inf, and NaN.
  */
 export function f16ToF32(h) {
   const bits = h & 0xffff;
@@ -59,7 +61,6 @@ export function f16ToF32(h) {
     if (mant === 0) {
       out = sign;
     } else {
-      // Subnormal binary16 -> normalized binary32
       let m = mant;
       let e = -1;
       do {
@@ -108,11 +109,8 @@ export function ggmlRowBytes(tcode, cols) {
   return (cols / info.blockSize) * info.typeSize;
 }
 
-// ---- CPU Reference Block Decoders (bit-accurate parity with lib/ac_gguf.aln) ----
+// ---- CPU Reference Block Decoders (bit-accurate parity with lib/ac_ggml.aln) ----
 
-/**
- * Dequantizes `count` F16 elements starting at byte offset `off`.
- */
 export function dequantF16(input, off = 0, count = undefined) {
   const u8 = toUint8Array(input);
   const avail = Math.max(0, Math.floor((u8.byteLength - off) / 2));
@@ -127,10 +125,6 @@ export function dequantF16(input, off = 0, count = undefined) {
   return out;
 }
 
-/**
- * Dequantizes `count` Q4_0 elements (18B / 32 weights).
- * Layout: f16 d, 16B split-half nibbles (lo -> j, hi -> j + 16), value = (nibble - 8) * d.
- */
 export function dequantQ4_0(input, off = 0, count = undefined) {
   const u8 = toUint8Array(input);
   const availBlocks = Math.max(0, Math.floor((u8.byteLength - off) / 18));
@@ -156,9 +150,34 @@ export function dequantQ4_0(input, off = 0, count = undefined) {
 }
 
 /**
- * Dequantizes `count` Q8_0 elements (34B / 32 weights).
- * Layout: f16 d, 32B signed int8, value = q * d.
+ * Dequantizes `count` Q4_1 elements (20B / 32 weights).
+ * Layout: f16 d, f16 m, 16B split-half nibbles (lo -> j, hi -> j + 16), value = nibble * d + m.
  */
+export function dequantQ4_1(input, off = 0, count = undefined) {
+  const u8 = toUint8Array(input);
+  const availBlocks = Math.max(0, Math.floor((u8.byteLength - off) / 20));
+  const n = count === undefined ? availBlocks * 32 : count;
+  if (n < 0 || n % 32 !== 0) throw new RangeError(`dequantQ4_1 count (${n}) must be a multiple of 32`);
+  const nb = n >>> 5;
+  if (off < 0 || off + nb * 20 > u8.byteLength) {
+    throw new RangeError(`dequantQ4_1 out of bounds (off=${off}, count=${n}, len=${u8.byteLength})`);
+  }
+  const out = new Float32Array(n);
+  for (let b = 0; b < nb; b++) {
+    const boff = off + b * 20;
+    const d = f16ToF32(readU16LE(u8, boff));
+    const m = f16ToF32(readU16LE(u8, boff + 2));
+    const qoff = boff + 4;
+    const yoff = b << 5;
+    for (let j = 0; j < 16; j++) {
+      const byte = u8[qoff + j];
+      out[yoff + j] = (byte & 0x0f) * d + m;
+      out[yoff + j + 16] = (byte >>> 4) * d + m;
+    }
+  }
+  return out;
+}
+
 export function dequantQ8_0(input, off = 0, count = undefined) {
   const u8 = toUint8Array(input);
   const availBlocks = Math.max(0, Math.floor((u8.byteLength - off) / 34));
@@ -194,10 +213,6 @@ function getScaleMinK4(u8, soff, j) {
   };
 }
 
-/**
- * Dequantizes `count` Q4_K super-block elements (144B / 256 weights).
- * Matches GGML / lib/ac_gguf.aln exact get_scale_min_k4 layout.
- */
 export function dequantQ4_K(input, off = 0, count = undefined) {
   const u8 = toUint8Array(input);
   const availBlocks = Math.max(0, Math.floor((u8.byteLength - off) / 144));
@@ -235,9 +250,6 @@ export function dequantQ4_K(input, off = 0, count = undefined) {
   return out;
 }
 
-/**
- * Dequantizes `count` Q6_K super-block elements (210B / 256 weights).
- */
 export function dequantQ6_K(input, off = 0, count = undefined) {
   const u8 = toUint8Array(input);
   const availBlocks = Math.max(0, Math.floor((u8.byteLength - off) / 210));
@@ -274,11 +286,8 @@ export function dequantQ6_K(input, off = 0, count = undefined) {
   return out;
 }
 
-// ---- Pure JS GGUF v2/v3 Parser (llama & qwen2 + qkv_bias) ----
+// ---- Pure JS GGUF v2/v3 Parser (llama & qwen2 + qkv_bias + tokenizer metadata) ----
 
-/**
- * Parses a GGUF v2/v3 binary header and tensor table without dequantizing weights.
- */
 export function parseGgufHeader(input) {
   const u8 = toUint8Array(input);
   if (u8.byteLength < 24) throw new Error('GGUF buffer too small (< 24 bytes)');
@@ -331,7 +340,20 @@ export function parseGgufHeader(input) {
           for (let i = 0; i < n; i++) arr[i] = readStr();
           return arr;
         }
-        // Skip large non-token arrays to keep parsing fast and lean.
+        if (key === 'tokenizer.ggml.merges' && et === 8 && n <= 500000) {
+          const arr = new Array(n);
+          for (let i = 0; i < n; i++) arr[i] = readStr();
+          return arr;
+        }
+        if (key === 'tokenizer.ggml.token_type' && (et === 4 || et === 5) && n <= 300000) {
+          const arr = new Int32Array(n);
+          for (let i = 0; i < n; i++) {
+            ensure(4);
+            arr[i] = dv.getInt32(off, true);
+            off += 4;
+          }
+          return arr;
+        }
         const fixedSizes = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
         if (n > 2048 && fixedSizes[et]) {
           ensure(n * fixedSizes[et]);
@@ -424,7 +446,18 @@ export function parseGgufHeader(input) {
     return fallback;
   };
 
+  // Match lib/ac_gguf.aln gguf-uses-interleaved-rope? exact rule.
+  const ropeInterleaved = arch !== 'qwen2' && (
+    meta['general.file_type'] !== undefined ||
+    meta['general.quantization_version'] !== undefined ||
+    (meta['tokenizer.ggml.model'] !== undefined && meta['general.name'] !== 'alien-candle-mini-llama-q8')
+  );
+
   const tokens = Array.isArray(meta['tokenizer.ggml.tokens']) ? meta['tokenizer.ggml.tokens'] : null;
+  const merges = Array.isArray(meta['tokenizer.ggml.merges']) ? meta['tokenizer.ggml.merges'] : null;
+  const tokenTypes = meta['tokenizer.ggml.token_type'] instanceof Int32Array
+    ? meta['tokenizer.ggml.token_type']
+    : (Array.isArray(meta['tokenizer.ggml.token_type']) ? Int32Array.from(meta['tokenizer.ggml.token_type']) : null);
   const vocabSize = getArchNum('vocab_size', tokens ? tokens.length : (tensorMap['token_embd.weight']?.rows ?? 0));
   const hidden = getArchNum('embedding_length', 0);
   const inter = getArchNum('feed_forward_length', 0);
@@ -453,6 +486,7 @@ export function parseGgufHeader(input) {
       maxSeq,
       rmsEps,
       ropeFreqBase,
+      ropeInterleaved,
       hasQkvBias,
     },
     hasQkvBias,
@@ -462,8 +496,11 @@ export function parseGgufHeader(input) {
     vocab: tokens
       ? {
           tokens,
+          merges,
+          tokenTypes,
           bosId: typeof meta['tokenizer.ggml.bos_token_id'] === 'number' ? meta['tokenizer.ggml.bos_token_id'] : -1,
-          eosId: typeof meta['tokenizer.ggml.eos_token_id'] === 'number' ? meta['tokenizer.ggml.eos_token_id'] : 2,
+          eosId: typeof meta['tokenizer.ggml.eos_token_id'] === 'number' ? meta['tokenizer.ggml.eos_token_id'] : -1,
+          addBos: typeof meta['tokenizer.ggml.add_bos_token'] === 'boolean' ? meta['tokenizer.ggml.add_bos_token'] : null,
           modelType: typeof meta['tokenizer.ggml.model'] === 'string' ? meta['tokenizer.ggml.model'] : arch,
           chatTemplate: typeof meta['tokenizer.chat_template'] === 'string' ? meta['tokenizer.chat_template'] : null,
         }
@@ -473,9 +510,6 @@ export function parseGgufHeader(input) {
 
 // ---- WebGPU Availability Probe ----
 
-/**
- * Safely probes whether WebGPU is available and an adapter can be acquired.
- */
 export async function isWebGpuAvailable() {
   try {
     const gpu = globalThis.navigator?.gpu;
@@ -487,7 +521,38 @@ export async function isWebGpuAvailable() {
   }
 }
 
-// ---- WGSL Compute Shaders (13 kernels) ----
+// ---- Shared WGSL helper snippet for 4-rows-per-WG (16 threads/row) cooperative reduction ----
+const WGSL_GEMV_REDUCE = /* wgsl */ `
+  partials[tid] = acc;
+  workgroupBarrier();
+  if (lane < 8u) { partials[tid] = partials[tid] + partials[tid + 8u]; }
+  workgroupBarrier();
+  if (lane < 4u) { partials[tid] = partials[tid] + partials[tid + 4u]; }
+  workgroupBarrier();
+  if (lane < 2u) { partials[tid] = partials[tid] + partials[tid + 2u]; }
+  workgroupBarrier();
+  if (lane == 0u && valid) {
+    out[row] = partials[tid] + partials[tid + 1u];
+  }
+`;
+
+const WGSL_BYTE_HELPERS = /* wgsl */ `
+fn read_u8(byte_idx: u32) -> u32 {
+  let word = w_bytes[byte_idx >> 2u];
+  return (word >> ((byte_idx & 3u) * 8u)) & 0xffu;
+}
+fn read_i8(byte_idx: u32) -> f32 {
+  let u = read_u8(byte_idx);
+  return f32(select(i32(u), i32(u) - 256, u >= 128u));
+}
+fn read_f16(byte_idx: u32) -> f32 {
+  let lo = read_u8(byte_idx);
+  let hi = read_u8(byte_idx + 1u);
+  return unpack2x16float(lo | (hi << 8u)).x;
+}
+`;
+
+// ---- WGSL Compute Shaders (16 kernels, strict WGSL uniformity) ----
 
 export const WGSL_SHADERS = Object.freeze({
   rmsnorm: /* wgsl */ `
@@ -539,176 +604,229 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
 struct Params {
   rows: u32,
   cols: u32,
+  wg_x: u32,
   pad0: u32,
-  pad1: u32,
 };
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read> w: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
+var<workgroup> partials: array<f32, 64>;
+
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let row = gid.x;
-  if (row >= params.rows) { return; }
-  let base = row * params.cols;
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let sub_row = tid >> 4u;
+  let lane = tid & 15u;
+  let wg_idx = wgid.y * params.wg_x + wgid.x;
+  let row = wg_idx * 4u + sub_row;
+  let valid = row < params.rows;
   var acc: f32 = 0.0;
-  for (var c: u32 = 0u; c < params.cols; c = c + 1u) {
-    acc = acc + w[base + c] * x[c];
+  if (valid) {
+    let base = row * params.cols;
+    var c = lane;
+    while (c < params.cols) {
+      acc = acc + w[base + c] * x[c];
+      c = c + 16u;
+    }
   }
-  out[row] = acc;
-}
+${WGSL_GEMV_REDUCE}}
 `,
 
   gemv_f16: /* wgsl */ `
 struct Params {
   rows: u32,
   cols: u32,
+  wg_x: u32,
   pad0: u32,
-  pad1: u32,
 };
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read> w_u32: array<u32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
+var<workgroup> partials: array<f32, 64>;
+
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let row = gid.x;
-  if (row >= params.rows) { return; }
-  let pairs = params.cols >> 1u;
-  let base = row * pairs;
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let sub_row = tid >> 4u;
+  let lane = tid & 15u;
+  let wg_idx = wgid.y * params.wg_x + wgid.x;
+  let row = wg_idx * 4u + sub_row;
+  let valid = row < params.rows;
   var acc: f32 = 0.0;
-  for (var i: u32 = 0u; i < pairs; i = i + 1u) {
-    let pair = unpack2x16float(w_u32[base + i]);
-    let c = i << 1u;
-    acc = acc + pair.x * x[c] + pair.y * x[c + 1u];
+  if (valid) {
+    let pairs = params.cols >> 1u;
+    let base = row * pairs;
+    var i = lane;
+    while (i < pairs) {
+      let pair = unpack2x16float(w_u32[base + i]);
+      let c = i << 1u;
+      acc = acc + pair.x * x[c] + pair.y * x[c + 1u];
+      i = i + 16u;
+    }
   }
-  out[row] = acc;
-}
+${WGSL_GEMV_REDUCE}}
 `,
 
   gemv_q4_0: /* wgsl */ `
 struct Params {
   rows: u32,
   cols: u32,
+  wg_x: u32,
   pad0: u32,
-  pad1: u32,
 };
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read> w_bytes: array<u32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
-fn read_u8(byte_idx: u32) -> u32 {
-  let word = w_bytes[byte_idx >> 2u];
-  return (word >> ((byte_idx & 3u) * 8u)) & 0xffu;
-}
+var<workgroup> partials: array<f32, 64>;
 
-fn read_f16(byte_idx: u32) -> f32 {
-  let lo = read_u8(byte_idx);
-  let hi = read_u8(byte_idx + 1u);
-  return unpack2x16float(lo | (hi << 8u)).x;
-}
-
+${WGSL_BYTE_HELPERS}
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let row = gid.x;
-  if (row >= params.rows) { return; }
-  let nb = params.cols >> 5u;
-  let row_off = row * nb * 18u;
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let sub_row = tid >> 4u;
+  let lane = tid & 15u;
+  let wg_idx = wgid.y * params.wg_x + wgid.x;
+  let row = wg_idx * 4u + sub_row;
+  let valid = row < params.rows;
   var acc: f32 = 0.0;
-  for (var b: u32 = 0u; b < nb; b = b + 1u) {
-    let boff = row_off + b * 18u;
-    let d = read_f16(boff);
-    let qoff = boff + 2u;
-    let xoff = b << 5u;
-    var blk: f32 = 0.0;
-    for (var j: u32 = 0u; j < 16u; j = j + 1u) {
-      let byte = read_u8(qoff + j);
-      let q0 = f32(i32(byte & 0x0fu) - 8);
-      let q1 = f32(i32(byte >> 4u) - 8);
-      blk = blk + q0 * x[xoff + j] + q1 * x[xoff + j + 16u];
+  if (valid) {
+    let nb = params.cols >> 5u;
+    let row_off = row * nb * 18u;
+    var b = lane;
+    while (b < nb) {
+      let boff = row_off + b * 18u;
+      let d = read_f16(boff);
+      let qoff = boff + 2u;
+      let xoff = b << 5u;
+      var blk: f32 = 0.0;
+      for (var j: u32 = 0u; j < 16u; j = j + 1u) {
+        let byte = read_u8(qoff + j);
+        let q0 = f32(i32(byte & 0x0fu) - 8);
+        let q1 = f32(i32(byte >> 4u) - 8);
+        blk = blk + q0 * x[xoff + j] + q1 * x[xoff + j + 16u];
+      }
+      acc = acc + d * blk;
+      b = b + 16u;
     }
-    acc = acc + d * blk;
   }
-  out[row] = acc;
-}
+${WGSL_GEMV_REDUCE}}
+`,
+
+  gemv_q4_1: /* wgsl */ `
+struct Params {
+  rows: u32,
+  cols: u32,
+  wg_x: u32,
+  pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w_bytes: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+var<workgroup> partials: array<f32, 64>;
+
+${WGSL_BYTE_HELPERS}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let sub_row = tid >> 4u;
+  let lane = tid & 15u;
+  let wg_idx = wgid.y * params.wg_x + wgid.x;
+  let row = wg_idx * 4u + sub_row;
+  let valid = row < params.rows;
+  var acc: f32 = 0.0;
+  if (valid) {
+    let nb = params.cols >> 5u;
+    let row_off = row * nb * 20u;
+    var b = lane;
+    while (b < nb) {
+      let boff = row_off + b * 20u;
+      let d = read_f16(boff);
+      let m = read_f16(boff + 2u);
+      let qoff = boff + 4u;
+      let xoff = b << 5u;
+      var sq: f32 = 0.0;
+      var sx: f32 = 0.0;
+      for (var j: u32 = 0u; j < 16u; j = j + 1u) {
+        let byte = read_u8(qoff + j);
+        let x0 = x[xoff + j];
+        let x1 = x[xoff + j + 16u];
+        sq = sq + f32(byte & 0x0fu) * x0 + f32(byte >> 4u) * x1;
+        sx = sx + x0 + x1;
+      }
+      acc = acc + d * sq + m * sx;
+      b = b + 16u;
+    }
+  }
+${WGSL_GEMV_REDUCE}}
 `,
 
   gemv_q8_0: /* wgsl */ `
 struct Params {
   rows: u32,
   cols: u32,
+  wg_x: u32,
   pad0: u32,
-  pad1: u32,
 };
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read> w_bytes: array<u32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
-fn read_u8(byte_idx: u32) -> u32 {
-  let word = w_bytes[byte_idx >> 2u];
-  return (word >> ((byte_idx & 3u) * 8u)) & 0xffu;
-}
+var<workgroup> partials: array<f32, 64>;
 
-fn read_i8(byte_idx: u32) -> f32 {
-  let u = read_u8(byte_idx);
-  return f32(select(i32(u), i32(u) - 256, u >= 128u));
-}
-
-fn read_f16(byte_idx: u32) -> f32 {
-  let lo = read_u8(byte_idx);
-  let hi = read_u8(byte_idx + 1u);
-  return unpack2x16float(lo | (hi << 8u)).x;
-}
-
+${WGSL_BYTE_HELPERS}
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let row = gid.x;
-  if (row >= params.rows) { return; }
-  let nb = params.cols >> 5u;
-  let row_off = row * nb * 34u;
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let sub_row = tid >> 4u;
+  let lane = tid & 15u;
+  let wg_idx = wgid.y * params.wg_x + wgid.x;
+  let row = wg_idx * 4u + sub_row;
+  let valid = row < params.rows;
   var acc: f32 = 0.0;
-  for (var b: u32 = 0u; b < nb; b = b + 1u) {
-    let boff = row_off + b * 34u;
-    let d = read_f16(boff);
-    let qoff = boff + 2u;
-    let xoff = b << 5u;
-    var blk: f32 = 0.0;
-    for (var j: u32 = 0u; j < 32u; j = j + 1u) {
-      blk = blk + read_i8(qoff + j) * x[xoff + j];
+  if (valid) {
+    let nb = params.cols >> 5u;
+    let row_off = row * nb * 34u;
+    var b = lane;
+    while (b < nb) {
+      let boff = row_off + b * 34u;
+      let d = read_f16(boff);
+      let qoff = boff + 2u;
+      let xoff = b << 5u;
+      var blk: f32 = 0.0;
+      for (var j: u32 = 0u; j < 32u; j = j + 1u) {
+        blk = blk + read_i8(qoff + j) * x[xoff + j];
+      }
+      acc = acc + d * blk;
+      b = b + 16u;
     }
-    acc = acc + d * blk;
   }
-  out[row] = acc;
-}
+${WGSL_GEMV_REDUCE}}
 `,
 
   gemv_q4_k: /* wgsl */ `
 struct Params {
   rows: u32,
   cols: u32,
+  wg_x: u32,
   pad0: u32,
-  pad1: u32,
 };
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read> w_bytes: array<u32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
-fn read_u8(byte_idx: u32) -> u32 {
-  let word = w_bytes[byte_idx >> 2u];
-  return (word >> ((byte_idx & 3u) * 8u)) & 0xffu;
-}
+var<workgroup> partials: array<f32, 64>;
 
-fn read_f16(byte_idx: u32) -> f32 {
-  let lo = read_u8(byte_idx);
-  let hi = read_u8(byte_idx + 1u);
-  return unpack2x16float(lo | (hi << 8u)).x;
-}
-
+${WGSL_BYTE_HELPERS}
 fn k4_scale(soff: u32, j: u32) -> f32 {
   if (j < 4u) {
     return f32(read_u8(soff + j) & 63u);
@@ -717,7 +835,6 @@ fn k4_scale(soff: u32, j: u32) -> f32 {
   let hi = (read_u8(soff + j - 4u) >> 6u) << 4u;
   return f32(lo | hi);
 }
-
 fn k4_min(soff: u32, j: u32) -> f32 {
   if (j < 4u) {
     return f32(read_u8(soff + j + 4u) & 63u);
@@ -728,26 +845,33 @@ fn k4_min(soff: u32, j: u32) -> f32 {
 }
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let row = gid.x;
-  if (row >= params.rows) { return; }
-  let nb = params.cols >> 8u;
-  let row_off = row * nb * 144u;
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let sub_row = tid >> 4u;
+  let lane = tid & 15u;
+  let wg_idx = wgid.y * params.wg_x + wgid.x;
+  let row = wg_idx * 4u + sub_row;
+  let valid = row < params.rows;
   var acc: f32 = 0.0;
-  for (var b: u32 = 0u; b < nb; b = b + 1u) {
-    let boff = row_off + b * 144u;
-    let d = read_f16(boff);
-    let dmin = read_f16(boff + 2u);
-    let soff = boff + 4u;
-    let xbase = b << 8u;
-    for (var g: u32 = 0u; g < 4u; g = g + 1u) {
+  if (valid) {
+    let nb = params.cols >> 8u;
+    let total_g = nb * 4u;
+    let row_off = row * nb * 144u;
+    var sg = lane;
+    while (sg < total_g) {
+      let b = sg >> 2u;
+      let g = sg & 3u;
+      let boff = row_off + b * 144u;
+      let d = read_f16(boff);
+      let dmin = read_f16(boff + 2u);
+      let soff = boff + 4u;
       let qoff = boff + 16u + (g << 5u);
       let is_idx = g << 1u;
       let d1 = d * k4_scale(soff, is_idx);
       let m1 = dmin * k4_min(soff, is_idx);
       let d2 = d * k4_scale(soff, is_idx + 1u);
       let m2 = dmin * k4_min(soff, is_idx + 1u);
-      let x1 = xbase + (g << 6u);
+      let x1 = (b << 8u) + (g << 6u);
       let x2 = x1 + 32u;
       for (var l: u32 = 0u; l < 32u; l = l + 1u) {
         let byte = read_u8(qoff + l);
@@ -755,10 +879,68 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let q2 = f32((byte >> 4u) & 0x0fu);
         acc = acc + (d1 * q1 - m1) * x[x1 + l] + (d2 * q2 - m2) * x[x2 + l];
       }
+      sg = sg + 16u;
     }
   }
-  out[row] = acc;
-}
+${WGSL_GEMV_REDUCE}}
+`,
+
+  gemv_q6_k: /* wgsl */ `
+struct Params {
+  rows: u32,
+  cols: u32,
+  wg_x: u32,
+  pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w_bytes: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+var<workgroup> partials: array<f32, 64>;
+
+${WGSL_BYTE_HELPERS}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let sub_row = tid >> 4u;
+  let lane = tid & 15u;
+  let wg_idx = wgid.y * params.wg_x + wgid.x;
+  let row = wg_idx * 4u + sub_row;
+  let valid = row < params.rows;
+  var acc: f32 = 0.0;
+  if (valid) {
+    let nb = params.cols >> 8u;
+    let total_h = nb * 2u;
+    let row_off = row * nb * 210u;
+    var sh = lane;
+    while (sh < total_h) {
+      let b = sh >> 1u;
+      let half = sh & 1u;
+      let boff = row_off + b * 210u;
+      let d = read_f16(boff + 208u);
+      let xbase = (b << 8u) + half * 128u;
+      var hacc: f32 = 0.0;
+      for (var l: u32 = 0u; l < 32u; l = l + 1u) {
+        let ql0 = read_u8(boff + half * 64u + l);
+        let ql1 = read_u8(boff + half * 64u + l + 32u);
+        let qh0 = read_u8(boff + 128u + half * 32u + l);
+        let scb = boff + 192u + half * 8u + (l >> 4u);
+        let q1 = f32(i32((ql0 & 0x0fu) | ((qh0 & 3u) << 4u)) - 32);
+        let q2 = f32(i32((ql1 & 0x0fu) | (((qh0 >> 2u) & 3u) << 4u)) - 32);
+        let q3 = f32(i32((ql0 >> 4u) | (((qh0 >> 4u) & 3u) << 4u)) - 32);
+        let q4 = f32(i32((ql1 >> 4u) | (((qh0 >> 6u) & 3u) << 4u)) - 32);
+        let xi = xbase + l;
+        hacc = hacc + read_i8(scb) * q1 * x[xi]
+                    + read_i8(scb + 2u) * q2 * x[xi + 32u]
+                    + read_i8(scb + 4u) * q3 * x[xi + 64u]
+                    + read_i8(scb + 6u) * q4 * x[xi + 96u];
+      }
+      acc = acc + d * hacc;
+      sh = sh + 16u;
+    }
+  }
+${WGSL_GEMV_REDUCE}}
 `,
 
   add_bias: /* wgsl */ `
@@ -810,6 +992,37 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `,
 
+  rope_norm: /* wgsl */ `
+struct Params {
+  n_heads: u32,
+  head_dim: u32,
+  pos: u32,
+  freq_base: f32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> vec_io: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let half_dim = params.head_dim >> 1u;
+  let total = params.n_heads * half_dim;
+  let idx = gid.x;
+  if (idx >= total) { return; }
+  let h = idx / half_dim;
+  let j = idx - h * half_dim;
+  let base = h * params.head_dim;
+  let exp_val = -f32(2u * j) / f32(params.head_dim);
+  let theta = f32(params.pos) * pow(params.freq_base, exp_val);
+  let c = cos(theta);
+  let s = sin(theta);
+  let i0 = base + (j << 1u);
+  let x0 = vec_io[i0];
+  let x1 = vec_io[i0 + 1u];
+  vec_io[i0] = x0 * c - x1 * s;
+  vec_io[i0 + 1u] = x0 * s + x1 * c;
+}
+`,
+
   kv_append: /* wgsl */ `
 struct Params {
   kv_dim: u32,
@@ -846,46 +1059,118 @@ struct Params {
 @group(0) @binding(3) var<storage, read> v_cache: array<f32>;
 @group(0) @binding(4) var<storage, read_write> out: array<f32>;
 
+var<workgroup> tile_scores: array<f32, 64>;
+var<workgroup> tile_weights: array<f32, 64>;
+var<workgroup> shared_red: array<f32, 64>;
+var<workgroup> running_m: f32;
+var<workgroup> running_l: f32;
+var<workgroup> tile_alpha: f32;
+
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let h = gid.x;
-  if (h >= params.n_heads) { return; }
-  let group_size = params.n_heads / params.n_kv_heads;
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let h = wgid.x;
+  let tid = lid.x;
+  let valid_h = h < params.n_heads;
+  let group_size = max(1u, params.n_heads / max(1u, params.n_kv_heads));
   let kvh = h / group_size;
   let kv_dim = params.n_kv_heads * params.head_dim;
   let q_base = h * params.head_dim;
   let scale = inverseSqrt(f32(params.head_dim));
 
-  var max_score: f32 = -3.402823466e38;
-  for (var t: u32 = 0u; t < params.seq_len; t = t + 1u) {
-    let k_base = t * kv_dim + kvh * params.head_dim;
-    var dot: f32 = 0.0;
-    for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
-      dot = dot + q[q_base + d] * k_cache[k_base + d];
+  if (tid == 0u) {
+    running_m = -3.402823466e38;
+    running_l = 0.0;
+    tile_alpha = 0.0;
+  }
+  if (valid_h) {
+    var d = tid;
+    while (d < params.head_dim) {
+      out[q_base + d] = 0.0;
+      d = d + 64u;
     }
-    let s = dot * scale;
-    if (s > max_score) { max_score = s; }
+  }
+  workgroupBarrier();
+
+  var tile_start: u32 = 0u;
+  while (tile_start < params.seq_len) {
+    let t = tile_start + tid;
+    let valid_t = valid_h && (t < params.seq_len);
+    var score: f32 = -3.402823466e38;
+    if (valid_t) {
+      let k_base = t * kv_dim + kvh * params.head_dim;
+      var dot: f32 = 0.0;
+      for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
+        dot = dot + q[q_base + d] * k_cache[k_base + d];
+      }
+      score = dot * scale;
+    }
+    tile_scores[tid] = score;
+    shared_red[tid] = score;
+    workgroupBarrier();
+
+    var stride: u32 = 32u;
+    while (stride > 0u) {
+      if (tid < stride) {
+        let other = shared_red[tid + stride];
+        if (other > shared_red[tid]) {
+          shared_red[tid] = other;
+        }
+      }
+      workgroupBarrier();
+      stride = stride >> 1u;
+    }
+
+    if (tid == 0u) {
+      let new_m = max(running_m, shared_red[0]);
+      tile_alpha = select(0.0, exp(running_m - new_m), running_l > 0.0);
+      running_m = new_m;
+    }
+    workgroupBarrier();
+
+    let m_cur = running_m;
+    let w = select(0.0, exp(score - m_cur), valid_t);
+    tile_weights[tid] = w;
+    shared_red[tid] = w;
+    workgroupBarrier();
+
+    stride = 32u;
+    while (stride > 0u) {
+      if (tid < stride) {
+        shared_red[tid] = shared_red[tid] + shared_red[tid + stride];
+      }
+      workgroupBarrier();
+      stride = stride >> 1u;
+    }
+
+    let alpha = tile_alpha;
+    if (tid == 0u) {
+      running_l = running_l * alpha + shared_red[0];
+    }
+
+    if (valid_h) {
+      let tile_len = min(64u, params.seq_len - tile_start);
+      var d = tid;
+      while (d < params.head_dim) {
+        var acc = out[q_base + d] * alpha;
+        for (var k: u32 = 0u; k < tile_len; k = k + 1u) {
+          let v_idx = (tile_start + k) * kv_dim + kvh * params.head_dim + d;
+          acc = acc + tile_weights[k] * v_cache[v_idx];
+        }
+        out[q_base + d] = acc;
+        d = d + 64u;
+      }
+    }
+    workgroupBarrier();
+    tile_start = tile_start + 64u;
   }
 
-  var denom: f32 = 0.0;
-  for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
-    out[q_base + d] = 0.0;
-  }
-  for (var t: u32 = 0u; t < params.seq_len; t = t + 1u) {
-    let k_base = t * kv_dim + kvh * params.head_dim;
-    var dot: f32 = 0.0;
-    for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
-      dot = dot + q[q_base + d] * k_cache[k_base + d];
+  if (valid_h) {
+    let inv_l = select(0.0, 1.0 / running_l, running_l > 0.0);
+    var d = tid;
+    while (d < params.head_dim) {
+      out[q_base + d] = out[q_base + d] * inv_l;
+      d = d + 64u;
     }
-    let w = exp(dot * scale - max_score);
-    denom = denom + w;
-    for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
-      out[q_base + d] = out[q_base + d] + w * v_cache[k_base + d];
-    }
-  }
-  let inv_d = select(0.0, 1.0 / denom, denom > 0.0);
-  for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
-    out[q_base + d] = out[q_base + d] * inv_d;
   }
 }
 `,
@@ -983,6 +1268,90 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
 `,
 });
 
+// ---- Sampling Helper (CPU side for non-greedy / repeatPenalty) ----
+
+function xorshift32(state) {
+  let x = (state | 0) || 42;
+  x ^= x << 13;
+  x ^= x >>> 17;
+  x ^= x << 5;
+  return x >>> 0;
+}
+
+function sampleFromLogits(logits, recentTokens, opts = {}, rngBox = { state: 42 }) {
+  const n = logits.length;
+  const temp = Number(opts.temperature ?? 0);
+  const topK = Math.max(0, opts.topK | 0);
+  const topP = Number(opts.topP ?? 0);
+  const minP = Number(opts.minP ?? 0);
+  const repeatPenalty = Number(opts.repeatPenalty ?? 1.0);
+
+  let scores = logits;
+  if (repeatPenalty > 1.0 && recentTokens && recentTokens.length > 0) {
+    scores = new Float32Array(logits);
+    const seen = new Set(recentTokens);
+    for (const tid of seen) {
+      if (tid >= 0 && tid < n) {
+        const v = scores[tid];
+        scores[tid] = v >= 0 ? v / repeatPenalty : v * repeatPenalty;
+      }
+    }
+  }
+
+  if (temp <= 0) {
+    let bestIdx = 0;
+    let bestVal = -Infinity;
+    for (let i = 0; i < n; i++) {
+      if (scores[i] > bestVal) {
+        bestVal = scores[i];
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  const invT = 1.0 / temp;
+  let maxS = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const v = scores[i] * invT;
+    if (v > maxS) maxS = v;
+  }
+
+  // Filter candidates by topK / minP / topP cleanly.
+  const cands = [];
+  const thresh = minP > 0 ? Math.log(minP) + maxS : -Infinity;
+  for (let i = 0; i < n; i++) {
+    const v = scores[i] * invT;
+    if (v >= thresh) cands.push({ id: i, p: Math.exp(v - maxS) });
+  }
+  if (cands.length === 0) return 0;
+  cands.sort((a, b) => b.p - a.p || a.id - b.id);
+  let kLen = topK > 0 ? Math.min(topK, cands.length) : cands.length;
+  let sum = 0;
+  for (let i = 0; i < kLen; i++) sum += cands[i].p;
+  if (topP > 0 && topP < 1.0 && sum > 0) {
+    let cum = 0;
+    let keep = 0;
+    for (let i = 0; i < kLen; i++) {
+      cum += cands[i].p / sum;
+      keep = i + 1;
+      if (cum >= topP) break;
+    }
+    kLen = keep;
+    sum = 0;
+    for (let i = 0; i < kLen; i++) sum += cands[i].p;
+  }
+
+  rngBox.state = xorshift32(rngBox.state);
+  const r = (rngBox.state / 4294967296.0) * sum;
+  let acc = 0;
+  for (let i = 0; i < kLen; i++) {
+    acc += cands[i].p;
+    if (r <= acc) return cands[i].id;
+  }
+  return cands[0].id;
+}
+
 // ---- WebGPU Llama/Qwen2 Engine ----
 
 function padTo4(u8) {
@@ -1003,6 +1372,8 @@ function dequantRowByType(u8, tcode, absOffset, cols) {
       return dequantF16(u8, absOffset, cols);
     case GGML_TYPES.Q4_0:
       return dequantQ4_0(u8, absOffset, cols);
+    case GGML_TYPES.Q4_1:
+      return dequantQ4_1(u8, absOffset, cols);
     case GGML_TYPES.Q8_0:
       return dequantQ8_0(u8, absOffset, cols);
     case GGML_TYPES.Q4_K:
@@ -1014,19 +1385,33 @@ function dequantRowByType(u8, tcode, absOffset, cols) {
   }
 }
 
+function calcGemvDispatch(rows) {
+  const nWg = Math.ceil(rows / 4);
+  const wgX = Math.min(nWg, 65535);
+  const wgY = Math.ceil(nWg / wgX);
+  return { wgX, wgY };
+}
+
 export class WebGpuLlamaEngine {
   constructor(opts = {}) {
     this.opts = opts;
     this.device = null;
     this.adapter = null;
+    this.adapterName = 'WebGPU Adapter';
     this.pipelines = Object.create(null);
     this.header = null;
-    this.rawGguf = null;
+    this.embBytes = null;
+    this.embMeta = null;
     this.weightBuffers = Object.create(null);
     this.kvCaches = [];
     this.scratch = Object.create(null);
+    this.dynUniforms = null;
+    this.layerPlan = [];
+    this.outPlan = null;
     this.allBuffers = [];
     this.kvPos = 0;
+    this.recentTokens = [];
+    this.rngBox = { state: 42 };
     this.weightBytes = 0;
     this.disposed = false;
   }
@@ -1042,7 +1427,22 @@ export class WebGpuLlamaEngine {
     if (!this.adapter) {
       throw new Error('Failed to acquire WebGPU adapter');
     }
-    this.device = await this.adapter.requestDevice();
+    const ai = this.adapter.info || null;
+    if (ai) {
+      this.adapterName = ai.description || ai.device || ai.architecture || ai.vendor || 'WebGPU Adapter';
+    }
+    // Request high buffer limits so 1B-1.7B+ models (e.g. 191 MiB lm_head) fit cleanly.
+    try {
+      const lim = this.adapter.limits;
+      this.device = await this.adapter.requestDevice({
+        requiredLimits: {
+          maxBufferSize: lim.maxBufferSize,
+          maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize,
+        },
+      });
+    } catch {
+      this.device = await this.adapter.requestDevice();
+    }
     for (const [name, code] of Object.entries(WGSL_SHADERS)) {
       const module = this.device.createShaderModule({ label: `ac_${name}`, code });
       this.pipelines[name] = await this.device.createComputePipelineAsync({
@@ -1070,9 +1470,28 @@ export class WebGpuLlamaEngine {
     return buf;
   }
 
+  _createUniformBuffer(bytes, label = 'ac_uni') {
+    const usage = globalThis.GPUBufferUsage
+      ? (globalThis.GPUBufferUsage.UNIFORM | globalThis.GPUBufferUsage.COPY_DST)
+      : (0x40 | 0x08);
+    const size = Math.max(16, (bytes.byteLength + 15) & ~15);
+    const buf = this._trackBuffer(this.device.createBuffer({ label, size, usage }));
+    this.device.queue.writeBuffer(buf, 0, bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return buf;
+  }
+
   _createEmptyBuffer(byteSize, usage, label = 'ac_scratch') {
     const size = Math.max(4, (byteSize + 3) & ~3);
     return this._trackBuffer(this.device.createBuffer({ label, size, usage }));
+  }
+
+  _makeBindGroup(pipeName, uBuf, bufs) {
+    const pipe = this.pipelines[pipeName];
+    const entries = [{ binding: 0, resource: { buffer: uBuf } }];
+    for (let i = 0; i < bufs.length; i++) {
+      entries.push({ binding: i + 1, resource: { buffer: bufs[i] } });
+    }
+    return this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
   }
 
   _destroyModelBuffers() {
@@ -1083,100 +1502,12 @@ export class WebGpuLlamaEngine {
     this.weightBuffers = Object.create(null);
     this.kvCaches = [];
     this.scratch = Object.create(null);
+    this.dynUniforms = null;
+    this.layerPlan = [];
+    this.outPlan = null;
+    this.embBytes = null;
+    this.embMeta = null;
     this.weightBytes = 0;
-  }
-
-  async loadGguf(arrayBuffer) {
-    if (!this.device) await this.init();
-    this._destroyModelBuffers();
-
-    const u8 = toUint8Array(arrayBuffer);
-    const header = parseGgufHeader(u8);
-    this.header = header;
-    this.rawGguf = u8;
-
-    const STORAGE_DST = globalThis.GPUBufferUsage
-      ? (globalThis.GPUBufferUsage.STORAGE | globalThis.GPUBufferUsage.COPY_DST)
-      : (0x80 | 0x08);
-    const STORAGE_SRC = globalThis.GPUBufferUsage
-      ? (globalThis.GPUBufferUsage.STORAGE | globalThis.GPUBufferUsage.COPY_SRC | globalThis.GPUBufferUsage.COPY_DST)
-      : (0x80 | 0x04 | 0x08);
-    const MAP_READ_DST = globalThis.GPUBufferUsage
-      ? (globalThis.GPUBufferUsage.MAP_READ | globalThis.GPUBufferUsage.COPY_DST)
-      : (0x01 | 0x08);
-
-    // Upload quantized tensor payloads directly to GPUBuffer (no F32 expansion).
-    for (const t of header.tensors) {
-      if (t.absOffset + t.byteLength > u8.byteLength) {
-        throw new Error(`GGUF tensor "${t.name}" exceeds file length`);
-      }
-      const slice = u8.subarray(t.absOffset, t.absOffset + t.byteLength);
-      this.weightBuffers[t.name] = {
-        meta: t,
-        buffer: this._createStorageBuffer(slice, 0, t.name),
-      };
-      this.weightBytes += t.byteLength;
-    }
-
-    const { hidden, inter, layers, kvHeads, headDim, vocab, maxSeq } = header.config;
-    const clampedSeq = Math.min(maxSeq || 512, this.opts.maxSeq || 2048);
-    header.config.runtimeMaxSeq = clampedSeq;
-    const kvDim = kvHeads * headDim;
-    const kvLayerBytes = clampedSeq * kvDim * 4;
-
-    this.kvCaches = [];
-    for (let l = 0; l < layers; l++) {
-      this.kvCaches.push({
-        k: this._createEmptyBuffer(kvLayerBytes, STORAGE_DST, `kv_k_${l}`),
-        v: this._createEmptyBuffer(kvLayerBytes, STORAGE_DST, `kv_v_${l}`),
-      });
-    }
-
-    this.scratch = {
-      x: this._createEmptyBuffer(hidden * 4, STORAGE_DST, 'x'),
-      norm: this._createEmptyBuffer(hidden * 4, STORAGE_DST, 'norm'),
-      q: this._createEmptyBuffer(hidden * 4, STORAGE_DST, 'q'),
-      k: this._createEmptyBuffer(kvDim * 4, STORAGE_DST, 'k'),
-      v: this._createEmptyBuffer(kvDim * 4, STORAGE_DST, 'v'),
-      attn: this._createEmptyBuffer(hidden * 4, STORAGE_DST, 'attn'),
-      proj: this._createEmptyBuffer(hidden * 4, STORAGE_DST, 'proj'),
-      gate: this._createEmptyBuffer(inter * 4, STORAGE_DST, 'gate'),
-      up: this._createEmptyBuffer(inter * 4, STORAGE_DST, 'up'),
-      act: this._createEmptyBuffer(inter * 4, STORAGE_DST, 'act'),
-      logits: this._createEmptyBuffer(vocab * 4, STORAGE_SRC, 'logits'),
-      argmax: this._createEmptyBuffer(4, STORAGE_SRC, 'argmax'),
-      readbackArgmax: this._createEmptyBuffer(4, MAP_READ_DST, 'rb_argmax'),
-      readbackLogits: this._createEmptyBuffer(vocab * 4, MAP_READ_DST, 'rb_logits'),
-    };
-    this.kvPos = 0;
-    return this.getInfo();
-  }
-
-  resetKv() {
-    this.kvPos = 0;
-  }
-
-  _dispatch(encoder, pipeName, bindings, workgroupsX, uniformBytes) {
-    const UNIFORM_DST = globalThis.GPUBufferUsage
-      ? (globalThis.GPUBufferUsage.UNIFORM | globalThis.GPUBufferUsage.COPY_DST)
-      : (0x40 | 0x08);
-    const uBuf = this.device.createBuffer({
-      size: Math.max(16, uniformBytes.byteLength),
-      usage: UNIFORM_DST,
-    });
-    this.device.queue.writeBuffer(uBuf, 0, uniformBytes);
-    const pipe = this.pipelines[pipeName];
-    const entries = [{ binding: 0, resource: { buffer: uBuf } }];
-    for (let i = 0; i < bindings.length; i++) {
-      entries.push({ binding: i + 1, resource: { buffer: bindings[i] } });
-    }
-    const bg = this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(pipe);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(workgroupsX);
-    pass.end();
-    return uBuf;
   }
 
   _gemvPipeFor(tcode) {
@@ -1184,8 +1515,10 @@ export class WebGpuLlamaEngine {
       case GGML_TYPES.F32: return 'gemv_f32';
       case GGML_TYPES.F16: return 'gemv_f16';
       case GGML_TYPES.Q4_0: return 'gemv_q4_0';
+      case GGML_TYPES.Q4_1: return 'gemv_q4_1';
       case GGML_TYPES.Q8_0: return 'gemv_q8_0';
       case GGML_TYPES.Q4_K: return 'gemv_q4_k';
+      case GGML_TYPES.Q6_K: return 'gemv_q6_k';
       default:
         throw new Error(`No WGSL GEMV kernel for GGML type ${tcode}`);
     }
@@ -1213,116 +1546,258 @@ export class WebGpuLlamaEngine {
     return new Uint8Array(ab);
   }
 
-  async _forwardOneToken(tokenId, needLogits = false) {
+  _buildGemvOp(wEntry, inBuf, outBuf, rows, cols) {
+    const pipe = this._gemvPipeFor(wEntry.meta.ggmlType);
+    const { wgX, wgY } = calcGemvDispatch(rows);
+    const uBuf = this._createUniformBuffer(this._encodeU32(rows, cols, wgX, 0), `u_${wEntry.meta.name}`);
+    const bg = this._makeBindGroup(pipe, uBuf, [inBuf, wEntry.buffer, outBuf]);
+    return { pipe, bg, wgX, wgY };
+  }
+
+  async loadGguf(arrayBuffer, onProgress = null) {
+    if (!this.device) await this.init();
+    this._destroyModelBuffers();
+
+    const u8 = toUint8Array(arrayBuffer);
+    const header = parseGgufHeader(u8);
+    this.header = header;
+
+    const emb = header.tensorMap['token_embd.weight'];
+    if (!emb) throw new Error('GGUF missing required token_embd.weight');
+    const hasSeparateOut = Boolean(header.tensorMap['output.weight']);
+
+    // Keep ONLY embedding rows on CPU for single-row lookup; release full file right after upload!
+    this.embMeta = emb;
+    this.embBytes = u8.slice(emb.absOffset, emb.absOffset + emb.byteLength);
+
+    const STORAGE_DST = globalThis.GPUBufferUsage
+      ? (globalThis.GPUBufferUsage.STORAGE | globalThis.GPUBufferUsage.COPY_DST)
+      : (0x80 | 0x08);
+    const STORAGE_SRC = globalThis.GPUBufferUsage
+      ? (globalThis.GPUBufferUsage.STORAGE | globalThis.GPUBufferUsage.COPY_SRC | globalThis.GPUBufferUsage.COPY_DST)
+      : (0x80 | 0x04 | 0x08);
+    const MAP_READ_DST = globalThis.GPUBufferUsage
+      ? (globalThis.GPUBufferUsage.MAP_READ | globalThis.GPUBufferUsage.COPY_DST)
+      : (0x01 | 0x08);
+
+    const nTensors = header.tensors.length;
+    for (let i = 0; i < nTensors; i++) {
+      const t = header.tensors[i];
+      if (t.absOffset + t.byteLength > u8.byteLength) {
+        throw new Error(`GGUF tensor "${t.name}" exceeds file length`);
+      }
+      // Untied models never read token_embd.weight on GPU — saves 150-215 MiB VRAM!
+      if (t.name === 'token_embd.weight' && hasSeparateOut) continue;
+      const slice = u8.subarray(t.absOffset, t.absOffset + t.byteLength);
+      this.weightBuffers[t.name] = {
+        meta: t,
+        buffer: this._createStorageBuffer(slice, 0, t.name),
+      };
+      this.weightBytes += t.byteLength;
+      if (onProgress && (i % 24 === 0 || i === nTensors - 1)) {
+        onProgress(Math.round(((i + 1) / nTensors) * 100), t.name);
+      }
+    }
+
+    const { hidden, inter, layers, heads, kvHeads, headDim, vocab, maxSeq, rmsEps, ropeFreqBase, ropeInterleaved } = header.config;
+    const clampedSeq = Math.min(maxSeq || 512, this.opts.maxSeq || 2048);
+    header.config.runtimeMaxSeq = clampedSeq;
+    const kvDim = kvHeads * headDim;
+    const kvLayerBytes = clampedSeq * kvDim * 4;
+
+    this.kvCaches = [];
+    for (let l = 0; l < layers; l++) {
+      this.kvCaches.push({
+        k: this._createEmptyBuffer(kvLayerBytes, STORAGE_DST, `kv_k_${l}`),
+        v: this._createEmptyBuffer(kvLayerBytes, STORAGE_DST, `kv_v_${l}`),
+      });
+    }
+
+    const s = {
+      x: this._createEmptyBuffer(hidden * 4, STORAGE_DST, 'x'),
+      norm: this._createEmptyBuffer(hidden * 4, STORAGE_DST, 'norm'),
+      q: this._createEmptyBuffer(hidden * 4, STORAGE_DST, 'q'),
+      k: this._createEmptyBuffer(kvDim * 4, STORAGE_DST, 'k'),
+      v: this._createEmptyBuffer(kvDim * 4, STORAGE_DST, 'v'),
+      attn: this._createEmptyBuffer(hidden * 4, STORAGE_DST, 'attn'),
+      proj: this._createEmptyBuffer(hidden * 4, STORAGE_DST, 'proj'),
+      gate: this._createEmptyBuffer(inter * 4, STORAGE_DST, 'gate'),
+      up: this._createEmptyBuffer(inter * 4, STORAGE_DST, 'up'),
+      act: this._createEmptyBuffer(inter * 4, STORAGE_DST, 'act'),
+      logits: this._createEmptyBuffer(vocab * 4, STORAGE_SRC, 'logits'),
+      argmax: this._createEmptyBuffer(4, STORAGE_SRC, 'argmax'),
+      readbackArgmax: this._createEmptyBuffer(4, MAP_READ_DST, 'rb_argmax'),
+      readbackLogits: this._createEmptyBuffer(vocab * 4, MAP_READ_DST, 'rb_logits'),
+    };
+    this.scratch = s;
+
+    // 4 tiny dynamic uniform buffers updated once per token across ALL layers!
+    this.dynUniforms = {
+      ropeQ: this._createUniformBuffer(this._encodeRopeParams(heads, headDim, 0, ropeFreqBase), 'u_rope_q'),
+      ropeK: this._createUniformBuffer(this._encodeRopeParams(kvHeads, headDim, 0, ropeFreqBase), 'u_rope_k'),
+      kvAppend: this._createUniformBuffer(this._encodeU32(kvDim, 0, clampedSeq, 0), 'u_kv_append'),
+      sdpa: this._createUniformBuffer(this._encodeU32(heads, kvHeads, headDim, 1), 'u_sdpa'),
+    };
+
+    const uNormHidden = this._createUniformBuffer(this._encodeNormParams(hidden, rmsEps), 'u_norm_h');
+    const uBiasHidden = this._createUniformBuffer(this._encodeU32(hidden, 0), 'u_bias_h');
+    const uBiasKv = this._createUniformBuffer(this._encodeU32(kvDim, 0), 'u_bias_kv');
+    const uSwiglu = this._createUniformBuffer(this._encodeU32(inter, 0), 'u_swiglu');
+    const uRes = this._createUniformBuffer(this._encodeU32(hidden, 0), 'u_res');
+    const uArgmax = this._createUniformBuffer(this._encodeU32(vocab, 0), 'u_argmax');
+    const ropePipe = ropeInterleaved ? 'rope_norm' : 'rope_neox';
+
+    // Prebuild all per-layer GPUBindGroups ONCE (zero allocation churn during decode!).
+    this.layerPlan = [];
+    const wgBiasH = Math.ceil(hidden / 256);
+    const wgBiasKv = Math.ceil(kvDim / 256);
+    const wgRopeQ = Math.ceil((heads * (headDim >> 1)) / 64);
+    const wgRopeK = Math.ceil((kvHeads * (headDim >> 1)) / 64);
+    const wgKv = Math.ceil(kvDim / 256);
+    const wgSwiglu = Math.ceil(inter / 256);
+    const wgRes = Math.ceil(hidden / 256);
+
+    for (let l = 0; l < layers; l++) {
+      const p = `blk.${l}.`;
+      const ops = [];
+      ops.push({ pipe: 'rmsnorm', bg: this._makeBindGroup('rmsnorm', uNormHidden, [s.x, this.weightBuffers[`${p}attn_norm.weight`].buffer, s.norm]), wgX: 1, wgY: 1 });
+      ops.push(this._buildGemvOp(this.weightBuffers[`${p}attn_q.weight`], s.norm, s.q, hidden, hidden));
+      ops.push(this._buildGemvOp(this.weightBuffers[`${p}attn_k.weight`], s.norm, s.k, kvDim, hidden));
+      ops.push(this._buildGemvOp(this.weightBuffers[`${p}attn_v.weight`], s.norm, s.v, kvDim, hidden));
+
+      const qb = this.weightBuffers[`${p}attn_q.bias`];
+      if (qb) ops.push({ pipe: 'add_bias', bg: this._makeBindGroup('add_bias', uBiasHidden, [qb.buffer, s.q]), wgX: wgBiasH, wgY: 1 });
+      const kb = this.weightBuffers[`${p}attn_k.bias`];
+      if (kb) ops.push({ pipe: 'add_bias', bg: this._makeBindGroup('add_bias', uBiasKv, [kb.buffer, s.k]), wgX: wgBiasKv, wgY: 1 });
+      const vb = this.weightBuffers[`${p}attn_v.bias`];
+      if (vb) ops.push({ pipe: 'add_bias', bg: this._makeBindGroup('add_bias', uBiasKv, [vb.buffer, s.v]), wgX: wgBiasKv, wgY: 1 });
+
+      ops.push({ pipe: ropePipe, bg: this._makeBindGroup(ropePipe, this.dynUniforms.ropeQ, [s.q]), wgX: wgRopeQ, wgY: 1 });
+      ops.push({ pipe: ropePipe, bg: this._makeBindGroup(ropePipe, this.dynUniforms.ropeK, [s.k]), wgX: wgRopeK, wgY: 1 });
+
+      const kv = this.kvCaches[l];
+      ops.push({ pipe: 'kv_append', bg: this._makeBindGroup('kv_append', this.dynUniforms.kvAppend, [s.k, s.v, kv.k, kv.v]), wgX: wgKv, wgY: 1 });
+      ops.push({ pipe: 'gqa_causal_sdpa', bg: this._makeBindGroup('gqa_causal_sdpa', this.dynUniforms.sdpa, [s.q, kv.k, kv.v, s.attn]), wgX: heads, wgY: 1 });
+
+      ops.push(this._buildGemvOp(this.weightBuffers[`${p}attn_output.weight`], s.attn, s.proj, hidden, hidden));
+      ops.push({ pipe: 'residual_add', bg: this._makeBindGroup('residual_add', uRes, [s.proj, s.x]), wgX: wgRes, wgY: 1 });
+      ops.push({ pipe: 'rmsnorm', bg: this._makeBindGroup('rmsnorm', uNormHidden, [s.x, this.weightBuffers[`${p}ffn_norm.weight`].buffer, s.norm]), wgX: 1, wgY: 1 });
+      ops.push(this._buildGemvOp(this.weightBuffers[`${p}ffn_gate.weight`], s.norm, s.gate, inter, hidden));
+      ops.push(this._buildGemvOp(this.weightBuffers[`${p}ffn_up.weight`], s.norm, s.up, inter, hidden));
+      ops.push({ pipe: 'swiglu_mul', bg: this._makeBindGroup('swiglu_mul', uSwiglu, [s.gate, s.up, s.act]), wgX: wgSwiglu, wgY: 1 });
+      ops.push(this._buildGemvOp(this.weightBuffers[`${p}ffn_down.weight`], s.act, s.proj, hidden, inter));
+      ops.push({ pipe: 'residual_add', bg: this._makeBindGroup('residual_add', uRes, [s.proj, s.x]), wgX: wgRes, wgY: 1 });
+      this.layerPlan.push(ops);
+    }
+
+    const lmHead = this.weightBuffers['output.weight'] || this.weightBuffers['token_embd.weight'];
+    this.outPlan = [
+      { pipe: 'rmsnorm', bg: this._makeBindGroup('rmsnorm', uNormHidden, [s.x, this.weightBuffers['output_norm.weight'].buffer, s.norm]), wgX: 1, wgY: 1 },
+      this._buildGemvOp(lmHead, s.norm, s.logits, vocab, hidden),
+    ];
+    this.argmaxOp = { pipe: 'argmax', bg: this._makeBindGroup('argmax', uArgmax, [s.logits, s.argmax]), wgX: 1, wgY: 1 };
+
+    this.kvPos = 0;
+    this.recentTokens = [];
+    return this.getInfo();
+  }
+
+  resetKv() {
+    this.kvPos = 0;
+    this.recentTokens = [];
+  }
+
+  _pushRecent(tid) {
+    this.recentTokens.push(tid);
+    if (this.recentTokens.length > 64) this.recentTokens.shift();
+  }
+
+  _encodeOpsIntoPass(pass, ops) {
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      pass.setPipeline(this.pipelines[op.pipe]);
+      pass.setBindGroup(0, op.bg);
+      pass.dispatchWorkgroups(op.wgX, op.wgY || 1);
+    }
+  }
+
+  async _forwardOneToken(tokenId, needLogits = false, samplerOpts = {}) {
     if (!this.header || !this.device) throw new Error('Model not loaded');
     const cfg = this.header.config;
-    const { hidden, inter, layers, heads, kvHeads, headDim, vocab, rmsEps, ropeFreqBase } = cfg;
+    const { hidden, heads, kvHeads, headDim, vocab, ropeFreqBase } = cfg;
     const kvDim = kvHeads * headDim;
     const maxSeq = cfg.runtimeMaxSeq;
     if (this.kvPos >= maxSeq) throw new Error(`KV cache full (${maxSeq})`);
     if (tokenId < 0 || tokenId >= vocab) throw new RangeError(`tokenId ${tokenId} out of bounds [0, ${vocab})`);
 
-    // Dequantize single embedding row on CPU and upload to scratch.x.
-    const emb = this.header.tensorMap['token_embd.weight'];
-    const rowBytes = ggmlRowBytes(emb.ggmlType, hidden);
-    const embRow = dequantRowByType(this.rawGguf, emb.ggmlType, emb.absOffset + tokenId * rowBytes, hidden);
+    const rowBytes = ggmlRowBytes(this.embMeta.ggmlType, hidden);
+    const embRow = dequantRowByType(this.embBytes, this.embMeta.ggmlType, tokenId * rowBytes, hidden);
     this.device.queue.writeBuffer(this.scratch.x, 0, embRow);
 
-    const enc = this.device.createCommandEncoder();
-    const tempUniforms = [];
-    const disp = (pipe, bufs, wgx, uni) => {
-      tempUniforms.push(this._dispatch(enc, pipe, bufs, wgx, uni));
-    };
-
     const pos = this.kvPos;
-    const s = this.scratch;
+    this.device.queue.writeBuffer(this.dynUniforms.ropeQ, 0, this._encodeRopeParams(heads, headDim, pos, ropeFreqBase));
+    this.device.queue.writeBuffer(this.dynUniforms.ropeK, 0, this._encodeRopeParams(kvHeads, headDim, pos, ropeFreqBase));
+    this.device.queue.writeBuffer(this.dynUniforms.kvAppend, 0, this._encodeU32(kvDim, pos, maxSeq, 0));
+    this.device.queue.writeBuffer(this.dynUniforms.sdpa, 0, this._encodeU32(heads, kvHeads, headDim, pos + 1));
 
-    for (let l = 0; l < layers; l++) {
-      const p = `blk.${l}.`;
-      const attnNorm = this.weightBuffers[`${p}attn_norm.weight`].buffer;
-      disp('rmsnorm', [s.x, attnNorm, s.norm], 1, this._encodeNormParams(hidden, rmsEps));
-
-      for (const [suffix, outBuf, rows] of [
-        ['attn_q.weight', s.q, hidden],
-        ['attn_k.weight', s.k, kvDim],
-        ['attn_v.weight', s.v, kvDim],
-      ]) {
-        const w = this.weightBuffers[`${p}${suffix}`];
-        disp(this._gemvPipeFor(w.meta.ggmlType), [s.norm, w.buffer, outBuf], Math.ceil(rows / 64), this._encodeU32(rows, hidden));
-      }
-
-      // Optional Qwen2 QKV biases.
-      for (const [suffix, target, n] of [
-        ['attn_q.bias', s.q, hidden],
-        ['attn_k.bias', s.k, kvDim],
-        ['attn_v.bias', s.v, kvDim],
-      ]) {
-        const b = this.weightBuffers[`${p}${suffix}`];
-        if (b) disp('add_bias', [b.buffer, target], Math.ceil(n / 256), this._encodeU32(n, 0));
-      }
-
-      disp('rope_neox', [s.q], Math.ceil((heads * (headDim >> 1)) / 64), this._encodeRopeParams(heads, headDim, pos, ropeFreqBase));
-      disp('rope_neox', [s.k], Math.ceil((kvHeads * (headDim >> 1)) / 64), this._encodeRopeParams(kvHeads, headDim, pos, ropeFreqBase));
-
-      const kv = this.kvCaches[l];
-      disp('kv_append', [s.k, s.v, kv.k, kv.v], Math.ceil(kvDim / 256), this._encodeU32(kvDim, pos, maxSeq));
-      disp('gqa_causal_sdpa', [s.q, kv.k, kv.v, s.attn], Math.ceil(heads / 64), this._encodeU32(heads, kvHeads, headDim, pos + 1));
-
-      const wo = this.weightBuffers[`${p}attn_output.weight`];
-      disp(this._gemvPipeFor(wo.meta.ggmlType), [s.attn, wo.buffer, s.proj], Math.ceil(hidden / 64), this._encodeU32(hidden, hidden));
-      disp('residual_add', [s.proj, s.x], Math.ceil(hidden / 256), this._encodeU32(hidden, 0));
-
-      const ffnNorm = this.weightBuffers[`${p}ffn_norm.weight`].buffer;
-      disp('rmsnorm', [s.x, ffnNorm, s.norm], 1, this._encodeNormParams(hidden, rmsEps));
-
-      const wGate = this.weightBuffers[`${p}ffn_gate.weight`];
-      const wUp = this.weightBuffers[`${p}ffn_up.weight`];
-      const wDown = this.weightBuffers[`${p}ffn_down.weight`];
-      disp(this._gemvPipeFor(wGate.meta.ggmlType), [s.norm, wGate.buffer, s.gate], Math.ceil(inter / 64), this._encodeU32(inter, hidden));
-      disp(this._gemvPipeFor(wUp.meta.ggmlType), [s.norm, wUp.buffer, s.up], Math.ceil(inter / 64), this._encodeU32(inter, hidden));
-      disp('swiglu_mul', [s.gate, s.up, s.act], Math.ceil(inter / 256), this._encodeU32(inter, 0));
-      disp(this._gemvPipeFor(wDown.meta.ggmlType), [s.act, wDown.buffer, s.proj], Math.ceil(hidden / 64), this._encodeU32(hidden, inter));
-      disp('residual_add', [s.proj, s.x], Math.ceil(hidden / 256), this._encodeU32(hidden, 0));
+    const enc = this.device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    for (let l = 0; l < this.layerPlan.length; l++) {
+      this._encodeOpsIntoPass(pass, this.layerPlan[l]);
     }
 
     this.kvPos = pos + 1;
+    this._pushRecent(tokenId);
 
     if (!needLogits) {
+      pass.end();
       this.device.queue.submit([enc.finish()]);
-      for (const u of tempUniforms) u.destroy();
       return -1;
     }
 
-    const outNorm = this.weightBuffers['output_norm.weight'].buffer;
-    disp('rmsnorm', [s.x, outNorm, s.norm], 1, this._encodeNormParams(hidden, rmsEps));
-    const lmHead = this.weightBuffers['output.weight'] || this.weightBuffers['token_embd.weight'];
-    disp(this._gemvPipeFor(lmHead.meta.ggmlType), [s.norm, lmHead.buffer, s.logits], Math.ceil(vocab / 64), this._encodeU32(vocab, hidden));
-    disp('argmax', [s.logits, s.argmax], 1, this._encodeU32(vocab, 0));
+    this._encodeOpsIntoPass(pass, this.outPlan);
 
-    enc.copyBufferToBuffer(s.argmax, 0, s.readbackArgmax, 0, 4);
+    const temp = Number(samplerOpts.temperature ?? 0);
+    const repPen = Number(samplerOpts.repeatPenalty ?? 1.0);
+    const useFastArgmax = temp <= 0 && repPen <= 1.0;
+
+    if (useFastArgmax) {
+      this._encodeOpsIntoPass(pass, [this.argmaxOp]);
+      pass.end();
+      enc.copyBufferToBuffer(this.scratch.argmax, 0, this.scratch.readbackArgmax, 0, 4);
+      this.device.queue.submit([enc.finish()]);
+      await this.scratch.readbackArgmax.mapAsync(globalThis.GPUMapMode ? globalThis.GPUMapMode.READ : 1);
+      const id = new Uint32Array(this.scratch.readbackArgmax.getMappedRange())[0];
+      this.scratch.readbackArgmax.unmap();
+      return id;
+    }
+
+    pass.end();
+    enc.copyBufferToBuffer(this.scratch.logits, 0, this.scratch.readbackLogits, 0, vocab * 4);
     this.device.queue.submit([enc.finish()]);
-    for (const u of tempUniforms) u.destroy();
-
-    await s.readbackArgmax.mapAsync(globalThis.GPUMapMode ? globalThis.GPUMapMode.READ : 1);
-    const id = new Uint32Array(s.readbackArgmax.getMappedRange())[0];
-    s.readbackArgmax.unmap();
-    return id;
+    await this.scratch.readbackLogits.mapAsync(globalThis.GPUMapMode ? globalThis.GPUMapMode.READ : 1);
+    const logitsCopy = new Float32Array(this.scratch.readbackLogits.getMappedRange()).slice();
+    this.scratch.readbackLogits.unmap();
+    if (typeof samplerOpts.seed === 'number' && samplerOpts.seed >= 0) {
+      this.rngBox.state = samplerOpts.seed | 0;
+    }
+    return sampleFromLogits(logitsCopy, this.recentTokens, samplerOpts, this.rngBox);
   }
 
-  async prefill(tokenIds) {
+  async prefill(tokenIds, samplerOpts = {}) {
     if (!Array.isArray(tokenIds) && !ArrayBuffer.isView(tokenIds)) {
       throw new TypeError('tokenIds must be an array of integers');
     }
     if (tokenIds.length === 0) throw new Error('tokenIds must be non-empty');
     let last = -1;
     for (let i = 0; i < tokenIds.length; i++) {
-      last = await this._forwardOneToken(tokenIds[i] | 0, i === tokenIds.length - 1);
+      last = await this._forwardOneToken(tokenIds[i] | 0, i === tokenIds.length - 1, samplerOpts);
     }
     return last;
   }
 
-  async step(tokenId, _samplerOpts = {}) {
-    return this._forwardOneToken(tokenId | 0, true);
+  async step(tokenId, samplerOpts = {}) {
+    return this._forwardOneToken(tokenId | 0, true, samplerOpts);
   }
 
   getInfo() {
@@ -1330,6 +1805,7 @@ export class WebGpuLlamaEngine {
       return {
         loaded: false,
         backend: 'webgpu',
+        adapterName: this.adapterName,
         initialized: Boolean(this.device),
         shaderCount: Object.keys(WGSL_SHADERS).length,
       };
@@ -1338,19 +1814,30 @@ export class WebGpuLlamaEngine {
     return {
       loaded: true,
       backend: 'webgpu',
+      adapterName: this.adapterName,
       arch: c.arch,
       hasQkvBias: c.hasQkvBias,
+      ropeInterleaved: c.ropeInterleaved,
       vocab: c.vocab,
       hidden: c.hidden,
       inter: c.inter,
       layers: c.layers,
       heads: c.heads,
       kvHeads: c.kvHeads,
+      kv_heads: c.kvHeads,
       maxSeq: c.runtimeMaxSeq || c.maxSeq,
+      max_seq: c.runtimeMaxSeq || c.maxSeq,
       kvSeqLen: this.kvPos,
+      kv_seq_len: this.kvPos,
       weightBytes: this.weightBytes,
+      weight_bytes: this.weightBytes,
+      total_bytes: this.weightBytes + (this.embBytes?.byteLength || 0),
+      quant_mode: 5,
       quantTypes: this.header.quantTypes,
       gpuBuffers: this.allBuffers.length,
+      has_tokenizer: false,
+      has_gguf_vocab: Boolean(this.header.vocab),
+      hasKvSnapshot: false,
     };
   }
 
@@ -1361,7 +1848,6 @@ export class WebGpuLlamaEngine {
     this.adapter = null;
     this.pipelines = Object.create(null);
     this.header = null;
-    this.rawGguf = null;
     this.disposed = true;
   }
 }

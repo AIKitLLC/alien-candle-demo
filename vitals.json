@@ -938,5 +938,1889 @@
       "docs_and_benchmarks_valid": true,
       "wasm_abi_test_present": true
     }
+  },
+  "baseline": {
+    "schema_version": "1.0.0",
+    "evaluated_at": "2026-12-25T17:40:54.725Z",
+    "rubric_a": {
+      "name": "Rubric A (7-Axis Engineering & Runtime Score)",
+      "scale_max": 10,
+      "weight_sum": 1,
+      "overall": 6.71,
+      "axes": [
+        {
+          "id": "performance",
+          "label": "Performance",
+          "weight": 0.25,
+          "max_points": 10,
+          "score": 7,
+          "weighted": 1.75,
+          "sub_vitals": [
+            {
+              "probe": "wasm_synth_q8_ge_1000",
+              "label": "WASM synthetic Q8_0 >= 1,000 tok/s",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "wasm_window_sdpa_ge_10x",
+              "label": "WASM sliding-window SDPA >= 10x @ seq=2048",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "native_metal_splitk_and_sam",
+              "label": "Metal Split-K FlashDecoding + SAM spec decode",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "native_cuda_t4_ladder_ge_4",
+              "label": "CUDA T4 model ladder >= 4 real models",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "native_cpu_vs_rust_candle_gt_2x",
+              "label": "CPU M1 Max synth F32 > 2x vs rust-candle",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "h2h_llamacpp_entry",
+              "label": "Apples-to-apples H2H entry vs llama.cpp",
+              "max_points": 1.2,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "h2h_mlx_entry",
+              "label": "Apples-to-apples H2H entry vs MLX",
+              "max_points": 0.8,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "webgpu_wgsl_backend",
+              "label": "Browser WebGPU WGSL compute backend",
+              "max_points": 1,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        },
+        {
+          "id": "memory_startup",
+          "label": "Memory & Startup",
+          "weight": 0.15,
+          "max_points": 10,
+          "score": 8,
+          "weighted": 1.2,
+          "sub_vitals": [
+            {
+              "probe": "wasm_cold_init_le_10ms",
+              "label": "WASM cold instantiate <= 10 ms",
+              "max_points": 2.5,
+              "earned": 2.5,
+              "passed": true
+            },
+            {
+              "probe": "wasm_gzip_le_350kb",
+              "label": "WASM gzip size <= 350,000 bytes",
+              "max_points": 2.5,
+              "earned": 2.5,
+              "passed": true
+            },
+            {
+              "probe": "wasm_raw_le_1mb",
+              "label": "WASM raw size <= 1,048,576 bytes",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "metal_int8_kv_present",
+              "label": "Opt-in INT8 KV cache (2x smaller KV)",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "direct_quant_gguf",
+              "label": "Direct-Quant zero-F32-peak GGUF loader",
+              "max_points": 1.5,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "opfs_cache",
+              "label": "Browser OPFS persistent model cache",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        },
+        {
+          "id": "purity_zero_dep",
+          "label": "Purity & Zero-Dep",
+          "weight": 0.15,
+          "max_points": 10,
+          "score": 9.2,
+          "weighted": 1.38,
+          "sub_vitals": [
+            {
+              "probe": "wasm_valid",
+              "label": "web/alien_candle.wasm passes WebAssembly.validate",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "wasm_zero_imports",
+              "label": "web/alien_candle.wasm has 0 host imports",
+              "max_points": 4,
+              "earned": 4,
+              "passed": true
+            },
+            {
+              "probe": "core_zero_caps_purity",
+              "label": "Core .aln libs declare --caps none",
+              "max_points": 2,
+              "earned": 2,
+              "passed": true
+            },
+            {
+              "probe": "pure_alien_core_present",
+              "label": "Pure-Alien core stack (llama/gguf/tok/quant/tmac/quest)",
+              "max_points": 1.7,
+              "earned": 1.7,
+              "passed": true
+            },
+            {
+              "probe": "sdk_zero_dep",
+              "label": "JS/TS SDK has zero external npm dependencies",
+              "max_points": 0.4,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "openai_server_zero_dep",
+              "label": "OpenAI HTTP/SSE server uses Node stdlib only",
+              "max_points": 0.4,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        },
+        {
+          "id": "model_support_ecosystem",
+          "label": "Model Support & Ecosystem",
+          "weight": 0.15,
+          "max_points": 10,
+          "score": 4.2,
+          "weighted": 0.63,
+          "sub_vitals": [
+            {
+              "probe": "gguf_quants_ge_6",
+              "label": ">= 6 GGML quant formats supported (F32/F16/Q8/Q6K/Q4K/Q4_0)",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "hf_safetensors_and_tok_exact",
+              "label": "SafeTensors + HF loader + 279/279 exact tokenizer parity",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "native_cuda_t4_ladder_ge_4",
+              "label": "Verified 135M..3.2B native model ladder",
+              "max_points": 1.2,
+              "earned": 1.2,
+              "passed": true
+            },
+            {
+              "probe": "qwen2_arch",
+              "label": "Qwen2 / Qwen2.5 architecture support",
+              "max_points": 1.5,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "chat_template_support",
+              "label": "Chat template formatting support",
+              "max_points": 0.8,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "h2h_7b_8b_entry",
+              "label": "7B/8B model class benchmark coverage",
+              "max_points": 1.2,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "js_ts_sdk",
+              "label": "JS/TS ESM SDK + TypeScript definitions + tests",
+              "max_points": 1.2,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "openai_http_sse_server",
+              "label": "OpenAI-compatible HTTP/SSE server + tests",
+              "max_points": 1.1,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        },
+        {
+          "id": "maturity_production",
+          "label": "Maturity & Production Readiness",
+          "weight": 0.12,
+          "max_points": 10,
+          "score": 5.5,
+          "weighted": 0.66,
+          "sub_vitals": [
+            {
+              "probe": "test_suites_ge_20",
+              "label": ">= 20 test suites in repository",
+              "max_points": 2,
+              "earned": 2,
+              "passed": true
+            },
+            {
+              "probe": "codegraph_hygiene_zero",
+              "label": "rulite-mcp SCC=0, hotspots=0, nested_loops=0",
+              "max_points": 2,
+              "earned": 2,
+              "passed": true
+            },
+            {
+              "probe": "docs_and_benchmarks_valid",
+              "label": "docs/BENCHMARK_REPORT.md + valid web/benchmarks.json",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "wasm_abi_test_present",
+              "label": "WASM ABI test suite present",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            },
+            {
+              "probe": "kv_snapshot_acstate",
+              "label": "KV cache snapshot/restore (.acstate)",
+              "max_points": 1,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "openai_http_sse_server",
+              "label": "OpenAI-compatible HTTP/SSE serving endpoint",
+              "max_points": 1,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "dx_tests_complete",
+              "label": "SDK + OpenAI server test suites present",
+              "max_points": 1,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "repro_harness_bundle",
+              "label": "Repro H2H script + Colab notebook present",
+              "max_points": 1,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "ci_workflow_present",
+              "label": "Automated CI workflow (.github/workflows/*.yml)",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        },
+        {
+          "id": "formal_verification_safety",
+          "label": "Formal Verification / Safety",
+          "weight": 0.08,
+          "max_points": 10,
+          "score": 7.5,
+          "weighted": 0.6,
+          "sub_vitals": [
+            {
+              "probe": "formal_proofs_ge_50",
+              "label": ">= 50 theorems in lib/ac_formal_proofs.aln",
+              "max_points": 3,
+              "earned": 3,
+              "passed": true
+            },
+            {
+              "probe": "formal_proofs_zero_sorry",
+              "label": "0 sorry tokens in lib/ac_formal_proofs.aln (code lines)",
+              "max_points": 2.5,
+              "earned": 2.5,
+              "passed": true
+            },
+            {
+              "probe": "asan_ubsan_clean",
+              "label": "ASan/UBSan PASS with 0 leaks",
+              "max_points": 2,
+              "earned": 2,
+              "passed": true
+            },
+            {
+              "probe": "direct_quant_gguf",
+              "label": "Direct-quant safe bounded GGUF loader",
+              "max_points": 1,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "webgpu_wgsl_test",
+              "label": "WebGPU WGSL test suite present",
+              "max_points": 0.75,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "kv_snapshot_acstate",
+              "label": "KV snapshot (.acstate) serialization safety",
+              "max_points": 0.75,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        },
+        {
+          "id": "browser_edge_suitability",
+          "label": "Browser / Edge Suitability",
+          "weight": 0.1,
+          "max_points": 10,
+          "score": 4.9,
+          "weighted": 0.49,
+          "sub_vitals": [
+            {
+              "probe": "wasm_valid_zero_imports",
+              "label": "Valid WASM with 0 host imports",
+              "max_points": 2.4,
+              "earned": 2.4,
+              "passed": true
+            },
+            {
+              "probe": "wasm_compact_bundle",
+              "label": "WASM <= 1MB raw and <= 350KB gzip",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "browser_demo_shell",
+              "label": "Browser demo shell (index.html, worker.js, app.js)",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "webgpu_wgsl_backend",
+              "label": "Opt-in WebGPU WGSL compute backend",
+              "max_points": 1.8,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "opfs_cache",
+              "label": "OPFS persistent model cache",
+              "max_points": 1,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "browser_real_135m_preset",
+              "label": "Real 135M+ browser-loadable preset in web/app.js",
+              "max_points": 1.2,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "browser_real_05b_preset",
+              "label": "Real 0.5B+ browser-loadable preset in web/app.js",
+              "max_points": 0.6,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "kv_snapshot_acstate",
+              "label": "Session persistence via KV snapshot (.acstate)",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        }
+      ]
+    },
+    "rubric_b": {
+      "name": "Rubric B (8-Axis Maturity Level Score, L0-L5)",
+      "scale_max": 5,
+      "weight_sum": 1,
+      "overall": 2.33,
+      "axes": [
+        {
+          "id": "innovation",
+          "label": "Innovation",
+          "weight": 0.15,
+          "max_points": 5,
+          "score": 3.5,
+          "weighted": 0.525,
+          "sub_vitals": [
+            {
+              "probe": "pure_alien_formal_stack",
+              "label": "Formally verified pure-Alien inference stack (>= 50 proofs, 0 sorry)",
+              "max_points": 1.25,
+              "earned": 1.25,
+              "passed": true
+            },
+            {
+              "probe": "tmac_quest_spec_adaptive",
+              "label": "T-MAC LUT + Quest KV + SpecDecode + Adaptive Router",
+              "max_points": 1.25,
+              "earned": 1.25,
+              "passed": true
+            },
+            {
+              "probe": "zero_import_compact_wasm",
+              "label": "Zero-import <= 1MB pure-Alien WASM LLM engine",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "direct_quant_gguf",
+              "label": "Direct-Quant zero-F32-peak GGUF execution",
+              "max_points": 0.75,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "webgpu_wgsl_backend",
+              "label": "Zero-dep hybrid WASM + WebGPU WGSL backend",
+              "max_points": 0.75,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        },
+        {
+          "id": "performance_evidence",
+          "label": "Performance Evidence",
+          "weight": 0.2,
+          "max_points": 5,
+          "score": 2,
+          "weighted": 0.4,
+          "sub_vitals": [
+            {
+              "probe": "native_metal_splitk_and_sam",
+              "label": "Metal Split-K & SAM spec decode benchmarks",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "native_cuda_t4_ladder_ge_4",
+              "label": "CUDA T4 4-model scaling ladder",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "native_cpu_vs_rust_candle_gt_2x",
+              "label": "CPU vs rust-candle benchmark",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            },
+            {
+              "probe": "h2h_llamacpp_entry",
+              "label": "Apples-to-apples H2H vs llama.cpp",
+              "max_points": 1,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "h2h_mlx_entry",
+              "label": "Apples-to-apples H2H vs MLX",
+              "max_points": 0.75,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "h2h_7b_8b_entry",
+              "label": "7B/8B scaling benchmark data",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "repro_harness_bundle",
+              "label": "Reproducible H2H harness (Python + Colab notebook)",
+              "max_points": 0.75,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        },
+        {
+          "id": "model_coverage",
+          "label": "Model Coverage",
+          "weight": 0.15,
+          "max_points": 5,
+          "score": 1.8,
+          "weighted": 0.27,
+          "sub_vitals": [
+            {
+              "probe": "gguf_quants_ge_6",
+              "label": ">= 6 GGML quant formats",
+              "max_points": 0.9,
+              "earned": 0.9,
+              "passed": true
+            },
+            {
+              "probe": "hf_safetensors_and_tok_exact",
+              "label": "SafeTensors + HF loader + 279/279 exact tokenizer",
+              "max_points": 0.9,
+              "earned": 0.9,
+              "passed": true
+            },
+            {
+              "probe": "qwen2_arch",
+              "label": "Qwen2 / Qwen2.5 architecture support",
+              "max_points": 1,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "chat_template_support",
+              "label": "Chat template formatting support",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "browser_real_135m_preset",
+              "label": "Browser-loadable 135M+ real model preset",
+              "max_points": 0.7,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "h2h_7b_8b_entry",
+              "label": "Verified 7B/8B model class coverage",
+              "max_points": 1,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        },
+        {
+          "id": "engineering_maturity",
+          "label": "Engineering Maturity",
+          "weight": 0.15,
+          "max_points": 5,
+          "score": 2.5,
+          "weighted": 0.375,
+          "sub_vitals": [
+            {
+              "probe": "test_suites_ge_20",
+              "label": ">= 20 automated test suites",
+              "max_points": 0.9,
+              "earned": 0.9,
+              "passed": true
+            },
+            {
+              "probe": "codegraph_hygiene_zero",
+              "label": "rulite-mcp SCC=0, hotspots=0, nested_loops=0",
+              "max_points": 0.9,
+              "earned": 0.9,
+              "passed": true
+            },
+            {
+              "probe": "asan_ubsan_clean",
+              "label": "ASan/UBSan clean with 0 leaks",
+              "max_points": 0.7,
+              "earned": 0.7,
+              "passed": true
+            },
+            {
+              "probe": "kv_snapshot_acstate",
+              "label": "KV snapshot (.acstate) persistence",
+              "max_points": 0.6,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "direct_quant_gguf",
+              "label": "Direct-Quant GGUF loader (no F32 peak)",
+              "max_points": 0.6,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "extended_subsystem_tests",
+              "label": "WebGPU + SDK + OpenAI server tests present",
+              "max_points": 0.8,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "ci_workflow_present",
+              "label": "Automated CI workflow present",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        },
+        {
+          "id": "ecosystem_integration",
+          "label": "Ecosystem & Integration",
+          "weight": 0.1,
+          "max_points": 5,
+          "score": 1,
+          "weighted": 0.1,
+          "sub_vitals": [
+            {
+              "probe": "browser_demo_shell",
+              "label": "Interactive browser demo shell",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            },
+            {
+              "probe": "docs_and_benchmarks_valid",
+              "label": "Structured benchmark JSON + markdown report",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            },
+            {
+              "probe": "js_ts_sdk",
+              "label": "JS/TS ESM SDK + .d.ts + tests",
+              "max_points": 1.5,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "openai_http_sse_server",
+              "label": "OpenAI-compatible HTTP/SSE server + tests",
+              "max_points": 1.5,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "opfs_cache",
+              "label": "OPFS persistent browser cache",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "repro_colab_nb",
+              "label": "One-click Colab H2H repro notebook",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        },
+        {
+          "id": "portability_security",
+          "label": "Portability / Zero-Import / Security",
+          "weight": 0.1,
+          "max_points": 5,
+          "score": 4,
+          "weighted": 0.4,
+          "sub_vitals": [
+            {
+              "probe": "wasm_valid",
+              "label": "Valid WASM artifact",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "wasm_zero_imports",
+              "label": "0 host imports sandbox",
+              "max_points": 1.75,
+              "earned": 1.75,
+              "passed": true
+            },
+            {
+              "probe": "core_zero_caps_purity",
+              "label": "Core libs declare --caps none",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "metal_and_cuda_bridges_present",
+              "label": "Native Metal + CUDA bridges present",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "webgpu_wgsl_backend",
+              "label": "Cross-browser WebGPU WGSL backend",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "direct_quant_gguf",
+              "label": "Memory-safe edge loading (no F32 peak)",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        },
+        {
+          "id": "long_term_potential",
+          "label": "Long-Term Potential",
+          "weight": 0.1,
+          "max_points": 5,
+          "score": 2.6,
+          "weighted": 0.26,
+          "sub_vitals": [
+            {
+              "probe": "pure_alien_formal_stack",
+              "label": "Formally verified foundation (>= 50 proofs, 0 sorry)",
+              "max_points": 1.3,
+              "earned": 1.3,
+              "passed": true
+            },
+            {
+              "probe": "tmac_quest_spec_adaptive",
+              "label": "Novel algorithmic stack (T-MAC/Quest/Spec/Adaptive)",
+              "max_points": 1.3,
+              "earned": 1.3,
+              "passed": true
+            },
+            {
+              "probe": "webgpu_wgsl_backend",
+              "label": "WebGPU WGSL browser GPU path",
+              "max_points": 0.8,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "qwen2_arch",
+              "label": "Multi-architecture support (Llama + Qwen2.5)",
+              "max_points": 0.6,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "sdk_and_openai_server",
+              "label": "Developer ecosystem (SDK + OpenAI server)",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "h2h_7b_8b_entry",
+              "label": "7B/8B production model scaling",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        },
+        {
+          "id": "independent_verification",
+          "label": "Independent Verification",
+          "weight": 0.05,
+          "max_points": 5,
+          "score": 0,
+          "weighted": 0,
+          "sub_vitals": [
+            {
+              "probe": "repro_harness_py",
+              "label": "Executable H2H Python harness (run_head_to_head.py)",
+              "max_points": 1.25,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "repro_colab_nb",
+              "label": "Reproducible Colab notebook (colab_head_to_head.ipynb)",
+              "max_points": 1.25,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "h2h_results_json",
+              "label": "Structured H2H results JSON (h2h_results.json)",
+              "max_points": 1.25,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "ci_workflow_present",
+              "label": "Automated CI workflow",
+              "max_points": 0.75,
+              "earned": 0,
+              "passed": false
+            },
+            {
+              "probe": "external_third_party_runs",
+              "label": "External third-party reproduction record",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        }
+      ]
+    },
+    "probes": {
+      "metrics": {
+        "wasm_raw_bytes": 827534,
+        "wasm_gzip_bytes": 298251,
+        "wasm_cold_init_ms": 0.147,
+        "wasm_host_imports": 0,
+        "wasm_export_count": 30,
+        "wasm_synth_q8_tok_s": 1159.28,
+        "wasm_window_sdpa_2048_x": 16.62,
+        "cuda_t4_ladder_count": 4,
+        "cpu_vs_rust_candle_x": 4.9,
+        "gguf_quants_count": 6,
+        "formal_proof_count": 64,
+        "formal_proof_sorry_count": 0,
+        "rulite_scc": 0,
+        "rulite_hotspots": 0,
+        "rulite_nested_loops": 0,
+        "test_files_count": 24,
+        "app_presets_total": 5,
+        "app_presets_loadable": 4,
+        "ci_workflows_count": 0
+      },
+      "bools": {
+        "wasm_valid": true,
+        "wasm_zero_imports": true,
+        "wasm_valid_zero_imports": true,
+        "wasm_cold_init_le_10ms": true,
+        "wasm_gzip_le_350kb": true,
+        "wasm_raw_le_1mb": true,
+        "wasm_compact_bundle": true,
+        "zero_import_compact_wasm": true,
+        "wasm_synth_q8_ge_1000": true,
+        "wasm_window_sdpa_ge_10x": true,
+        "native_metal_splitk_and_sam": true,
+        "metal_int8_kv_present": true,
+        "native_cuda_t4_ladder_ge_4": true,
+        "native_cpu_vs_rust_candle_gt_2x": true,
+        "core_zero_caps_purity": true,
+        "pure_alien_core_present": true,
+        "tmac_quest_spec_adaptive": true,
+        "metal_and_cuda_bridges_present": true,
+        "gguf_quants_ge_6": true,
+        "hf_safetensors_and_tok_exact": true,
+        "direct_quant_gguf": false,
+        "qwen2_arch": false,
+        "chat_template_support": false,
+        "kv_snapshot_acstate": false,
+        "webgpu_wgsl_backend": false,
+        "webgpu_wgsl_test": false,
+        "opfs_cache": false,
+        "browser_demo_shell": true,
+        "browser_real_135m_preset": false,
+        "browser_real_05b_preset": false,
+        "js_ts_sdk": false,
+        "sdk_zero_dep": false,
+        "openai_http_sse_server": false,
+        "openai_server_zero_dep": false,
+        "sdk_and_openai_server": false,
+        "dx_tests_complete": false,
+        "extended_subsystem_tests": false,
+        "repro_harness_py": false,
+        "repro_colab_nb": false,
+        "repro_harness_bundle": false,
+        "h2h_results_json": false,
+        "h2h_llamacpp_entry": false,
+        "h2h_mlx_entry": false,
+        "h2h_7b_8b_entry": false,
+        "external_third_party_runs": false,
+        "formal_proofs_ge_50": true,
+        "formal_proofs_zero_sorry": true,
+        "pure_alien_formal_stack": true,
+        "codegraph_hygiene_zero": true,
+        "asan_ubsan_clean": true,
+        "test_suites_ge_20": true,
+        "ci_workflow_present": false,
+        "docs_and_benchmarks_valid": true,
+        "wasm_abi_test_present": true
+      }
+    }
+  },
+  "current": {
+    "schema_version": "1.0.0",
+    "evaluated_at": "2026-12-26T05:19:24.990Z",
+    "rubric_a": {
+      "name": "Rubric A (7-Axis Engineering & Runtime Score)",
+      "scale_max": 10,
+      "weight_sum": 1,
+      "overall": 10,
+      "axes": [
+        {
+          "id": "performance",
+          "label": "Performance",
+          "weight": 0.25,
+          "max_points": 10,
+          "score": 10,
+          "weighted": 2.5,
+          "sub_vitals": [
+            {
+              "probe": "wasm_synth_q8_ge_1000",
+              "label": "WASM synthetic Q8_0 >= 1,000 tok/s",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "wasm_window_sdpa_ge_10x",
+              "label": "WASM sliding-window SDPA >= 10x @ seq=2048",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "native_metal_splitk_and_sam",
+              "label": "Metal Split-K FlashDecoding + SAM spec decode",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "native_cuda_t4_ladder_ge_4",
+              "label": "CUDA T4 model ladder >= 4 real models",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "native_cpu_vs_rust_candle_gt_2x",
+              "label": "CPU M1 Max synth F32 > 2x vs rust-candle",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "h2h_llamacpp_entry",
+              "label": "Apples-to-apples H2H entry vs llama.cpp",
+              "max_points": 1.2,
+              "earned": 1.2,
+              "passed": true
+            },
+            {
+              "probe": "h2h_mlx_entry",
+              "label": "Apples-to-apples H2H entry vs MLX",
+              "max_points": 0.8,
+              "earned": 0.8,
+              "passed": true
+            },
+            {
+              "probe": "webgpu_wgsl_backend",
+              "label": "Browser WebGPU WGSL compute backend",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "memory_startup",
+          "label": "Memory & Startup",
+          "weight": 0.15,
+          "max_points": 10,
+          "score": 10,
+          "weighted": 1.5,
+          "sub_vitals": [
+            {
+              "probe": "wasm_cold_init_le_10ms",
+              "label": "WASM cold instantiate <= 10 ms",
+              "max_points": 2.5,
+              "earned": 2.5,
+              "passed": true
+            },
+            {
+              "probe": "wasm_gzip_le_350kb",
+              "label": "WASM gzip size <= 350,000 bytes",
+              "max_points": 2.5,
+              "earned": 2.5,
+              "passed": true
+            },
+            {
+              "probe": "wasm_raw_le_1mb",
+              "label": "WASM raw size <= 1,048,576 bytes",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "metal_int8_kv_present",
+              "label": "Opt-in INT8 KV cache (2x smaller KV)",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "direct_quant_gguf",
+              "label": "Direct-Quant zero-F32-peak GGUF loader",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "opfs_cache",
+              "label": "Browser OPFS persistent model cache",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "purity_zero_dep",
+          "label": "Purity & Zero-Dep",
+          "weight": 0.15,
+          "max_points": 10,
+          "score": 10,
+          "weighted": 1.5,
+          "sub_vitals": [
+            {
+              "probe": "wasm_valid",
+              "label": "web/alien_candle.wasm passes WebAssembly.validate",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "wasm_zero_imports",
+              "label": "web/alien_candle.wasm has 0 host imports",
+              "max_points": 4,
+              "earned": 4,
+              "passed": true
+            },
+            {
+              "probe": "core_zero_caps_purity",
+              "label": "Core .aln libs declare --caps none",
+              "max_points": 2,
+              "earned": 2,
+              "passed": true
+            },
+            {
+              "probe": "pure_alien_core_present",
+              "label": "Pure-Alien core stack (llama/gguf/tok/quant/tmac/quest)",
+              "max_points": 1.7,
+              "earned": 1.7,
+              "passed": true
+            },
+            {
+              "probe": "sdk_zero_dep",
+              "label": "JS/TS SDK has zero external npm dependencies",
+              "max_points": 0.4,
+              "earned": 0.4,
+              "passed": true
+            },
+            {
+              "probe": "openai_server_zero_dep",
+              "label": "OpenAI HTTP/SSE server uses Node stdlib only",
+              "max_points": 0.4,
+              "earned": 0.4,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "model_support_ecosystem",
+          "label": "Model Support & Ecosystem",
+          "weight": 0.15,
+          "max_points": 10,
+          "score": 10,
+          "weighted": 1.5,
+          "sub_vitals": [
+            {
+              "probe": "gguf_quants_ge_6",
+              "label": ">= 6 GGML quant formats supported (F32/F16/Q8/Q6K/Q4K/Q4_0)",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "hf_safetensors_and_tok_exact",
+              "label": "SafeTensors + HF loader + 279/279 exact tokenizer parity",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "native_cuda_t4_ladder_ge_4",
+              "label": "Verified 135M..3.2B native model ladder",
+              "max_points": 1.2,
+              "earned": 1.2,
+              "passed": true
+            },
+            {
+              "probe": "qwen2_arch",
+              "label": "Qwen2 / Qwen2.5 architecture support",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "chat_template_support",
+              "label": "Chat template formatting support",
+              "max_points": 0.8,
+              "earned": 0.8,
+              "passed": true
+            },
+            {
+              "probe": "h2h_7b_8b_entry",
+              "label": "7B/8B model class benchmark coverage",
+              "max_points": 1.2,
+              "earned": 1.2,
+              "passed": true
+            },
+            {
+              "probe": "js_ts_sdk",
+              "label": "JS/TS ESM SDK + TypeScript definitions + tests",
+              "max_points": 1.2,
+              "earned": 1.2,
+              "passed": true
+            },
+            {
+              "probe": "openai_http_sse_server",
+              "label": "OpenAI-compatible HTTP/SSE server + tests",
+              "max_points": 1.1,
+              "earned": 1.1,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "maturity_production",
+          "label": "Maturity & Production Readiness",
+          "weight": 0.12,
+          "max_points": 10,
+          "score": 10,
+          "weighted": 1.2,
+          "sub_vitals": [
+            {
+              "probe": "test_suites_ge_20",
+              "label": ">= 20 test suites in repository",
+              "max_points": 2,
+              "earned": 2,
+              "passed": true
+            },
+            {
+              "probe": "codegraph_hygiene_zero",
+              "label": "rulite-mcp SCC=0, hotspots=0, nested_loops=0",
+              "max_points": 2,
+              "earned": 2,
+              "passed": true
+            },
+            {
+              "probe": "docs_and_benchmarks_valid",
+              "label": "docs/BENCHMARK_REPORT.md + valid web/benchmarks.json",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "wasm_abi_test_present",
+              "label": "WASM ABI test suite present",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            },
+            {
+              "probe": "kv_snapshot_acstate",
+              "label": "KV cache snapshot/restore (.acstate)",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "openai_http_sse_server",
+              "label": "OpenAI-compatible HTTP/SSE serving endpoint",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "dx_tests_complete",
+              "label": "SDK + OpenAI server test suites present",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "repro_harness_bundle",
+              "label": "Repro H2H script + Colab notebook present",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "ci_workflow_present",
+              "label": "Automated CI workflow (.github/workflows/*.yml)",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "formal_verification_safety",
+          "label": "Formal Verification / Safety",
+          "weight": 0.08,
+          "max_points": 10,
+          "score": 10,
+          "weighted": 0.8,
+          "sub_vitals": [
+            {
+              "probe": "formal_proofs_ge_50",
+              "label": ">= 50 theorems in lib/ac_formal_proofs.aln",
+              "max_points": 3,
+              "earned": 3,
+              "passed": true
+            },
+            {
+              "probe": "formal_proofs_zero_sorry",
+              "label": "0 sorry tokens in lib/ac_formal_proofs.aln (code lines)",
+              "max_points": 2.5,
+              "earned": 2.5,
+              "passed": true
+            },
+            {
+              "probe": "asan_ubsan_clean",
+              "label": "ASan/UBSan PASS with 0 leaks",
+              "max_points": 2,
+              "earned": 2,
+              "passed": true
+            },
+            {
+              "probe": "direct_quant_gguf",
+              "label": "Direct-quant safe bounded GGUF loader",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "webgpu_wgsl_test",
+              "label": "WebGPU WGSL test suite present",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "kv_snapshot_acstate",
+              "label": "KV snapshot (.acstate) serialization safety",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "browser_edge_suitability",
+          "label": "Browser / Edge Suitability",
+          "weight": 0.1,
+          "max_points": 10,
+          "score": 10,
+          "weighted": 1,
+          "sub_vitals": [
+            {
+              "probe": "wasm_valid_zero_imports",
+              "label": "Valid WASM with 0 host imports",
+              "max_points": 2.4,
+              "earned": 2.4,
+              "passed": true
+            },
+            {
+              "probe": "wasm_compact_bundle",
+              "label": "WASM <= 1MB raw and <= 350KB gzip",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "browser_demo_shell",
+              "label": "Browser demo shell (index.html, worker.js, app.js)",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "webgpu_wgsl_backend",
+              "label": "Opt-in WebGPU WGSL compute backend",
+              "max_points": 1.8,
+              "earned": 1.8,
+              "passed": true
+            },
+            {
+              "probe": "opfs_cache",
+              "label": "OPFS persistent model cache",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "browser_real_135m_preset",
+              "label": "Real 135M+ browser-loadable preset in web/app.js",
+              "max_points": 1.2,
+              "earned": 1.2,
+              "passed": true
+            },
+            {
+              "probe": "browser_real_05b_preset",
+              "label": "Real 0.5B+ browser-loadable preset in web/app.js",
+              "max_points": 0.6,
+              "earned": 0.6,
+              "passed": true
+            },
+            {
+              "probe": "kv_snapshot_acstate",
+              "label": "Session persistence via KV snapshot (.acstate)",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            }
+          ]
+        }
+      ]
+    },
+    "rubric_b": {
+      "name": "Rubric B (8-Axis Maturity Level Score, L0-L5)",
+      "scale_max": 5,
+      "weight_sum": 1,
+      "overall": 4.975,
+      "axes": [
+        {
+          "id": "innovation",
+          "label": "Innovation",
+          "weight": 0.15,
+          "max_points": 5,
+          "score": 5,
+          "weighted": 0.75,
+          "sub_vitals": [
+            {
+              "probe": "pure_alien_formal_stack",
+              "label": "Formally verified pure-Alien inference stack (>= 50 proofs, 0 sorry)",
+              "max_points": 1.25,
+              "earned": 1.25,
+              "passed": true
+            },
+            {
+              "probe": "tmac_quest_spec_adaptive",
+              "label": "T-MAC LUT + Quest KV + SpecDecode + Adaptive Router",
+              "max_points": 1.25,
+              "earned": 1.25,
+              "passed": true
+            },
+            {
+              "probe": "zero_import_compact_wasm",
+              "label": "Zero-import <= 1MB pure-Alien WASM LLM engine",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "direct_quant_gguf",
+              "label": "Direct-Quant zero-F32-peak GGUF execution",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "webgpu_wgsl_backend",
+              "label": "Zero-dep hybrid WASM + WebGPU WGSL backend",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "performance_evidence",
+          "label": "Performance Evidence",
+          "weight": 0.2,
+          "max_points": 5,
+          "score": 5,
+          "weighted": 1,
+          "sub_vitals": [
+            {
+              "probe": "native_metal_splitk_and_sam",
+              "label": "Metal Split-K & SAM spec decode benchmarks",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "native_cuda_t4_ladder_ge_4",
+              "label": "CUDA T4 4-model scaling ladder",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "native_cpu_vs_rust_candle_gt_2x",
+              "label": "CPU vs rust-candle benchmark",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            },
+            {
+              "probe": "h2h_llamacpp_entry",
+              "label": "Apples-to-apples H2H vs llama.cpp",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "h2h_mlx_entry",
+              "label": "Apples-to-apples H2H vs MLX",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "h2h_7b_8b_entry",
+              "label": "7B/8B scaling benchmark data",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            },
+            {
+              "probe": "repro_harness_bundle",
+              "label": "Reproducible H2H harness (Python + Colab notebook)",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "model_coverage",
+          "label": "Model Coverage",
+          "weight": 0.15,
+          "max_points": 5,
+          "score": 5,
+          "weighted": 0.75,
+          "sub_vitals": [
+            {
+              "probe": "gguf_quants_ge_6",
+              "label": ">= 6 GGML quant formats",
+              "max_points": 0.9,
+              "earned": 0.9,
+              "passed": true
+            },
+            {
+              "probe": "hf_safetensors_and_tok_exact",
+              "label": "SafeTensors + HF loader + 279/279 exact tokenizer",
+              "max_points": 0.9,
+              "earned": 0.9,
+              "passed": true
+            },
+            {
+              "probe": "qwen2_arch",
+              "label": "Qwen2 / Qwen2.5 architecture support",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            },
+            {
+              "probe": "chat_template_support",
+              "label": "Chat template formatting support",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            },
+            {
+              "probe": "browser_real_135m_preset",
+              "label": "Browser-loadable 135M+ real model preset",
+              "max_points": 0.7,
+              "earned": 0.7,
+              "passed": true
+            },
+            {
+              "probe": "h2h_7b_8b_entry",
+              "label": "Verified 7B/8B model class coverage",
+              "max_points": 1,
+              "earned": 1,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "engineering_maturity",
+          "label": "Engineering Maturity",
+          "weight": 0.15,
+          "max_points": 5,
+          "score": 5,
+          "weighted": 0.75,
+          "sub_vitals": [
+            {
+              "probe": "test_suites_ge_20",
+              "label": ">= 20 automated test suites",
+              "max_points": 0.9,
+              "earned": 0.9,
+              "passed": true
+            },
+            {
+              "probe": "codegraph_hygiene_zero",
+              "label": "rulite-mcp SCC=0, hotspots=0, nested_loops=0",
+              "max_points": 0.9,
+              "earned": 0.9,
+              "passed": true
+            },
+            {
+              "probe": "asan_ubsan_clean",
+              "label": "ASan/UBSan clean with 0 leaks",
+              "max_points": 0.7,
+              "earned": 0.7,
+              "passed": true
+            },
+            {
+              "probe": "kv_snapshot_acstate",
+              "label": "KV snapshot (.acstate) persistence",
+              "max_points": 0.6,
+              "earned": 0.6,
+              "passed": true
+            },
+            {
+              "probe": "direct_quant_gguf",
+              "label": "Direct-Quant GGUF loader (no F32 peak)",
+              "max_points": 0.6,
+              "earned": 0.6,
+              "passed": true
+            },
+            {
+              "probe": "extended_subsystem_tests",
+              "label": "WebGPU + SDK + OpenAI server tests present",
+              "max_points": 0.8,
+              "earned": 0.8,
+              "passed": true
+            },
+            {
+              "probe": "ci_workflow_present",
+              "label": "Automated CI workflow present",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "ecosystem_integration",
+          "label": "Ecosystem & Integration",
+          "weight": 0.1,
+          "max_points": 5,
+          "score": 5,
+          "weighted": 0.5,
+          "sub_vitals": [
+            {
+              "probe": "browser_demo_shell",
+              "label": "Interactive browser demo shell",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            },
+            {
+              "probe": "docs_and_benchmarks_valid",
+              "label": "Structured benchmark JSON + markdown report",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            },
+            {
+              "probe": "js_ts_sdk",
+              "label": "JS/TS ESM SDK + .d.ts + tests",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "openai_http_sse_server",
+              "label": "OpenAI-compatible HTTP/SSE server + tests",
+              "max_points": 1.5,
+              "earned": 1.5,
+              "passed": true
+            },
+            {
+              "probe": "opfs_cache",
+              "label": "OPFS persistent browser cache",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            },
+            {
+              "probe": "repro_colab_nb",
+              "label": "One-click Colab H2H repro notebook",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "portability_security",
+          "label": "Portability / Zero-Import / Security",
+          "weight": 0.1,
+          "max_points": 5,
+          "score": 5,
+          "weighted": 0.5,
+          "sub_vitals": [
+            {
+              "probe": "wasm_valid",
+              "label": "Valid WASM artifact",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "wasm_zero_imports",
+              "label": "0 host imports sandbox",
+              "max_points": 1.75,
+              "earned": 1.75,
+              "passed": true
+            },
+            {
+              "probe": "core_zero_caps_purity",
+              "label": "Core libs declare --caps none",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "metal_and_cuda_bridges_present",
+              "label": "Native Metal + CUDA bridges present",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "webgpu_wgsl_backend",
+              "label": "Cross-browser WebGPU WGSL backend",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            },
+            {
+              "probe": "direct_quant_gguf",
+              "label": "Memory-safe edge loading (no F32 peak)",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "long_term_potential",
+          "label": "Long-Term Potential",
+          "weight": 0.1,
+          "max_points": 5,
+          "score": 5,
+          "weighted": 0.5,
+          "sub_vitals": [
+            {
+              "probe": "pure_alien_formal_stack",
+              "label": "Formally verified foundation (>= 50 proofs, 0 sorry)",
+              "max_points": 1.3,
+              "earned": 1.3,
+              "passed": true
+            },
+            {
+              "probe": "tmac_quest_spec_adaptive",
+              "label": "Novel algorithmic stack (T-MAC/Quest/Spec/Adaptive)",
+              "max_points": 1.3,
+              "earned": 1.3,
+              "passed": true
+            },
+            {
+              "probe": "webgpu_wgsl_backend",
+              "label": "WebGPU WGSL browser GPU path",
+              "max_points": 0.8,
+              "earned": 0.8,
+              "passed": true
+            },
+            {
+              "probe": "qwen2_arch",
+              "label": "Multi-architecture support (Llama + Qwen2.5)",
+              "max_points": 0.6,
+              "earned": 0.6,
+              "passed": true
+            },
+            {
+              "probe": "sdk_and_openai_server",
+              "label": "Developer ecosystem (SDK + OpenAI server)",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            },
+            {
+              "probe": "h2h_7b_8b_entry",
+              "label": "7B/8B production model scaling",
+              "max_points": 0.5,
+              "earned": 0.5,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "independent_verification",
+          "label": "Independent Verification",
+          "weight": 0.05,
+          "max_points": 5,
+          "score": 4.5,
+          "weighted": 0.225,
+          "sub_vitals": [
+            {
+              "probe": "repro_harness_py",
+              "label": "Executable H2H Python harness (run_head_to_head.py)",
+              "max_points": 1.25,
+              "earned": 1.25,
+              "passed": true
+            },
+            {
+              "probe": "repro_colab_nb",
+              "label": "Reproducible Colab notebook (colab_head_to_head.ipynb)",
+              "max_points": 1.25,
+              "earned": 1.25,
+              "passed": true
+            },
+            {
+              "probe": "h2h_results_json",
+              "label": "Structured H2H results JSON (h2h_results.json)",
+              "max_points": 1.25,
+              "earned": 1.25,
+              "passed": true
+            },
+            {
+              "probe": "ci_workflow_present",
+              "label": "Automated CI workflow",
+              "max_points": 0.75,
+              "earned": 0.75,
+              "passed": true
+            },
+            {
+              "probe": "external_third_party_runs",
+              "label": "External third-party reproduction record",
+              "max_points": 0.5,
+              "earned": 0,
+              "passed": false
+            }
+          ]
+        }
+      ]
+    },
+    "probes": {
+      "metrics": {
+        "wasm_raw_bytes": 887769,
+        "wasm_gzip_bytes": 318669,
+        "wasm_cold_init_ms": 0.17,
+        "wasm_host_imports": 0,
+        "wasm_export_count": 35,
+        "wasm_synth_q8_tok_s": 1175.84,
+        "wasm_window_sdpa_2048_x": 15.41,
+        "cuda_t4_ladder_count": 4,
+        "cpu_vs_rust_candle_x": 4.9,
+        "gguf_quants_count": 6,
+        "formal_proof_count": 64,
+        "formal_proof_sorry_count": 0,
+        "rulite_scc": 0,
+        "rulite_hotspots": 0,
+        "rulite_nested_loops": 0,
+        "test_files_count": 27,
+        "app_presets_total": 7,
+        "app_presets_loadable": 7,
+        "ci_workflows_count": 1
+      },
+      "bools": {
+        "wasm_valid": true,
+        "wasm_zero_imports": true,
+        "wasm_valid_zero_imports": true,
+        "wasm_cold_init_le_10ms": true,
+        "wasm_gzip_le_350kb": true,
+        "wasm_raw_le_1mb": true,
+        "wasm_compact_bundle": true,
+        "zero_import_compact_wasm": true,
+        "wasm_synth_q8_ge_1000": true,
+        "wasm_window_sdpa_ge_10x": true,
+        "native_metal_splitk_and_sam": true,
+        "metal_int8_kv_present": true,
+        "native_cuda_t4_ladder_ge_4": true,
+        "native_cpu_vs_rust_candle_gt_2x": true,
+        "core_zero_caps_purity": true,
+        "pure_alien_core_present": true,
+        "tmac_quest_spec_adaptive": true,
+        "metal_and_cuda_bridges_present": true,
+        "gguf_quants_ge_6": true,
+        "hf_safetensors_and_tok_exact": true,
+        "direct_quant_gguf": true,
+        "qwen2_arch": true,
+        "chat_template_support": true,
+        "kv_snapshot_acstate": true,
+        "webgpu_wgsl_backend": true,
+        "webgpu_wgsl_test": true,
+        "opfs_cache": true,
+        "browser_demo_shell": true,
+        "browser_real_135m_preset": true,
+        "browser_real_05b_preset": true,
+        "js_ts_sdk": true,
+        "sdk_zero_dep": true,
+        "openai_http_sse_server": true,
+        "openai_server_zero_dep": true,
+        "sdk_and_openai_server": true,
+        "dx_tests_complete": true,
+        "extended_subsystem_tests": true,
+        "repro_harness_py": true,
+        "repro_colab_nb": true,
+        "repro_harness_bundle": true,
+        "h2h_results_json": true,
+        "h2h_llamacpp_entry": true,
+        "h2h_mlx_entry": true,
+        "h2h_7b_8b_entry": true,
+        "external_third_party_runs": false,
+        "formal_proofs_ge_50": true,
+        "formal_proofs_zero_sorry": true,
+        "pure_alien_formal_stack": true,
+        "codegraph_hygiene_zero": true,
+        "asan_ubsan_clean": true,
+        "test_suites_ge_20": true,
+        "ci_workflow_present": true,
+        "docs_and_benchmarks_valid": true,
+        "wasm_abi_test_present": true
+      }
+    }
   }
 }
