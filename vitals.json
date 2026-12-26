@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "evaluated_at": "2026-12-26T04:42:26.312Z",
+  "evaluated_at": "2026-12-26T06:29:54.314Z",
   "rubric_a": {
     "name": "Rubric A (7-Axis Engineering & Runtime Score)",
     "scale_max": 10,
@@ -862,22 +862,27 @@
   },
   "probes": {
     "metrics": {
-      "wasm_raw_bytes": 862741,
-      "wasm_gzip_bytes": 311421,
-      "wasm_cold_init_ms": 0.422,
+      "wasm_raw_bytes": 1336336,
+      "wasm_gzip_bytes": 475867,
+      "wasm_raw_budget_bytes": 1572864,
+      "wasm_gzip_budget_bytes": 524288,
+      "wasm_pre_constrained_raw_bytes": 887769,
+      "wasm_pre_constrained_gzip_bytes": 318151,
+      "webgpu_wgsl_shader_count": 18,
+      "wasm_cold_init_ms": 0.258,
       "wasm_host_imports": 0,
-      "wasm_export_count": 32,
-      "wasm_synth_q8_tok_s": 1146.3,
-      "wasm_window_sdpa_2048_x": 16.88,
+      "wasm_export_count": 42,
+      "wasm_synth_q8_tok_s": 1177.82,
+      "wasm_window_sdpa_2048_x": 16.86,
       "cuda_t4_ladder_count": 4,
       "cpu_vs_rust_candle_x": 4.9,
       "gguf_quants_count": 6,
-      "formal_proof_count": 64,
+      "formal_proof_count": 74,
       "formal_proof_sorry_count": 0,
       "rulite_scc": 0,
       "rulite_hotspots": 0,
       "rulite_nested_loops": 0,
-      "test_files_count": 27,
+      "test_files_count": 30,
       "app_presets_total": 7,
       "app_presets_loadable": 7,
       "ci_workflows_count": 1
@@ -936,7 +941,12 @@
       "test_suites_ge_20": true,
       "ci_workflow_present": true,
       "docs_and_benchmarks_valid": true,
-      "wasm_abi_test_present": true
+      "wasm_abi_test_present": true,
+      "webgpu_fp16_kv_18_shaders": true,
+      "lean4_74_theorems_no_ghost": true,
+      "constrained_3layer_modules": true,
+      "wasm_42_exports_constrained": true,
+      "sdk_server_tools_response_format": true
     }
   },
   "baseline": {
@@ -1883,7 +1893,7 @@
   },
   "current": {
     "schema_version": "1.0.0",
-    "evaluated_at": "2026-12-26T05:19:24.990Z",
+    "evaluated_at": "2026-12-26T06:29:54.314Z",
     "rubric_a": {
       "name": "Rubric A (7-Axis Engineering & Runtime Score)",
       "scale_max": 10,
@@ -2745,22 +2755,27 @@
     },
     "probes": {
       "metrics": {
-        "wasm_raw_bytes": 887769,
-        "wasm_gzip_bytes": 318669,
-        "wasm_cold_init_ms": 0.17,
+        "wasm_raw_bytes": 1336336,
+        "wasm_gzip_bytes": 475867,
+        "wasm_raw_budget_bytes": 1572864,
+        "wasm_gzip_budget_bytes": 524288,
+        "wasm_pre_constrained_raw_bytes": 887769,
+        "wasm_pre_constrained_gzip_bytes": 318151,
+        "webgpu_wgsl_shader_count": 18,
+        "wasm_cold_init_ms": 0.258,
         "wasm_host_imports": 0,
-        "wasm_export_count": 35,
-        "wasm_synth_q8_tok_s": 1175.84,
-        "wasm_window_sdpa_2048_x": 15.41,
+        "wasm_export_count": 42,
+        "wasm_synth_q8_tok_s": 1177.82,
+        "wasm_window_sdpa_2048_x": 16.86,
         "cuda_t4_ladder_count": 4,
         "cpu_vs_rust_candle_x": 4.9,
         "gguf_quants_count": 6,
-        "formal_proof_count": 64,
+        "formal_proof_count": 74,
         "formal_proof_sorry_count": 0,
         "rulite_scc": 0,
         "rulite_hotspots": 0,
         "rulite_nested_loops": 0,
-        "test_files_count": 27,
+        "test_files_count": 30,
         "app_presets_total": 7,
         "app_presets_loadable": 7,
         "ci_workflows_count": 1
@@ -2819,7 +2834,12 @@
         "test_suites_ge_20": true,
         "ci_workflow_present": true,
         "docs_and_benchmarks_valid": true,
-        "wasm_abi_test_present": true
+        "wasm_abi_test_present": true,
+        "webgpu_fp16_kv_18_shaders": true,
+        "lean4_74_theorems_no_ghost": true,
+        "constrained_3layer_modules": true,
+        "wasm_42_exports_constrained": true,
+        "sdk_server_tools_response_format": true
       }
     }
   }

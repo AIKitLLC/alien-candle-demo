@@ -65,7 +65,7 @@
 
     <!-- TAB 1: PLAYGROUND -->
     <section id="tab-playground" class="panel active">
-      <!-- Backend Switcher & OPFS Cache Strip -->
+      <!-- Backend Switcher, Max KV & OPFS Cache Strip -->
       <div class="runtime-strip">
         <div class="backend-group">
           <span class="strip-label">Backend</span>
@@ -75,6 +75,16 @@
             <button type="button" class="seg-pill" data-backend="webgpu">WebGPU WGSL</button>
           </div>
           <span class="detect-badge" id="webgpuStatusBadge">Probing WebGPU…</span>
+        </div>
+        <div class="maxkv-group">
+          <span class="strip-label">Max KV</span>
+          <select id="selMaxKv" class="kv-select" aria-label="Maximum KV cache context length">
+            <option value="2048">2K</option>
+            <option value="4096">4K</option>
+            <option value="8192" selected>8K (default)</option>
+            <option value="16384">16K</option>
+            <option value="32768">32K</option>
+          </select>
         </div>
         <div class="cache-group">
           <span class="strip-label">OPFS Cache</span>
@@ -126,6 +136,52 @@
                 <button type="button" class="pchip" data-chat="What is the capital of France? Answer in one sentence.">Capital of France?</button>
                 <button type="button" class="pchip" data-chat="Explain WebAssembly SIMD in two short sentences.">WebAssembly SIMD?</button>
                 <button type="button" class="pchip" data-chat="Thủ đô của Việt Nam là gì? Trả lời ngắn gọn.">Tiếng Việt: Thủ đô?</button>
+              </div>
+            </div>
+
+            <!-- Phase 3: 3-Layer Constrained Decoding Strip -->
+            <div class="constrained-strip" id="constrainedStrip">
+              <div class="constrained-head">
+                <div class="constrained-left">
+                  <span class="strip-label">Constrained Decoding</span>
+                  <select id="selConstraintMode" class="constraint-select" aria-label="Constrained decoding mode">
+                    <option value="off" selected>Off (Free)</option>
+                    <option value="tool_call">Tool-Call Agent (TagDispatch + gproj Γ-slots)</option>
+                    <option value="sql">SQL No-Ghost (Γ-slots)</option>
+                    <option value="json_schema">JSON Schema</option>
+                    <option value="trie">Finite Trie Enum</option>
+                  </select>
+                </div>
+                <div class="constrained-right">
+                  <span class="detect-badge" id="constraintStatusBadge">Free Decoding</span>
+                  <button type="button" class="btn sm accent" id="btnCompareConstrained">Compare: Free vs 3-Layer Constrained</button>
+                </div>
+              </div>
+              <details class="constraint-drawer" id="constraintDrawer">
+                <summary>Preset Spec JSON <span class="muted">(editable · auto-compiles to WASM + GPU mask)</span></summary>
+                <textarea id="inConstraintSpec" rows="5" spellcheck="false" placeholder="Select a constrained mode above to load a preset JSON spec."></textarea>
+                <div class="row" style="margin-top:6px; justify-content:space-between">
+                  <span class="muted" id="constraintSpecHint" style="font-family:var(--mono); font-size:0.7rem;">Lean 4 No-Ghost verified · Mask applied on both GPU &amp; WASM</span>
+                  <button type="button" class="btn sm" id="btnApplyConstraint">Apply Spec</button>
+                </div>
+              </details>
+              <div class="compare-panel" id="comparePanel" style="display:none">
+                <div class="compare-col free">
+                  <div class="compare-col-head">
+                    <strong>Unconstrained (Free)</strong>
+                    <span class="compare-metrics" id="cmpFreeMeta">—</span>
+                  </div>
+                  <div class="compare-badges" id="cmpFreeBadges"></div>
+                  <pre class="compare-out" id="cmpFreeOut">—</pre>
+                </div>
+                <div class="compare-col constrained">
+                  <div class="compare-col-head">
+                    <strong>3-Layer Constrained</strong>
+                    <span class="compare-metrics" id="cmpConMeta">—</span>
+                  </div>
+                  <div class="compare-badges" id="cmpConBadges"></div>
+                  <pre class="compare-out" id="cmpConOut">—</pre>
+                </div>
               </div>
             </div>
 
@@ -302,6 +358,29 @@
         </div>
         <div class="muted" id="liveBenchSpec" style="margin-top:10px; font-family:var(--mono)"></div>
       </div>
+
+      <div class="card">
+        <h2>
+          <span>3-Layer Constrained Decoding Suites (9 / 10 / 11)</span>
+          <span class="race-pill">Lean 4 No-Ghost</span>
+        </h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Suite</th>
+                <th>Benchmark</th>
+                <th class="num">Key Metric</th>
+                <th class="num">Latency / Hits</th>
+                <th>Result</th>
+              </tr>
+            </thead>
+            <tbody id="liveBenchConstrained">
+              <tr><td colspan="5" class="muted">Click "Run Benchmarks Now" to execute Suites 9 (Trie K=500), 10 (TagDispatch + Cache), and 11 (gproj No-Ghost 0/50) live in WASM.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
     <!-- TAB 3: TOKENIZER LAB -->
@@ -395,13 +474,40 @@
     <section id="tab-vitals" class="panel">
       <div class="card" style="margin-bottom:16px">
         <h2>
-          <span>Measurable Vitals Scorecard (Baseline v0.1 → Current v0.2)</span>
+          <span>Internal Engineering Readiness Checklist (v0.1 → v0.2)</span>
           <span class="race-pill cyan" id="vitalsSourceBadge">Loading vitals.json…</span>
         </h2>
-        <p class="muted" id="vitalsNote" style="margin:0">Zero-override weighted scoring across two independent reviewer rubrics. Every axis score is computed strictly from objective probe checks in <code>scripts/eval_vitals.mjs</code>.</p>
+        <p class="muted" id="vitalsNote" style="margin:0">Automated internal engineering probe checklist across two weighted rubrics (from <code>scripts/eval_vitals.mjs</code>). Pair this with the <strong>Independent Market Benchmark Audit</strong> below for realistic external positioning.</p>
         <div class="sdk-callout">
           <span>Zero-dep Browser &amp; Node v24 ESM SDK (<code>AlienCandle</code>, <code>formatChat</code>, <code>saveKvSnapshot</code>, OPFS &amp; WebGPU auto-probe).</span>
           <a href="./sdk/alien_candle_sdk.js" target="_blank" rel="noopener">./sdk/alien_candle_sdk.js →</a>
+        </div>
+      </div>
+
+      <div class="card market-audit-card" style="margin-bottom:16px">
+        <h2>
+          <span>Independent Market Benchmark Audit</span>
+          <span class="race-pill">Multi-Level Weighted</span>
+        </h2>
+        <p class="muted" style="margin:0 0 12px">Realistic external benchmark positioning versus established LLM runtimes (llama.cpp, vLLM, Transformers.js, MLC/WebLLM) — separate from the automated internal engineering checklist above.</p>
+        <div class="audit-progression">
+          <div class="audit-stage">
+            <div class="audit-label">Baseline (v0.1)</div>
+            <div class="audit-score">6.40<span>/10</span> · L2.33</div>
+            <div class="audit-desc">FP32 KV, 2K context cap, unconstrained decoding only</div>
+          </div>
+          <div class="audit-arrow">→</div>
+          <div class="audit-stage mid">
+            <div class="audit-label">Pre-Constrained (v0.2)</div>
+            <div class="audit-score">8.04<span>/10</span> · L3.27</div>
+            <div class="audit-desc">16 WGSL kernels, OPFS cache, multi-turn chat, dp4a + Metal Wave 4</div>
+          </div>
+          <div class="audit-arrow">→</div>
+          <div class="audit-stage target">
+            <div class="audit-label">Target (Phase 3)</div>
+            <div class="audit-score">8.88<span>/10</span> · L3.95</div>
+            <div class="audit-desc">FP16 KV (2K–32K) + 3-layer constrained decoding + Lean 4 No-Ghost</div>
+          </div>
         </div>
       </div>
 

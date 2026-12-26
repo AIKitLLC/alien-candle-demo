@@ -1,13 +1,18 @@
 // web/webgpu_engine.js -- Zero-dep WebGPU WGSL inference engine for alien-candle.
 //
 // Features:
-//   - 16 WGSL compute shaders (all 7 GEMVs coalesced 16 threads/row, tiled parallel GQA SDPA,
-//     NeoX & interleaved RoPE, RMSNorm, SwiGLU, bias add, residual add, KV append, argmax)
+//   - 18 WGSL compute shaders (all 7 GEMVs coalesced 16 threads/row, tiled parallel GQA SDPA,
+//     NeoX & interleaved RoPE, RMSNorm, SwiGLU, bias add, residual add, FP16 packed KV append,
+//     argmax, dense logit mask, sparse argmax)
 //   - Full GGML quant support: F32 (0), F16 (1), Q4_0 (2), Q4_1 (3), Q8_0 (8), Q4_K (12), Q6_K (14)
+//   - FP16 packed KV cache (Core WGSL 1.0 pack2x16float/unpack2x16float, 2x VRAM savings)
+//   - Configurable maxSeq (2048..32768, default 8192) with zero-reupload setMaxSeq()
+//   - Batched prefill submission (PREFILL_CHUNK = 16) with aligned staging uniform buffers
+//   - GPU constrained mask shaders (mask_logits_dense + argmax_sparse) with CPU fallback helper
 //   - High adapter limits (maxBufferSize / maxStorageBufferBindingSize) for 1B-1.7B+ models
-//   - Zero-churn prebuilt per-layer GPUBindGroups & static uniforms (4 tiny dynamic writes/token)
+//   - Zero-churn prebuilt per-layer GPUBindGroups & static uniforms
 //   - Minimal RAM/VRAM: drops full rawGguf after upload, skips embedding VRAM upload when untied
-//   - Full sampling (greedy GPU argmax fast path + CPU top-k/top-p/min-p/temp/repeat_penalty)
+//   - Full sampling (greedy GPU argmax/sparse/masked fast path + CPU top-k/top-p/min-p/temp/repeat_penalty)
 
 const dec = new TextDecoder();
 
@@ -552,7 +557,44 @@ fn read_f16(byte_idx: u32) -> f32 {
 }
 `;
 
-// ---- WGSL Compute Shaders (16 kernels, strict WGSL uniformity) ----
+// ---- KV Cache / Prefill Constants & Sizing Helpers ----
+
+export const DEFAULT_MAX_SEQ = 8192;
+export const MIN_MAX_SEQ = 2048;
+export const MAX_MAX_SEQ = 32768;
+export const PREFILL_CHUNK = 16;
+
+/**
+ * Computes KV cache buffer sizing for a given sequence length and dtype ('f16' or 'f32').
+ */
+export function computeKvBytes(layers, seqLen, kvDim, dtype = 'f16') {
+  const kvDimHalf = kvDim >> 1;
+  const kvLayerBytes = dtype === 'f16'
+    ? seqLen * kvDimHalf * 4
+    : seqLen * kvDim * 4;
+  return {
+    kvDimHalf,
+    kvLayerBytes,
+    kvBytes: layers * 2 * kvLayerBytes,
+  };
+}
+
+/**
+ * Clamps runtime maxSeq to model maxSeq, requested maxSeq (ceiling 32768, default 8192),
+ * and the adapter's single-buffer / storage-binding limit for FP16 packed KV cache.
+ */
+export function clampMaxSeq(modelMaxSeq, requestedMaxSeq = DEFAULT_MAX_SEQ, kvDim = 0, maxBufferBytes = Infinity) {
+  const modelCap = modelMaxSeq > 0 ? Math.floor(modelMaxSeq) : MIN_MAX_SEQ;
+  const rawReq = requestedMaxSeq > 0 ? Math.floor(requestedMaxSeq) : DEFAULT_MAX_SEQ;
+  const reqCap = Math.min(MAX_MAX_SEQ, Math.max(1, rawReq));
+  const perPosBytes = (kvDim >> 1) * 4;
+  const adapterCap = (perPosBytes > 0 && Number.isFinite(maxBufferBytes) && maxBufferBytes > 0)
+    ? Math.max(1, Math.floor(maxBufferBytes / perPosBytes))
+    : MAX_MAX_SEQ;
+  return Math.max(1, Math.min(modelCap, reqCap, adapterCap));
+}
+
+// ---- WGSL Compute Shaders (18 kernels, Core WGSL 1.0, strict uniformity) ----
 
 export const WGSL_SHADERS = Object.freeze({
   rmsnorm: /* wgsl */ `
@@ -1025,7 +1067,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   kv_append: /* wgsl */ `
 struct Params {
-  kv_dim: u32,
+  kv_dim_half: u32,
   pos: u32,
   max_seq: u32,
   pad0: u32,
@@ -1033,16 +1075,17 @@ struct Params {
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> k_in: array<f32>;
 @group(0) @binding(2) var<storage, read> v_in: array<f32>;
-@group(0) @binding(3) var<storage, read_write> k_cache: array<f32>;
-@group(0) @binding(4) var<storage, read_write> v_cache: array<f32>;
+@group(0) @binding(3) var<storage, read_write> k_cache: array<u32>;
+@group(0) @binding(4) var<storage, read_write> v_cache: array<u32>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
-  if (i >= params.kv_dim || params.pos >= params.max_seq) { return; }
-  let dst = params.pos * params.kv_dim + i;
-  k_cache[dst] = k_in[i];
-  v_cache[dst] = v_in[i];
+  if (i >= params.kv_dim_half || params.pos >= params.max_seq) { return; }
+  let src = i << 1u;
+  let dst = params.pos * params.kv_dim_half + i;
+  k_cache[dst] = pack2x16float(vec2<f32>(k_in[src], k_in[src + 1u]));
+  v_cache[dst] = pack2x16float(vec2<f32>(v_in[src], v_in[src + 1u]));
 }
 `,
 
@@ -1055,8 +1098,8 @@ struct Params {
 };
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
-@group(0) @binding(2) var<storage, read> k_cache: array<f32>;
-@group(0) @binding(3) var<storage, read> v_cache: array<f32>;
+@group(0) @binding(2) var<storage, read> k_cache: array<u32>;
+@group(0) @binding(3) var<storage, read> v_cache: array<u32>;
 @group(0) @binding(4) var<storage, read_write> out: array<f32>;
 
 var<workgroup> tile_scores: array<f32, 64>;
@@ -1073,7 +1116,8 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
   let valid_h = h < params.n_heads;
   let group_size = max(1u, params.n_heads / max(1u, params.n_kv_heads));
   let kvh = h / group_size;
-  let kv_dim = params.n_kv_heads * params.head_dim;
+  let head_dim_half = params.head_dim >> 1u;
+  let kv_dim_half = params.n_kv_heads * head_dim_half;
   let q_base = h * params.head_dim;
   let scale = inverseSqrt(f32(params.head_dim));
 
@@ -1097,10 +1141,12 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
     let valid_t = valid_h && (t < params.seq_len);
     var score: f32 = -3.402823466e38;
     if (valid_t) {
-      let k_base = t * kv_dim + kvh * params.head_dim;
+      let k_base_half = t * kv_dim_half + kvh * head_dim_half;
       var dot: f32 = 0.0;
-      for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
-        dot = dot + q[q_base + d] * k_cache[k_base + d];
+      for (var d2: u32 = 0u; d2 < head_dim_half; d2 = d2 + 1u) {
+        let kp = unpack2x16float(k_cache[k_base_half + d2]);
+        let d = d2 << 1u;
+        dot = dot + q[q_base + d] * kp.x + q[q_base + d + 1u] * kp.y;
       }
       score = dot * scale;
     }
@@ -1149,15 +1195,21 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
 
     if (valid_h) {
       let tile_len = min(64u, params.seq_len - tile_start);
-      var d = tid;
-      while (d < params.head_dim) {
-        var acc = out[q_base + d] * alpha;
+      var d2 = tid;
+      while (d2 < head_dim_half) {
+        let d = d2 << 1u;
+        var acc0 = out[q_base + d] * alpha;
+        var acc1 = out[q_base + d + 1u] * alpha;
         for (var k: u32 = 0u; k < tile_len; k = k + 1u) {
-          let v_idx = (tile_start + k) * kv_dim + kvh * params.head_dim + d;
-          acc = acc + tile_weights[k] * v_cache[v_idx];
+          let v_idx_half = (tile_start + k) * kv_dim_half + kvh * head_dim_half + d2;
+          let vp = unpack2x16float(v_cache[v_idx_half]);
+          let wk = tile_weights[k];
+          acc0 = acc0 + wk * vp.x;
+          acc1 = acc1 + wk * vp.y;
         }
-        out[q_base + d] = acc;
-        d = d + 64u;
+        out[q_base + d] = acc0;
+        out[q_base + d + 1u] = acc1;
+        d2 = d2 + 64u;
       }
     }
     workgroupBarrier();
@@ -1266,9 +1318,137 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
   }
 }
 `,
+
+  mask_logits_dense: /* wgsl */ `
+struct Params {
+  vocab: u32,
+  nwords: u32,
+  pad0: u32,
+  pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> mask_words: array<u32>;
+@group(0) @binding(2) var<storage, read_write> logits: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.vocab) { return; }
+  let w = i >> 5u;
+  let allowed = (w < params.nwords) && (((mask_words[w] >> (i & 31u)) & 1u) != 0u);
+  if (!allowed) {
+    logits[i] = -1e30;
+  }
+}
+`,
+
+  argmax_sparse: /* wgsl */ `
+struct Params {
+  count: u32,
+  vocab: u32,
+  pad0: u32,
+  pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> allowed_ids: array<u32>;
+@group(0) @binding(2) var<storage, read> logits: array<f32>;
+@group(0) @binding(3) var<storage, read_write> result: array<u32>;
+
+var<workgroup> best_val: array<f32, 256>;
+var<workgroup> best_idx: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  var mv: f32 = -3.402823466e38;
+  var mi: u32 = 0xffffffffu;
+  var k = tid;
+  while (k < params.count) {
+    let id = allowed_ids[k];
+    if (id < params.vocab) {
+      let v = logits[id];
+      if (v > mv || (v == mv && id < mi)) {
+        mv = v;
+        mi = id;
+      }
+    }
+    k = k + 256u;
+  }
+  best_val[tid] = mv;
+  best_idx[tid] = mi;
+  workgroupBarrier();
+
+  var stride = 128u;
+  while (stride > 0u) {
+    if (tid < stride) {
+      let rv = best_val[tid + stride];
+      let ri = best_idx[tid + stride];
+      if (rv > best_val[tid] || (rv == best_val[tid] && ri < best_idx[tid])) {
+        best_val[tid] = rv;
+        best_idx[tid] = ri;
+      }
+    }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  if (tid == 0u) {
+    result[0] = select(0u, best_idx[0], best_idx[0] < params.vocab);
+  }
+}
+`,
 });
 
-// ---- Sampling Helper (CPU side for non-greedy / repeatPenalty) ----
+// ---- Constrained Mask & Sampling Helpers (CPU side for non-greedy / repeatPenalty) ----
+
+/**
+ * Applies a sparse ({ kind: 1, ids }) or dense ({ kind: 2, words }) allowed-token mask
+ * to logits without mutating the input array. Returns original logits unchanged if
+ * unconstrained, empty, or if masking would leave zero finite allowed entries.
+ */
+export function applyAllowedMask(logits, allowedMask) {
+  const n = logits.length;
+  if (!allowedMask || !allowedMask.kind || allowedMask.kind === 0) return logits;
+
+  if (allowedMask.kind === 1) {
+    const ids = allowedMask.ids;
+    if (!ids || ids.length === 0) return logits;
+    let validCount = 0;
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i] >>> 0;
+      if (id < n && Number.isFinite(logits[id])) validCount++;
+    }
+    if (validCount === 0) return logits;
+    const out = new Float32Array(n);
+    out.fill(-Infinity);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i] >>> 0;
+      if (id < n) out[id] = logits[id];
+    }
+    return out;
+  }
+
+  if (allowedMask.kind === 2) {
+    const words = allowedMask.words;
+    if (!words || words.length === 0) return logits;
+    const nwords = words.length;
+    let validCount = 0;
+    for (let i = 0; i < n; i++) {
+      const w = i >>> 5;
+      if (w < nwords && ((words[w] >>> (i & 31)) & 1) !== 0 && Number.isFinite(logits[i])) {
+        validCount++;
+      }
+    }
+    if (validCount === 0) return logits;
+    const out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const w = i >>> 5;
+      out[i] = (w < nwords && ((words[w] >>> (i & 31)) & 1) !== 0) ? logits[i] : -Infinity;
+    }
+    return out;
+  }
+
+  return logits;
+}
 
 function xorshift32(state) {
   let x = (state | 0) || 42;
@@ -1278,7 +1458,7 @@ function xorshift32(state) {
   return x >>> 0;
 }
 
-function sampleFromLogits(logits, recentTokens, opts = {}, rngBox = { state: 42 }) {
+export function sampleFromLogits(logits, recentTokens, opts = {}, rngBox = { state: 42 }) {
   const n = logits.length;
   const temp = Number(opts.temperature ?? 0);
   const topK = Math.max(0, opts.topK | 0);
@@ -1298,6 +1478,9 @@ function sampleFromLogits(logits, recentTokens, opts = {}, rngBox = { state: 42 
     }
   }
 
+  // Apply constrained token mask BEFORE greedy / softmax / top-k / top-p / min-p.
+  scores = applyAllowedMask(scores, opts.allowedMask);
+
   if (temp <= 0) {
     let bestIdx = 0;
     let bestVal = -Infinity;
@@ -1316,13 +1499,14 @@ function sampleFromLogits(logits, recentTokens, opts = {}, rngBox = { state: 42 
     const v = scores[i] * invT;
     if (v > maxS) maxS = v;
   }
+  if (!Number.isFinite(maxS)) return 0;
 
   // Filter candidates by topK / minP / topP cleanly.
   const cands = [];
   const thresh = minP > 0 ? Math.log(minP) + maxS : -Infinity;
   for (let i = 0; i < n; i++) {
     const v = scores[i] * invT;
-    if (v >= thresh) cands.push({ id: i, p: Math.exp(v - maxS) });
+    if (Number.isFinite(v) && v >= thresh) cands.push({ id: i, p: Math.exp(v - maxS) });
   }
   if (cands.length === 0) return 0;
   cands.sort((a, b) => b.p - a.p || a.id - b.id);
@@ -1365,8 +1549,10 @@ function padTo4(u8) {
 function dequantRowByType(u8, tcode, absOffset, cols) {
   switch (tcode) {
     case GGML_TYPES.F32: {
-      const slice = u8.slice(absOffset, absOffset + cols * 4);
-      return new Float32Array(slice.buffer);
+      const out = new Float32Array(cols);
+      const dv = new DataView(u8.buffer, u8.byteOffset + absOffset, cols * 4);
+      for (let i = 0; i < cols; i++) out[i] = dv.getFloat32(i * 4, true);
+      return out;
     }
     case GGML_TYPES.F16:
       return dequantF16(u8, absOffset, cols);
@@ -1404,10 +1590,20 @@ export class WebGpuLlamaEngine {
     this.embMeta = null;
     this.weightBuffers = Object.create(null);
     this.kvCaches = [];
+    this.kvLayerBytes = 0;
+    this.kvBytes = 0;
+    this.kvDimHalf = 0;
     this.scratch = Object.create(null);
+    this.maskBufBytes = 0;
+    this.prefillBatch = null;
+    this.uniAlign = 256;
     this.dynUniforms = null;
     this.layerPlan = [];
+    this._layerKvOps = [];
     this.outPlan = null;
+    this.argmaxOp = null;
+    this.maskDenseOp = null;
+    this.argmaxSparseOp = null;
     this.allBuffers = [];
     this.kvPos = 0;
     this.recentTokens = [];
@@ -1501,10 +1697,19 @@ export class WebGpuLlamaEngine {
     this.allBuffers = [];
     this.weightBuffers = Object.create(null);
     this.kvCaches = [];
+    this.kvLayerBytes = 0;
+    this.kvBytes = 0;
+    this.kvDimHalf = 0;
     this.scratch = Object.create(null);
+    this.maskBufBytes = 0;
+    this.prefillBatch = null;
     this.dynUniforms = null;
     this.layerPlan = [];
+    this._layerKvOps = [];
     this.outPlan = null;
+    this.argmaxOp = null;
+    this.maskDenseOp = null;
+    this.argmaxSparseOp = null;
     this.embBytes = null;
     this.embMeta = null;
     this.weightBytes = 0;
@@ -1554,7 +1759,46 @@ export class WebGpuLlamaEngine {
     return { pipe, bg, wgX, wgY };
   }
 
-  async loadGguf(arrayBuffer, onProgress = null) {
+  _untrackAndDestroy(buf) {
+    if (!buf) return;
+    const idx = this.allBuffers.indexOf(buf);
+    if (idx !== -1) this.allBuffers.splice(idx, 1);
+    try { buf.destroy(); } catch { /* ignore */ }
+  }
+
+  _adapterMaxBufferBytes() {
+    const lim = this.device?.limits || this.adapter?.limits || null;
+    if (!lim) return Infinity;
+    const a = Number.isFinite(lim.maxBufferSize) && lim.maxBufferSize > 0 ? lim.maxBufferSize : Infinity;
+    const b = Number.isFinite(lim.maxStorageBufferBindingSize) && lim.maxStorageBufferBindingSize > 0 ? lim.maxStorageBufferBindingSize : Infinity;
+    return Math.min(a, b);
+  }
+
+  _ensureMaskBuffer(byteSize) {
+    const needed = Math.max(4096, (byteSize + 255) & ~255);
+    if (this.scratch.maskBuf && this.maskBufBytes >= needed) return;
+    const STORAGE_DST = globalThis.GPUBufferUsage
+      ? (globalThis.GPUBufferUsage.STORAGE | globalThis.GPUBufferUsage.COPY_DST)
+      : (0x80 | 0x08);
+    if (this.scratch.maskBuf) this._untrackAndDestroy(this.scratch.maskBuf);
+    this.scratch.maskBuf = this._createEmptyBuffer(needed, STORAGE_DST, 'mask_buf');
+    this.maskBufBytes = needed;
+    const vocab = this.header.config.vocab;
+    this.maskDenseOp = {
+      pipe: 'mask_logits_dense',
+      bg: this._makeBindGroup('mask_logits_dense', this.dynUniforms.maskDense, [this.scratch.maskBuf, this.scratch.logits]),
+      wgX: Math.ceil(vocab / 256),
+      wgY: 1,
+    };
+    this.argmaxSparseOp = {
+      pipe: 'argmax_sparse',
+      bg: this._makeBindGroup('argmax_sparse', this.dynUniforms.argmaxSparse, [this.scratch.maskBuf, this.scratch.logits, this.scratch.argmax]),
+      wgX: 1,
+      wgY: 1,
+    };
+  }
+
+  async loadGguf(arrayBuffer, onProgress = null, loadOpts = {}) {
     if (!this.device) await this.init();
     this._destroyModelBuffers();
 
@@ -1568,7 +1812,9 @@ export class WebGpuLlamaEngine {
 
     // Keep ONLY embedding rows on CPU for single-row lookup; release full file right after upload!
     this.embMeta = emb;
-    this.embBytes = u8.slice(emb.absOffset, emb.absOffset + emb.byteLength);
+    const embCopy = new Uint8Array(emb.byteLength);
+    embCopy.set(u8.subarray(emb.absOffset, emb.absOffset + emb.byteLength));
+    this.embBytes = embCopy;
 
     const STORAGE_DST = globalThis.GPUBufferUsage
       ? (globalThis.GPUBufferUsage.STORAGE | globalThis.GPUBufferUsage.COPY_DST)
@@ -1576,6 +1822,9 @@ export class WebGpuLlamaEngine {
     const STORAGE_SRC = globalThis.GPUBufferUsage
       ? (globalThis.GPUBufferUsage.STORAGE | globalThis.GPUBufferUsage.COPY_SRC | globalThis.GPUBufferUsage.COPY_DST)
       : (0x80 | 0x04 | 0x08);
+    const COPY_SRC_DST = globalThis.GPUBufferUsage
+      ? (globalThis.GPUBufferUsage.COPY_SRC | globalThis.GPUBufferUsage.COPY_DST)
+      : (0x04 | 0x08);
     const MAP_READ_DST = globalThis.GPUBufferUsage
       ? (globalThis.GPUBufferUsage.MAP_READ | globalThis.GPUBufferUsage.COPY_DST)
       : (0x01 | 0x08);
@@ -1600,19 +1849,27 @@ export class WebGpuLlamaEngine {
     }
 
     const { hidden, inter, layers, heads, kvHeads, headDim, vocab, maxSeq, rmsEps, ropeFreqBase, ropeInterleaved } = header.config;
-    const clampedSeq = Math.min(maxSeq || 512, this.opts.maxSeq || 2048);
-    header.config.runtimeMaxSeq = clampedSeq;
+    if ((headDim & 1) !== 0 || ((kvHeads * headDim) & 1) !== 0) {
+      throw new Error(`FP16 packed KV cache requires even headDim (got ${headDim})`);
+    }
     const kvDim = kvHeads * headDim;
-    const kvLayerBytes = clampedSeq * kvDim * 4;
+    const requestedMaxSeq = (loadOpts && typeof loadOpts === 'object' && loadOpts.maxSeq) || this.opts.maxSeq || DEFAULT_MAX_SEQ;
+    const clampedSeq = clampMaxSeq(maxSeq, requestedMaxSeq, kvDim, this._adapterMaxBufferBytes());
+    const kvSizing = computeKvBytes(layers, clampedSeq, kvDim, 'f16');
+    header.config.runtimeMaxSeq = clampedSeq;
+    this.kvDimHalf = kvSizing.kvDimHalf;
+    this.kvLayerBytes = kvSizing.kvLayerBytes;
+    this.kvBytes = kvSizing.kvBytes;
 
     this.kvCaches = [];
     for (let l = 0; l < layers; l++) {
       this.kvCaches.push({
-        k: this._createEmptyBuffer(kvLayerBytes, STORAGE_DST, `kv_k_${l}`),
-        v: this._createEmptyBuffer(kvLayerBytes, STORAGE_DST, `kv_v_${l}`),
+        k: this._createEmptyBuffer(this.kvLayerBytes, STORAGE_DST, `kv_k_${l}`),
+        v: this._createEmptyBuffer(this.kvLayerBytes, STORAGE_DST, `kv_v_${l}`),
       });
     }
 
+    const initialMaskBytes = Math.max(4096, Math.ceil(vocab / 32) * 4);
     const s = {
       x: this._createEmptyBuffer(hidden * 4, STORAGE_DST, 'x'),
       norm: this._createEmptyBuffer(hidden * 4, STORAGE_DST, 'norm'),
@@ -1626,17 +1883,32 @@ export class WebGpuLlamaEngine {
       act: this._createEmptyBuffer(inter * 4, STORAGE_DST, 'act'),
       logits: this._createEmptyBuffer(vocab * 4, STORAGE_SRC, 'logits'),
       argmax: this._createEmptyBuffer(4, STORAGE_SRC, 'argmax'),
+      maskBuf: this._createEmptyBuffer(initialMaskBytes, STORAGE_DST, 'mask_buf'),
       readbackArgmax: this._createEmptyBuffer(4, MAP_READ_DST, 'rb_argmax'),
       readbackLogits: this._createEmptyBuffer(vocab * 4, MAP_READ_DST, 'rb_logits'),
     };
     this.scratch = s;
+    this.maskBufBytes = initialMaskBytes;
 
-    // 4 tiny dynamic uniform buffers updated once per token across ALL layers!
+    // Pre-allocated staging buffers for batched prefill (ONE encoder + ONE submit per chunk).
+    const align = Math.max(16, this.device.limits?.minUniformBufferOffsetAlignment || 256);
+    this.uniAlign = align;
+    this.prefillBatch = {
+      x: this._createEmptyBuffer(PREFILL_CHUNK * hidden * 4, COPY_SRC_DST, 'batch_x'),
+      ropeQ: this._createEmptyBuffer(PREFILL_CHUNK * align, COPY_SRC_DST, 'batch_rope_q'),
+      ropeK: this._createEmptyBuffer(PREFILL_CHUNK * align, COPY_SRC_DST, 'batch_rope_k'),
+      kvAppend: this._createEmptyBuffer(PREFILL_CHUNK * align, COPY_SRC_DST, 'batch_kv_append'),
+      sdpa: this._createEmptyBuffer(PREFILL_CHUNK * align, COPY_SRC_DST, 'batch_sdpa'),
+    };
+
+    // Dynamic uniform buffers updated per token (or via aligned staging copies in prefill).
     this.dynUniforms = {
       ropeQ: this._createUniformBuffer(this._encodeRopeParams(heads, headDim, 0, ropeFreqBase), 'u_rope_q'),
       ropeK: this._createUniformBuffer(this._encodeRopeParams(kvHeads, headDim, 0, ropeFreqBase), 'u_rope_k'),
-      kvAppend: this._createUniformBuffer(this._encodeU32(kvDim, 0, clampedSeq, 0), 'u_kv_append'),
+      kvAppend: this._createUniformBuffer(this._encodeU32(this.kvDimHalf, 0, clampedSeq, 0), 'u_kv_append'),
       sdpa: this._createUniformBuffer(this._encodeU32(heads, kvHeads, headDim, 1), 'u_sdpa'),
+      maskDense: this._createUniformBuffer(this._encodeU32(vocab, Math.ceil(vocab / 32), 0, 0), 'u_mask_dense'),
+      argmaxSparse: this._createUniformBuffer(this._encodeU32(0, vocab, 0, 0), 'u_argmax_sparse'),
     };
 
     const uNormHidden = this._createUniformBuffer(this._encodeNormParams(hidden, rmsEps), 'u_norm_h');
@@ -1649,11 +1921,12 @@ export class WebGpuLlamaEngine {
 
     // Prebuild all per-layer GPUBindGroups ONCE (zero allocation churn during decode!).
     this.layerPlan = [];
+    this._layerKvOps = [];
     const wgBiasH = Math.ceil(hidden / 256);
     const wgBiasKv = Math.ceil(kvDim / 256);
     const wgRopeQ = Math.ceil((heads * (headDim >> 1)) / 64);
     const wgRopeK = Math.ceil((kvHeads * (headDim >> 1)) / 64);
-    const wgKv = Math.ceil(kvDim / 256);
+    const wgKv = Math.ceil(this.kvDimHalf / 256);
     const wgSwiglu = Math.ceil(inter / 256);
     const wgRes = Math.ceil(hidden / 256);
 
@@ -1676,8 +1949,11 @@ export class WebGpuLlamaEngine {
       ops.push({ pipe: ropePipe, bg: this._makeBindGroup(ropePipe, this.dynUniforms.ropeK, [s.k]), wgX: wgRopeK, wgY: 1 });
 
       const kv = this.kvCaches[l];
+      const kvAppendIdx = ops.length;
       ops.push({ pipe: 'kv_append', bg: this._makeBindGroup('kv_append', this.dynUniforms.kvAppend, [s.k, s.v, kv.k, kv.v]), wgX: wgKv, wgY: 1 });
+      const sdpaIdx = ops.length;
       ops.push({ pipe: 'gqa_causal_sdpa', bg: this._makeBindGroup('gqa_causal_sdpa', this.dynUniforms.sdpa, [s.q, kv.k, kv.v, s.attn]), wgX: heads, wgY: 1 });
+      this._layerKvOps.push({ kvAppendIdx, sdpaIdx });
 
       ops.push(this._buildGemvOp(this.weightBuffers[`${p}attn_output.weight`], s.attn, s.proj, hidden, hidden));
       ops.push({ pipe: 'residual_add', bg: this._makeBindGroup('residual_add', uRes, [s.proj, s.x]), wgX: wgRes, wgY: 1 });
@@ -1696,7 +1972,56 @@ export class WebGpuLlamaEngine {
       this._buildGemvOp(lmHead, s.norm, s.logits, vocab, hidden),
     ];
     this.argmaxOp = { pipe: 'argmax', bg: this._makeBindGroup('argmax', uArgmax, [s.logits, s.argmax]), wgX: 1, wgY: 1 };
+    this.maskDenseOp = { pipe: 'mask_logits_dense', bg: this._makeBindGroup('mask_logits_dense', this.dynUniforms.maskDense, [s.maskBuf, s.logits]), wgX: Math.ceil(vocab / 256), wgY: 1 };
+    this.argmaxSparseOp = { pipe: 'argmax_sparse', bg: this._makeBindGroup('argmax_sparse', this.dynUniforms.argmaxSparse, [s.maskBuf, s.logits, s.argmax]), wgX: 1, wgY: 1 };
 
+    this.kvPos = 0;
+    this.recentTokens = [];
+    return this.getInfo();
+  }
+
+  /**
+   * Re-allocates only the FP16 packed KV buffers and rebuilds per-layer KV bind groups
+   * without re-uploading model weight tensors. Resets KV position to 0.
+   */
+  setMaxSeq(maxSeq) {
+    if (!this.header || !this.device) throw new Error('Model not loaded');
+    const c = this.header.config;
+    const kvDim = c.kvHeads * c.headDim;
+    const clampedSeq = clampMaxSeq(c.maxSeq, maxSeq, kvDim, this._adapterMaxBufferBytes());
+    const kvSizing = computeKvBytes(c.layers, clampedSeq, kvDim, 'f16');
+
+    const STORAGE_DST = globalThis.GPUBufferUsage
+      ? (globalThis.GPUBufferUsage.STORAGE | globalThis.GPUBufferUsage.COPY_DST)
+      : (0x80 | 0x08);
+
+    // Destroy ONLY previous KV buffers.
+    for (let l = 0; l < this.kvCaches.length; l++) {
+      this._untrackAndDestroy(this.kvCaches[l].k);
+      this._untrackAndDestroy(this.kvCaches[l].v);
+    }
+
+    this.kvCaches = [];
+    for (let l = 0; l < c.layers; l++) {
+      this.kvCaches.push({
+        k: this._createEmptyBuffer(kvSizing.kvLayerBytes, STORAGE_DST, `kv_k_${l}`),
+        v: this._createEmptyBuffer(kvSizing.kvLayerBytes, STORAGE_DST, `kv_v_${l}`),
+      });
+    }
+
+    const s = this.scratch;
+    for (let l = 0; l < c.layers; l++) {
+      const kv = this.kvCaches[l];
+      const ops = this.layerPlan[l];
+      const { kvAppendIdx, sdpaIdx } = this._layerKvOps[l];
+      ops[kvAppendIdx].bg = this._makeBindGroup('kv_append', this.dynUniforms.kvAppend, [s.k, s.v, kv.k, kv.v]);
+      ops[sdpaIdx].bg = this._makeBindGroup('gqa_causal_sdpa', this.dynUniforms.sdpa, [s.q, kv.k, kv.v, s.attn]);
+    }
+
+    c.runtimeMaxSeq = clampedSeq;
+    this.kvDimHalf = kvSizing.kvDimHalf;
+    this.kvLayerBytes = kvSizing.kvLayerBytes;
+    this.kvBytes = kvSizing.kvBytes;
     this.kvPos = 0;
     this.recentTokens = [];
     return this.getInfo();
@@ -1721,48 +2046,60 @@ export class WebGpuLlamaEngine {
     }
   }
 
-  async _forwardOneToken(tokenId, needLogits = false, samplerOpts = {}) {
-    if (!this.header || !this.device) throw new Error('Model not loaded');
-    const cfg = this.header.config;
-    const { hidden, heads, kvHeads, headDim, vocab, ropeFreqBase } = cfg;
-    const kvDim = kvHeads * headDim;
-    const maxSeq = cfg.runtimeMaxSeq;
-    if (this.kvPos >= maxSeq) throw new Error(`KV cache full (${maxSeq})`);
-    if (tokenId < 0 || tokenId >= vocab) throw new RangeError(`tokenId ${tokenId} out of bounds [0, ${vocab})`);
+  _prepareGpuMaskOps(samplerOpts) {
+    const mask = samplerOpts?.allowedMask;
+    if (!mask || !mask.kind || mask.kind === 0) return [this.argmaxOp];
+    const vocab = this.header.config.vocab;
 
-    const rowBytes = ggmlRowBytes(this.embMeta.ggmlType, hidden);
-    const embRow = dequantRowByType(this.embBytes, this.embMeta.ggmlType, tokenId * rowBytes, hidden);
-    this.device.queue.writeBuffer(this.scratch.x, 0, embRow);
-
-    const pos = this.kvPos;
-    this.device.queue.writeBuffer(this.dynUniforms.ropeQ, 0, this._encodeRopeParams(heads, headDim, pos, ropeFreqBase));
-    this.device.queue.writeBuffer(this.dynUniforms.ropeK, 0, this._encodeRopeParams(kvHeads, headDim, pos, ropeFreqBase));
-    this.device.queue.writeBuffer(this.dynUniforms.kvAppend, 0, this._encodeU32(kvDim, pos, maxSeq, 0));
-    this.device.queue.writeBuffer(this.dynUniforms.sdpa, 0, this._encodeU32(heads, kvHeads, headDim, pos + 1));
-
-    const enc = this.device.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    for (let l = 0; l < this.layerPlan.length; l++) {
-      this._encodeOpsIntoPass(pass, this.layerPlan[l]);
+    if (mask.kind === 1) {
+      const ids = mask.ids;
+      if (!ids || ids.length === 0) return [this.argmaxOp];
+      const u32 = ids instanceof Uint32Array ? ids : Uint32Array.from(ids);
+      let hasValid = false;
+      for (let i = 0; i < u32.length; i++) {
+        if (u32[i] < vocab) { hasValid = true; break; }
+      }
+      if (!hasValid) return [this.argmaxOp];
+      this._ensureMaskBuffer(u32.byteLength);
+      this.device.queue.writeBuffer(this.scratch.maskBuf, 0, u32);
+      this.device.queue.writeBuffer(this.dynUniforms.argmaxSparse, 0, this._encodeU32(u32.length, vocab, 0, 0));
+      return [this.argmaxSparseOp];
     }
 
-    this.kvPos = pos + 1;
-    this._pushRecent(tokenId);
-
-    if (!needLogits) {
-      pass.end();
-      this.device.queue.submit([enc.finish()]);
-      return -1;
+    if (mask.kind === 2) {
+      const words = mask.words;
+      if (!words || words.length === 0) return [this.argmaxOp];
+      const u32 = words instanceof Uint32Array ? words : Uint32Array.from(words);
+      const fullWords = vocab >>> 5;
+      const tailBits = vocab & 31;
+      const scanWords = Math.min(u32.length, fullWords);
+      let hasValid = false;
+      for (let w = 0; w < scanWords; w++) {
+        if (u32[w] !== 0) { hasValid = true; break; }
+      }
+      if (!hasValid && tailBits > 0 && u32.length > fullWords) {
+        const tailMask = (-1 >>> (32 - tailBits)) >>> 0;
+        if ((u32[fullWords] & tailMask) !== 0) hasValid = true;
+      }
+      if (!hasValid) return [this.argmaxOp];
+      this._ensureMaskBuffer(u32.byteLength);
+      this.device.queue.writeBuffer(this.scratch.maskBuf, 0, u32);
+      this.device.queue.writeBuffer(this.dynUniforms.maskDense, 0, this._encodeU32(vocab, u32.length, 0, 0));
+      return [this.maskDenseOp, this.argmaxOp];
     }
 
-    this._encodeOpsIntoPass(pass, this.outPlan);
+    return [this.argmaxOp];
+  }
 
+  async _readSampledToken(enc, pass, samplerOpts) {
+    const vocab = this.header.config.vocab;
     const temp = Number(samplerOpts.temperature ?? 0);
     const repPen = Number(samplerOpts.repeatPenalty ?? 1.0);
     const useFastArgmax = temp <= 0 && repPen <= 1.0;
 
     if (useFastArgmax) {
-      this._encodeOpsIntoPass(pass, [this.argmaxOp]);
+      const gpuOps = this._prepareGpuMaskOps(samplerOpts);
+      this._encodeOpsIntoPass(pass, gpuOps);
       pass.end();
       enc.copyBufferToBuffer(this.scratch.argmax, 0, this.scratch.readbackArgmax, 0, 4);
       this.device.queue.submit([enc.finish()]);
@@ -1784,16 +2121,150 @@ export class WebGpuLlamaEngine {
     return sampleFromLogits(logitsCopy, this.recentTokens, samplerOpts, this.rngBox);
   }
 
+  async _forwardOneToken(tokenId, needLogits = false, samplerOpts = {}) {
+    if (!this.header || !this.device) throw new Error('Model not loaded');
+    const cfg = this.header.config;
+    const { hidden, heads, kvHeads, headDim, vocab, ropeFreqBase } = cfg;
+    const maxSeq = cfg.runtimeMaxSeq;
+    if (this.kvPos >= maxSeq) throw new Error(`KV cache full (${maxSeq})`);
+    if (tokenId < 0 || tokenId >= vocab) throw new RangeError(`tokenId ${tokenId} out of bounds [0, ${vocab})`);
+
+    const rowBytes = ggmlRowBytes(this.embMeta.ggmlType, hidden);
+    const embRow = dequantRowByType(this.embBytes, this.embMeta.ggmlType, tokenId * rowBytes, hidden);
+    this.device.queue.writeBuffer(this.scratch.x, 0, embRow);
+
+    const pos = this.kvPos;
+    this.device.queue.writeBuffer(this.dynUniforms.ropeQ, 0, this._encodeRopeParams(heads, headDim, pos, ropeFreqBase));
+    this.device.queue.writeBuffer(this.dynUniforms.ropeK, 0, this._encodeRopeParams(kvHeads, headDim, pos, ropeFreqBase));
+    this.device.queue.writeBuffer(this.dynUniforms.kvAppend, 0, this._encodeU32(this.kvDimHalf, pos, maxSeq, 0));
+    this.device.queue.writeBuffer(this.dynUniforms.sdpa, 0, this._encodeU32(heads, kvHeads, headDim, pos + 1));
+
+    const enc = this.device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    for (let l = 0; l < this.layerPlan.length; l++) {
+      this._encodeOpsIntoPass(pass, this.layerPlan[l]);
+    }
+
+    this.kvPos = pos + 1;
+    this._pushRecent(tokenId);
+
+    if (!needLogits) {
+      pass.end();
+      this.device.queue.submit([enc.finish()]);
+      return -1;
+    }
+
+    this._encodeOpsIntoPass(pass, this.outPlan);
+    return this._readSampledToken(enc, pass, samplerOpts);
+  }
+
+  /**
+   * Batched prompt prefill: submits up to PREFILL_CHUNK tokens per GPUCommandEncoder
+   * using aligned staging uniform buffers and embedding batch buffer (no overwrites
+   * before submit), running outPlan/sampling only on the final token.
+   */
   async prefill(tokenIds, samplerOpts = {}) {
+    if (!this.header || !this.device) throw new Error('Model not loaded');
     if (!Array.isArray(tokenIds) && !ArrayBuffer.isView(tokenIds)) {
       throw new TypeError('tokenIds must be an array of integers');
     }
-    if (tokenIds.length === 0) throw new Error('tokenIds must be non-empty');
-    let last = -1;
-    for (let i = 0; i < tokenIds.length; i++) {
-      last = await this._forwardOneToken(tokenIds[i] | 0, i === tokenIds.length - 1, samplerOpts);
+    const total = tokenIds.length;
+    if (total === 0) throw new Error('tokenIds must be non-empty');
+    if (total === 1) return this._forwardOneToken(tokenIds[0] | 0, true, samplerOpts);
+
+    const cfg = this.header.config;
+    const { hidden, heads, kvHeads, headDim, vocab, ropeFreqBase } = cfg;
+    const maxSeq = cfg.runtimeMaxSeq;
+    if (this.kvPos + total > maxSeq) {
+      throw new Error(`KV cache full (${this.kvPos + total} > ${maxSeq})`);
     }
-    return last;
+
+    const rowBytes = ggmlRowBytes(this.embMeta.ggmlType, hidden);
+    const hiddenBytes = hidden * 4;
+    const align = this.uniAlign;
+    const batch = this.prefillBatch;
+
+    for (let baseIdx = 0; baseIdx < total; baseIdx += PREFILL_CHUNK) {
+      const chunkLen = Math.min(PREFILL_CHUNK, total - baseIdx);
+      const isFinalChunk = (baseIdx + chunkLen) === total;
+
+      // Pack embeddings + per-token uniforms at non-overlapping aligned offsets.
+      const xCpu = new Float32Array(chunkLen * hidden);
+      const ropeQCpu = new Uint8Array(chunkLen * align);
+      const ropeKCpu = new Uint8Array(chunkLen * align);
+      const kvCpu = new Uint8Array(chunkLen * align);
+      const sdpaCpu = new Uint8Array(chunkLen * align);
+      const dvRQ = new DataView(ropeQCpu.buffer);
+      const dvRK = new DataView(ropeKCpu.buffer);
+      const dvKv = new DataView(kvCpu.buffer);
+      const dvSdpa = new DataView(sdpaCpu.buffer);
+
+      const basePos = this.kvPos;
+      for (let k = 0; k < chunkLen; k++) {
+        const tid = tokenIds[baseIdx + k] | 0;
+        if (tid < 0 || tid >= vocab) throw new RangeError(`tokenId ${tid} out of bounds [0, ${vocab})`);
+        const embRow = dequantRowByType(this.embBytes, this.embMeta.ggmlType, tid * rowBytes, hidden);
+        xCpu.set(embRow, k * hidden);
+
+        const pos = basePos + k;
+        const uoff = k * align;
+        dvRQ.setUint32(uoff, heads >>> 0, true);
+        dvRQ.setUint32(uoff + 4, headDim >>> 0, true);
+        dvRQ.setUint32(uoff + 8, pos >>> 0, true);
+        dvRQ.setFloat32(uoff + 12, ropeFreqBase, true);
+
+        dvRK.setUint32(uoff, kvHeads >>> 0, true);
+        dvRK.setUint32(uoff + 4, headDim >>> 0, true);
+        dvRK.setUint32(uoff + 8, pos >>> 0, true);
+        dvRK.setFloat32(uoff + 12, ropeFreqBase, true);
+
+        dvKv.setUint32(uoff, this.kvDimHalf >>> 0, true);
+        dvKv.setUint32(uoff + 4, pos >>> 0, true);
+        dvKv.setUint32(uoff + 8, maxSeq >>> 0, true);
+        dvKv.setUint32(uoff + 12, 0, true);
+
+        dvSdpa.setUint32(uoff, heads >>> 0, true);
+        dvSdpa.setUint32(uoff + 4, kvHeads >>> 0, true);
+        dvSdpa.setUint32(uoff + 8, headDim >>> 0, true);
+        dvSdpa.setUint32(uoff + 12, (pos + 1) >>> 0, true);
+
+        this._pushRecent(tid);
+      }
+
+      this.device.queue.writeBuffer(batch.x, 0, xCpu);
+      this.device.queue.writeBuffer(batch.ropeQ, 0, ropeQCpu);
+      this.device.queue.writeBuffer(batch.ropeK, 0, ropeKCpu);
+      this.device.queue.writeBuffer(batch.kvAppend, 0, kvCpu);
+      this.device.queue.writeBuffer(batch.sdpa, 0, sdpaCpu);
+
+      const enc = this.device.createCommandEncoder();
+      for (let k = 0; k < chunkLen; k++) {
+        const uoff = k * align;
+        enc.copyBufferToBuffer(batch.x, k * hiddenBytes, this.scratch.x, 0, hiddenBytes);
+        enc.copyBufferToBuffer(batch.ropeQ, uoff, this.dynUniforms.ropeQ, 0, 16);
+        enc.copyBufferToBuffer(batch.ropeK, uoff, this.dynUniforms.ropeK, 0, 16);
+        enc.copyBufferToBuffer(batch.kvAppend, uoff, this.dynUniforms.kvAppend, 0, 16);
+        enc.copyBufferToBuffer(batch.sdpa, uoff, this.dynUniforms.sdpa, 0, 16);
+
+        const pass = enc.beginComputePass();
+        for (let l = 0; l < this.layerPlan.length; l++) {
+          this._encodeOpsIntoPass(pass, this.layerPlan[l]);
+        }
+
+        const isVeryLast = isFinalChunk && k === chunkLen - 1;
+        if (isVeryLast) {
+          this._encodeOpsIntoPass(pass, this.outPlan);
+          this.kvPos = basePos + chunkLen;
+          return this._readSampledToken(enc, pass, samplerOpts);
+        }
+        pass.end();
+      }
+
+      this.kvPos = basePos + chunkLen;
+      this.device.queue.submit([enc.finish()]);
+    }
+
+    return -1;
   }
 
   async step(tokenId, samplerOpts = {}) {
@@ -1807,6 +2278,7 @@ export class WebGpuLlamaEngine {
         backend: 'webgpu',
         adapterName: this.adapterName,
         initialized: Boolean(this.device),
+        kvDtype: 'f16',
         shaderCount: Object.keys(WGSL_SHADERS).length,
       };
     }
@@ -1827,17 +2299,21 @@ export class WebGpuLlamaEngine {
       kv_heads: c.kvHeads,
       maxSeq: c.runtimeMaxSeq || c.maxSeq,
       max_seq: c.runtimeMaxSeq || c.maxSeq,
+      modelMaxSeq: c.maxSeq,
+      kvDtype: 'f16',
+      kvBytes: this.kvBytes,
       kvSeqLen: this.kvPos,
       kv_seq_len: this.kvPos,
       weightBytes: this.weightBytes,
       weight_bytes: this.weightBytes,
-      total_bytes: this.weightBytes + (this.embBytes?.byteLength || 0),
+      total_bytes: this.weightBytes + (this.embBytes?.byteLength || 0) + this.kvBytes,
       quant_mode: 5,
       quantTypes: this.header.quantTypes,
       gpuBuffers: this.allBuffers.length,
       has_tokenizer: false,
       has_gguf_vocab: Boolean(this.header.vocab),
       hasKvSnapshot: false,
+      shaderCount: Object.keys(WGSL_SHADERS).length,
     };
   }
 

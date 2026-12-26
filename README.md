@@ -1,14 +1,19 @@
-# alien-candle WebAssembly Demo (v0.2 · Alien `main-cfc2924b`)
+# alien-candle WebAssembly Demo (v0.3 · Alien `main-cfc2924b`)
 
 **Live Demo:** [https://aikitllc.github.io/alien-candle-demo/](https://aikitllc.github.io/alien-candle-demo/)
 
-Zero-import WebAssembly (`wasm32-unknown-unknown`, `v128` SIMD, opt-in WebGPU WGSL) LLM inference engine compiled with **Alien `main-cfc2924b`** — running 100% client-side (`862.7 KB` raw / `310.9 KB` gzipped, `1.67 ms` cold init, `0` host imports).
+Zero-import WebAssembly (`wasm32-unknown-unknown`, `v128` SIMD, opt-in WebGPU WGSL) LLM inference engine compiled with **Alien `main-cfc2924b`** — running 100% client-side (`1,336,336 B` raw / `475,206 B` gzip L9, `1.82 ms` cold init, `0` host imports, `42` exports).
 
 ## Highlights
+- **3-Layer Constrained Decoding (0% Ghost Tools/SQL/JSON):**
+  - Phase 1: Aho-Corasick + BPE-aligned byte-level trie masks (`arXiv:2608.12574v1`).
+  - Phase 2: XGrammar-2 TagDispatch + pushdown RFC 8259 JSON Schema FSM + Cross-Grammar Cache (`arXiv:2601.04426v4`).
+  - Phase 3: `gproj` decode-time grammars & dynamic `Γ`-slots (`arXiv:2607.18357v1`) with side-by-side **Free vs 3-Layer Constrained** comparison in the Playground (`0/50` ghost in Suite 11, `0/200` in stress tests).
+- **WebGPU FP16 Packed KV Cache (Core WGSL 1.0, 18 Shaders):** `pack2x16float`/`unpack2x16float` (`0.5×` VRAM), configurable `2K–32K` `maxSeq` with zero-reupload `setMaxSeq`, batched prefill, and GPU `mask_logits_dense`/`argmax_sparse` shaders.
 - **CUDA `Q8_1 + __dp4a + uint4` Turbo (Tesla T4 vs `llama.cpp b13712`):**
   - `Qwen2.5-7B-Instruct` (7.6B, 4 shards): **`51.38 tok/s`** `Q4_0` (`248.2 GB/s`, **`1.48×`**) / **`54.53 tok/s`** `Q4_0+FWHT-1024` (`263.4 GB/s`, **`1.57×`**) vs `34.71 tok/s` `llama.cpp`.
   - `Llama-3.2-3B-Instruct`: **`103.37 tok/s`** `Q4_0` (**`1.37×`**) / **`112.53 tok/s`** `Q4_0+FWHT-1024` (**`1.49×`**) vs `75.47 tok/s` `llama.cpp`.
-- **Direct-Quant Zero-F32-Peak GGUF (`qmode=5`):** Stream real `SmolLM2-135M-Instruct-Q4_0.gguf`, `stories15M`, `stories260K`, or offline `mini_llama_q8.gguf` with OPFS cache, ChatML/Llama-3 templates, and `.acstate` KV snapshots.
-- **Measurable Vitals Scorecard (Tab 5):** Rubric A **`6.71 → 10.00/10`**, Rubric B **`L2.33 → L4.97/5`**.
+- **Direct-Quant Zero-F32-Peak GGUF (`qmode=5`):** Stream real `SmolLM2-135M-Instruct-Q4_0.gguf`, `Qwen2.5-0.5B`, `stories15M`, `stories260K`, or offline `mini_llama_q8.gguf` with OPFS cache, ChatML/Llama-3 templates, and `.acstate` KV snapshots.
+- **Formal Verification & Vitals:** **74/74 Lean 4 theorems (`0 sorry`)**, Rubric A **`10.00/10`**, Rubric B **`L4.97/5`**.
 
 This public repository contains **only** static compiled demo artifacts.

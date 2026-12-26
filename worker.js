@@ -27,6 +27,172 @@ let requestedBackend = 'auto'; // 'auto' | 'wasm' | 'webgpu'
 let ggufTok = null;
 let lastLoadedSource = null; // { kind: 'url', url, label, quantMode } | null
 let abortRequested = false;
+let requestedMaxSeq = 8192;
+let isSyntheticModel = true;
+let activeConstraintSpec = null; // string | null
+let vocabSyncedToWasm = false;
+let vocabSyncKey = '';
+
+function clampRequestedMaxSeq(val) {
+  const n = Number(val) | 0;
+  if (!Number.isFinite(n) || n <= 0) return 8192;
+  return Math.max(256, Math.min(32768, n));
+}
+
+// Fast GPT-2 ByteLevel unicode-to-byte reverse table for decoding raw GGUF vocab pieces.
+const GPT2_UNI_TO_BYTE = (() => {
+  const bs = [];
+  for (let b = 33; b <= 126; b++) bs.push(b);
+  for (let b = 161; b <= 172; b++) bs.push(b);
+  for (let b = 174; b <= 255; b++) bs.push(b);
+  const cs = [...bs];
+  let n = 0;
+  for (let b = 0; b < 256; b++) {
+    if (!bs.includes(b)) { bs.push(b); cs.push(256 + n++); }
+  }
+  const m = new Map();
+  for (let i = 0; i < bs.length; i++) m.set(String.fromCharCode(cs[i]), bs[i]);
+  return m;
+})();
+
+function ggufPieceToBytes(tok, piece, id) {
+  if (typeof piece !== 'string') return new Uint8Array(0);
+  if (tok && tok.mode === 'gpt2') {
+    if (tok.specialSet && tok.specialSet.has(piece)) return enc.encode(piece);
+    const out = new Uint8Array(piece.length);
+    for (let i = 0; i < piece.length; i++) {
+      const ch = piece[i];
+      const bv = GPT2_UNI_TO_BYTE.get(ch);
+      if (bv === undefined) return enc.encode(piece);
+      out[i] = bv;
+    }
+    return out;
+  }
+  if (piece === '<s>' || piece === '</s>') return new Uint8Array(0);
+  if (piece.length === 6 && piece.startsWith('<0x') && piece.endsWith('>')) {
+    const bv = parseInt(piece.slice(3, 5), 16);
+    if (Number.isFinite(bv)) return new Uint8Array([bv]);
+  }
+  return enc.encode(piece.replaceAll('\u2581', ' ').replaceAll('<0x0A>', '\n'));
+}
+
+// Compact LE binary vocab packer: [u32 count, (u16 byteLen, utf8Bytes...)*].
+function encodeVocabBin(tokens, tokHelper = null) {
+  const count = tokens.length;
+  const encoded = new Array(count);
+  let total = 4;
+  for (let i = 0; i < count; i++) {
+    const t = tokens[i];
+    let u;
+    if (t instanceof Uint8Array) u = t;
+    else if (tokHelper) u = ggufPieceToBytes(tokHelper, t, i);
+    else u = enc.encode(String(t ?? ''));
+    if (u.length > 65535) u = u.subarray(0, 65535);
+    encoded[i] = u;
+    total += 2 + u.length;
+  }
+  const out = new Uint8Array(total);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, count >>> 0, true);
+  let off = 4;
+  for (let i = 0; i < count; i++) {
+    const u = encoded[i];
+    dv.setUint16(off, u.length, true);
+    off += 2;
+    out.set(u, off);
+    off += u.length;
+  }
+  return out;
+}
+
+function hasConstraintExports() {
+  return Boolean(
+    e &&
+    typeof e.ac_wasm_set_vocab_bin === 'function' &&
+    typeof e.ac_wasm_constraint_set_json === 'function' &&
+    typeof e.ac_wasm_constraint_clear === 'function' &&
+    typeof e.ac_wasm_constraint_reset === 'function' &&
+    typeof e.ac_wasm_constraint_mask === 'function' &&
+    typeof e.ac_wasm_constraint_advance === 'function' &&
+    typeof e.ac_wasm_constraint_stats === 'function'
+  );
+}
+
+function syncVocabToWasm(force = false) {
+  if (!hasConstraintExports()) return { synced: false, reason: 'missing_exports' };
+  const tokens = webgpuEngine?.header?.vocab?.tokens || ggufTok?.tokens || null;
+  if (!tokens || tokens.length === 0) {
+    return { synced: false, count: 0, reason: 'use_wasm_internal' };
+  }
+  const key = `${activeBackend}:${tokens.length}:${tokens[0] || ''}:${tokens[tokens.length - 1] || ''}`;
+  if (!force && vocabSyncedToWasm && vocabSyncKey === key) {
+    return { synced: true, count: tokens.length, cached: true };
+  }
+  const bin = encodeVocabBin(tokens, ggufTok);
+  const rc = withBytes(bin, (p, n) => e.ac_wasm_set_vocab_bin(p, n));
+  if (rc < 0) throw new Error(`ac_wasm_set_vocab_bin failed (rc=${rc}) ${lastError()}`);
+  vocabSyncedToWasm = true;
+  vocabSyncKey = key;
+  return { synced: true, count: rc, bytes: bin.byteLength };
+}
+
+function readConstraintMask() {
+  if (!hasConstraintExports()) return { kind: 0 };
+  const raw = readBytes((p, cap) => e.ac_wasm_constraint_mask(p, cap), 1024);
+  if (raw.byteLength < 8) return { kind: 0 };
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const kind = dv.getUint32(0, true);
+  const count = dv.getUint32(4, true);
+  if (kind === 1) {
+    const avail = Math.min(count, (raw.byteLength - 8) >>> 2);
+    const ids = new Uint32Array(avail);
+    for (let i = 0; i < avail; i++) ids[i] = dv.getUint32(8 + i * 4, true);
+    return { kind: 1, ids };
+  }
+  if (kind === 2) {
+    const nWords = (raw.byteLength - 8) >>> 2;
+    const words = new Uint32Array(nWords);
+    for (let i = 0; i < nWords; i++) words[i] = dv.getUint32(8 + i * 4, true);
+    return { kind: 2, words, validCount: count };
+  }
+  return { kind: 0 };
+}
+
+function readConstraintStats() {
+  if (!hasConstraintExports()) return { active: false };
+  try {
+    return JSON.parse(readUtf8((p, cap) => e.ac_wasm_constraint_stats(p, cap), 256));
+  } catch {
+    return { active: false };
+  }
+}
+
+function applyConstraintSpecJson(specJson) {
+  if (!hasConstraintExports()) {
+    throw new Error('Constrained decoding exports missing from alien_candle.wasm');
+  }
+  const s = typeof specJson === 'string' ? specJson.trim() : JSON.stringify(specJson);
+  if (!s) throw new Error('Empty constraint JSON spec');
+  // Always ensure WebGPU / GGUF vocab is synced into WASM before compiling constraint session.
+  if (activeBackend === 'webgpu' || ggufTok?.tokens?.length) {
+    syncVocabToWasm(false);
+  }
+  const u8 = enc.encode(s);
+  const rc = withBytes(u8, (p, n) => e.ac_wasm_constraint_set_json(p, n));
+  if (rc < 0) throw new Error(`ac_wasm_constraint_set_json failed (rc=${rc}) ${lastError()}`);
+  activeConstraintSpec = s;
+  const stats = readConstraintStats();
+  const mask = readConstraintMask();
+  return { ok: true, stats, maskKind: mask.kind };
+}
+
+function clearConstraintSpec() {
+  activeConstraintSpec = null;
+  if (hasConstraintExports()) {
+    try { e.ac_wasm_constraint_clear(); } catch { /* ignore */ }
+  }
+  return { ok: true, stats: { active: false } };
+}
 
 function isCacheableUrl(url) {
   if (!url || typeof url !== 'string') return false;
@@ -170,11 +336,14 @@ function modelInfo() {
     return {
       ...gi,
       backend: 'webgpu',
+      isSynthetic: false,
       has_gguf_vocab: Boolean(ggufTok),
       has_tokenizer: false,
       recommended_template: ggufTok?.recommendedTemplate || detectChatTemplate(webgpuEngine.header),
       tokenizer_source: ggufTok?.source || 'fallback',
       hasKvSnapshot: false,
+      hasConstraints: hasConstraintExports(),
+      constraintActive: Boolean(activeConstraintSpec),
     };
   }
   const raw = JSON.parse(readUtf8((p, c) => e.ac_wasm_model_info(p, c), 512));
@@ -182,12 +351,15 @@ function modelInfo() {
   return {
     ...raw,
     backend: 'wasm',
+    isSynthetic: isSyntheticModel,
     recommended_template: raw.has_tokenizer ? recTpl : recTpl,
     tokenizer_source: currentTokenizerSource(raw),
     hasKvSnapshot: Boolean(
       typeof e.ac_wasm_kv_save_snapshot === 'function' &&
       typeof e.ac_wasm_kv_load_snapshot === 'function'
     ),
+    hasConstraints: hasConstraintExports(),
+    constraintActive: Boolean(activeConstraintSpec),
   };
 }
 
@@ -287,16 +459,19 @@ function chooseTargetBackend(pref) {
   return workerWebGpuReady ? 'webgpu' : 'wasm';
 }
 
-async function loadGgufBytesAsync(u8, quantMode, backendPref, onProgress) {
+async function loadGgufBytesAsync(u8, quantMode, backendPref, onProgress, maxSeqOverride = null) {
   const t0 = performance.now();
   const qm = quantMode === undefined || quantMode === null ? 5 : (quantMode | 0);
+  if (maxSeqOverride !== null && maxSeqOverride !== undefined) {
+    requestedMaxSeq = clampRequestedMaxSeq(maxSeqOverride);
+  }
   let target = chooseTargetBackend(backendPref);
   let fallbackReason = null;
 
   if (target === 'webgpu') {
     try {
       if (!webgpuEngine) {
-        webgpuEngine = new WebGpuLlamaEngine({ maxSeq: 2048 });
+        webgpuEngine = new WebGpuLlamaEngine({ maxSeq: requestedMaxSeq });
         await webgpuEngine.init();
       }
       onProgress?.(94, 'Uploading quantized tensors to WebGPU VRAM…');
@@ -304,15 +479,26 @@ async function loadGgufBytesAsync(u8, quantMode, backendPref, onProgress) {
         if (pct % 25 === 0 || pct === 100) {
           onProgress?.(90 + Math.round(pct * 0.09), `WebGPU upload ${pct}% (${name})`);
         }
-      });
+      }, { maxSeq: requestedMaxSeq });
       ggufTok = buildGgufTokenizer(webgpuEngine.header);
       activeBackend = 'webgpu';
+      isSyntheticModel = false;
+      vocabSyncedToWasm = false;
+      try {
+        if (ggufTok?.tokens?.length) syncVocabToWasm(true);
+      } catch {
+        // Defer sync error until user activates a constraint.
+      }
+      if (activeConstraintSpec) {
+        try { applyConstraintSpecJson(activeConstraintSpec); } catch { activeConstraintSpec = null; }
+      }
       const info = modelInfo();
       return {
         loadMs: Number((performance.now() - t0).toFixed(2)),
         bytes: u8.byteLength,
         quantMode: qm,
         backend: 'webgpu',
+        isSynthetic: false,
         fallbackReason: null,
         info,
         hasGgufSp: Boolean(ggufTok?.hasSp),
@@ -336,6 +522,8 @@ async function loadGgufBytesAsync(u8, quantMode, backendPref, onProgress) {
   }
 
   activeBackend = 'wasm';
+  isSyntheticModel = false;
+  vocabSyncedToWasm = false;
   onProgress?.(95, `Streaming ${(u8.byteLength / 1e6).toFixed(1)} MB into WASM (qmode=${qm})…`);
   loadGgufIntoWasmChunked(u8, qm, (done, total) => {
     const pct = 90 + Math.round((done / Math.max(1, total)) * 9);
@@ -343,12 +531,19 @@ async function loadGgufBytesAsync(u8, quantMode, backendPref, onProgress) {
   });
   const info = modelInfo();
   ggufTok = info.has_gguf_vocab ? buildGgufTokenizer(u8) : null;
+  if (ggufTok?.tokens?.length) {
+    try { syncVocabToWasm(true); } catch { /* defer */ }
+  }
+  if (activeConstraintSpec) {
+    try { applyConstraintSpecJson(activeConstraintSpec); } catch { activeConstraintSpec = null; }
+  }
   const infoFinal = modelInfo();
   return {
     loadMs: Number((performance.now() - t0).toFixed(2)),
     bytes: u8.byteLength,
     quantMode: qm,
     backend: 'wasm',
+    isSynthetic: false,
     fallbackReason,
     info: infoFinal,
     hasGgufSp: Boolean(ggufTok?.hasSp),
@@ -434,6 +629,8 @@ async function runGenerationLoop(id, {
   resetKvFlag,
   stopStrings,
   addBos,
+  emitStream = true,
+  useConstraint = Boolean(activeConstraintSpec),
 }) {
   abortRequested = false;
   const tpl = String(chatTemplate || 'raw').toLowerCase();
@@ -448,12 +645,16 @@ async function runGenerationLoop(id, {
   const ids = encRes.ids;
   const decoder = makePieceDecoder(encRes.useGgufTok);
   const useGpu = activeBackend === 'webgpu' && webgpuEngine?.header;
+  const applyMask = Boolean(useConstraint && activeConstraintSpec && hasConstraintExports());
 
   if (resetKvFlag) {
     if (useGpu) webgpuEngine.resetKv();
     else {
       const rcRst = e.ac_wasm_reset_kv();
       if (rcRst !== 0) throw new Error(`reset_kv rc=${rcRst}`);
+    }
+    if (applyMask) {
+      try { e.ac_wasm_constraint_reset(); } catch { /* ignore */ }
     }
   }
 
@@ -470,10 +671,29 @@ async function runGenerationLoop(id, {
   const mm = Math.round(minP * 1000);
   const rm = Math.round(repeatPenalty * 1000);
 
+  let totalMaskMs = 0;
+  let maskSteps = 0;
+  const fetchGpuMask = () => {
+    if (!applyMask) return null;
+    const tM0 = performance.now();
+    const mask = readConstraintMask();
+    totalMaskMs += performance.now() - tM0;
+    maskSteps++;
+    return mask.kind ? mask : null;
+  };
+  const advanceGpuMask = (tid) => {
+    if (!applyMask) return 0;
+    const tM0 = performance.now();
+    const rc = e.ac_wasm_constraint_advance(tid | 0);
+    totalMaskMs += performance.now() - tM0;
+    return rc;
+  };
+
   const tPf0 = performance.now();
   let tok;
   if (useGpu) {
-    tok = await webgpuEngine.prefill(ids, samplerOpts);
+    const allowedMask = fetchGpuMask();
+    tok = await webgpuEngine.prefill(ids, allowedMask ? { ...samplerOpts, allowedMask } : samplerOpts);
   } else {
     tok = withI32s(ids, (p, n) => e.ac_wasm_prefill(p, n, tm, topK | 0, pm, mm, rm, seed | 0));
     if (tok < 0) throw new Error(`prefill rc=${tok} ${lastError()}`);
@@ -489,7 +709,8 @@ async function runGenerationLoop(id, {
     if (abortRequested) { stoppedBy = 'abort'; break; }
     if (i > 0) {
       if (useGpu) {
-        tok = await webgpuEngine.step(tok, { ...samplerOpts, seed: -1 });
+        const allowedMask = fetchGpuMask();
+        tok = await webgpuEngine.step(tok, allowedMask ? { ...samplerOpts, seed: -1, allowedMask } : { ...samplerOpts, seed: -1 });
       } else {
         tok = e.ac_wasm_step(tok, tm, topK | 0, pm, mm, rm, -1);
         if (tok < 0) throw new Error(`step rc=${tok} ${lastError()}`);
@@ -498,6 +719,9 @@ async function runGenerationLoop(id, {
     if (stopIds.has(tok) && i >= 0) {
       stoppedBy = 'eos';
       break;
+    }
+    if (useGpu && applyMask) {
+      advanceGpuMask(tok);
     }
     genIds.push(tok);
     const piece = decoder.push(tok);
@@ -509,42 +733,48 @@ async function runGenerationLoop(id, {
     if (stopIdx >= 0) {
       const clean = accum.slice(0, stopIdx);
       stoppedBy = 'stop_string';
+      if (emitStream) {
+        postMessage({
+          id,
+          stream: true,
+          promptIds: i === 0 ? ids : undefined,
+          tok,
+          piece: '',
+          fullText: clean,
+          step: genIds.length,
+          prefillMs: Number(prefillMs.toFixed(2)),
+          decodeTokS: decTokS,
+          backend: activeBackend,
+          tokenizerSource: encRes.source,
+        });
+      }
+      accum = clean;
+      break;
+    }
+
+    if (emitStream) {
       postMessage({
         id,
         stream: true,
         promptIds: i === 0 ? ids : undefined,
         tok,
-        piece: '',
-        fullText: clean,
+        piece,
+        fullText: accum,
         step: genIds.length,
         prefillMs: Number(prefillMs.toFixed(2)),
         decodeTokS: decTokS,
         backend: activeBackend,
         tokenizerSource: encRes.source,
       });
-      accum = clean;
-      break;
     }
-
-    postMessage({
-      id,
-      stream: true,
-      promptIds: i === 0 ? ids : undefined,
-      tok,
-      piece,
-      fullText: accum,
-      step: genIds.length,
-      prefillMs: Number(prefillMs.toFixed(2)),
-      decodeTokS: decTokS,
-      backend: activeBackend,
-      tokenizerSource: encRes.source,
-    });
   }
 
   const tail = decoder.flush();
   if (tail && !stoppedBy) accum += tail;
   const totalDecMs = Math.max(0.001, performance.now() - tDec0);
   const decCount = Math.max(0, genIds.length - 1);
+  const stats = applyMask ? readConstraintStats() : null;
+  const maskUsPerTok = maskSteps > 0 ? Number(((totalMaskMs * 1000) / maskSteps).toFixed(1)) : 0;
   return {
     promptIds: ids,
     formattedPrompt,
@@ -558,6 +788,8 @@ async function runGenerationLoop(id, {
     tokS: Number(((Math.max(1, genIds.length) * 1000) / (prefillMs + totalDecMs)).toFixed(2)),
     decodeTokS: decCount > 0 ? Number(((decCount * 1000) / totalDecMs).toFixed(2)) : 0,
     tokenizerSource: encRes.source,
+    constraintStats: stats,
+    maskUsPerTok,
     info: modelInfo(),
   };
 }
@@ -634,7 +866,7 @@ function handleMessage(msg) {
       lastLoadedSource = { kind: 'url', url, label, quantMode: msg.quantMode ?? 5 };
       const loadedRes = await loadGgufBytesAsync(u8, msg.quantMode ?? 5, pref, (pct, text) => {
         postMessage({ id, progress: true, phase: 'parse', loaded: u8.byteLength, total: u8.byteLength, pct, label: text });
-      });
+      }, msg.maxSeq);
       postMessage({ id, progress: true, phase: 'done', loaded: u8.byteLength, total: u8.byteLength, pct: 100, label: `Ready: ${label} [${loadedRes.backend.toUpperCase()}]${cacheHit ? ' (OPFS cache)' : ''}` });
       postMessage({ id, ok: true, res: { dlMs: Number(dlMs.toFixed(1)), cacheHit, ...loadedRes } });
     })().catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
@@ -646,7 +878,7 @@ function handleMessage(msg) {
     lastLoadedSource = null;
     loadGgufBytesAsync(u8, msg.quantMode ?? 5, pref, (pct, label) => {
       postMessage({ id, progress: true, phase: 'parse', loaded: u8.byteLength, total: u8.byteLength, pct, label });
-    })
+    }, msg.maxSeq)
       .then((res) => postMessage({ id, ok: true, res }))
       .catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
     return;
@@ -782,6 +1014,140 @@ function handleMessage(msg) {
       .catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
     return;
   }
+  if (cmd === 'setMaxKv') {
+    requestedMaxSeq = clampRequestedMaxSeq(msg.maxSeq);
+    if (activeBackend === 'webgpu' && webgpuEngine?.header && typeof webgpuEngine.setMaxSeq === 'function') {
+      webgpuEngine.setMaxSeq(requestedMaxSeq);
+    }
+    postMessage({ id, ok: true, res: { requestedMaxSeq, info: modelInfo() } });
+    return;
+  }
+  if (cmd === 'setConstraint') {
+    try {
+      const res = applyConstraintSpecJson(msg.specJson ?? msg.spec);
+      postMessage({ id, ok: true, res });
+    } catch (err) {
+      postMessage({ id, ok: false, err: err.message || String(err) });
+    }
+    return;
+  }
+  if (cmd === 'clearConstraint') {
+    postMessage({ id, ok: true, res: clearConstraintSpec() });
+    return;
+  }
+  if (cmd === 'getConstraintStats') {
+    postMessage({ id, ok: true, res: readConstraintStats() });
+    return;
+  }
+  if (cmd === 'compareConstrained') {
+    const {
+      specJson,
+      spec,
+      promptText = '',
+      systemPrompt = '',
+      chatTemplate = 'chatml',
+      fallbackIds,
+      maxTokens = 96,
+      temp = 0.0,
+      topK = 40,
+      topP = 0.9,
+      minP = 0.0,
+      repeatPenalty = 1.05,
+      seed = 42,
+    } = msg;
+    const prevSpec = activeConstraintSpec;
+    const tpl = String(chatTemplate || ggufTok?.recommendedTemplate || 'raw').toLowerCase();
+    const formattedPrompt = (tpl === 'chatml' || tpl === 'llama3')
+      ? formatChatTurn('user', promptText, tpl, true, systemPrompt)
+      : promptText;
+    const addBos = tpl === 'llama3' ? false : undefined;
+    (async () => {
+      // 1. Free (unconstrained) baseline pass with fresh KV
+      clearConstraintSpec();
+      postMessage({ id, progress: true, phase: 'compare-free', pct: 20, label: 'Running unconstrained baseline…' });
+      const freeRes = await runGenerationLoop(id, {
+        formattedPrompt,
+        chatTemplate: tpl,
+        fallbackIds,
+        maxTokens,
+        temp,
+        topK,
+        topP,
+        minP,
+        repeatPenalty,
+        seed,
+        resetKvFlag: true,
+        addBos,
+        emitStream: false,
+        useConstraint: false,
+      });
+
+      // 2. 3-Layer Constrained pass with fresh KV and identical prompt/sampler
+      postMessage({ id, progress: true, phase: 'compare-constrained', pct: 65, label: 'Compiling & running 3-layer constrained pass…' });
+      const compileT0 = performance.now();
+      applyConstraintSpecJson(specJson ?? spec);
+      const compileMs = Number((performance.now() - compileT0).toFixed(2));
+      const conRes = await runGenerationLoop(id, {
+        formattedPrompt,
+        chatTemplate: tpl,
+        fallbackIds,
+        maxTokens,
+        temp,
+        topK,
+        topP,
+        minP,
+        repeatPenalty,
+        seed,
+        resetKvFlag: true,
+        addBos,
+        emitStream: false,
+        useConstraint: true,
+      });
+
+      // Restore previous active constraint selection cleanly
+      if (prevSpec && prevSpec !== (specJson ?? spec)) {
+        try { applyConstraintSpecJson(prevSpec); } catch { clearConstraintSpec(); }
+      } else if (!prevSpec) {
+        clearConstraintSpec();
+      }
+
+      postMessage({
+        id,
+        ok: true,
+        res: {
+          compileMs,
+          backend: activeBackend,
+          free: {
+            text: freeRes.text,
+            genIds: freeRes.genIds,
+            tokS: freeRes.decodeTokS || freeRes.tokS,
+            e2eTokS: freeRes.tokS,
+            prefillMs: freeRes.prefillMs,
+            decodeMs: freeRes.decodeMs,
+          },
+          constrained: {
+            text: conRes.text,
+            genIds: conRes.genIds,
+            tokS: conRes.decodeTokS || conRes.tokS,
+            e2eTokS: conRes.tokS,
+            prefillMs: conRes.prefillMs,
+            decodeMs: conRes.decodeMs,
+            stats: conRes.constraintStats || { active: false },
+            maskUsPerTok: conRes.maskUsPerTok || 0,
+          },
+          info: modelInfo(),
+        },
+      });
+    })().catch((err) => {
+      if (prevSpec) {
+        try { applyConstraintSpecJson(prevSpec); } catch { clearConstraintSpec(); }
+      } else {
+        clearConstraintSpec();
+      }
+      postMessage({ id, ok: false, err: err.message || String(err) });
+    });
+    return;
+  }
   if (cmd === 'cacheList') {
     opfsCache.list()
       .then((items) => postMessage({ id, ok: true, res: { supported: opfsCache.isSupported(), items } }))
@@ -803,6 +1169,8 @@ function handleMessage(msg) {
         webgpuEngine = null;
       }
       activeBackend = 'wasm';
+      isSyntheticModel = true;
+      vocabSyncedToWasm = false;
       const t0 = performance.now();
       const rc = e.ac_wasm_init_synthetic(vocab, hidden, inter, layers, heads, kvHeads, quantMode, seed);
       if (rc !== 0) throw new Error(`init_synthetic rc=${rc} ${lastError()}`);
@@ -1006,8 +1374,18 @@ function handleMessage(msg) {
         };
       });
 
-      progress(98, 'Lossless Suffix N-gram SpecDecode...');
+      progress(92, 'Lossless Suffix N-gram SpecDecode...');
       const sp = runBenchJson(8, 4);
+
+      progress(95, 'Suite 9: Trie Mask (K=500)...');
+      const trie = runBenchJson(9, 500);
+
+      progress(97, 'Suite 10: TagDispatch + JSON Schema + Cache...');
+      const tag = runBenchJson(10, 50);
+
+      progress(99, 'Suite 11: gproj Tool/SQL No-Ghost (0/50)...');
+      const gproj = runBenchJson(11, 50);
+
       progress(100, 'Done!');
       postMessage({
         id,
@@ -1020,6 +1398,9 @@ function handleMessage(msg) {
           sdpa_scaling: sdpa,
           topk_scaling: topk,
           spec_decode: { ...sp.json, total_ms: Number(sp.dtMs.toFixed(2)) },
+          trie_mask: { ...trie.json, total_ms: Number(trie.dtMs.toFixed(2)), us_per_lookup: Number(((trie.dtMs * 1000) / Math.max(1, trie.json.lookups || 1000)).toFixed(2)) },
+          tag_dispatch: { ...tag.json, total_ms: Number(tag.dtMs.toFixed(2)) },
+          gproj_noghost: { ...gproj.json, total_ms: Number(gproj.dtMs.toFixed(2)) },
         },
       });
     } else if (cmd === 'modelInfo') {

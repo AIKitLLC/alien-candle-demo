@@ -23,6 +23,128 @@ export { formatChat };
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const CHUNK_BYTES = 4 * 1024 * 1024;
+const MAX_VOCAB_BIN_BYTES = 8 * 1024 * 1024;
+const MAX_VOCAB_BIN_COUNT = 300000;
+const MAX_VOCAB_TOKEN_BYTES = 65535;
+
+/**
+ * Packs a string vocabulary array into compact little-endian binary format
+ * expected by `ac_wasm_set_vocab_bin`:
+ *   [u32 count, (u16 byteLen, utf8Bytes...)*]
+ * Tokens whose UTF-8 encoding exceeds 65535 bytes are safely skipped (written as
+ * empty 0-byte entries) so subsequent token IDs stay aligned.
+ */
+export function encodeVocabBin(tokens) {
+  if (!Array.isArray(tokens)) {
+    throw new TypeError('encodeVocabBin expects an array of strings');
+  }
+  const count = tokens.length;
+  if (count > MAX_VOCAB_BIN_COUNT) {
+    throw new RangeError(`Vocab count ${count} exceeds limit ${MAX_VOCAB_BIN_COUNT}`);
+  }
+  const encoded = new Array(count);
+  let totalBytes = 4;
+  for (let i = 0; i < count; i++) {
+    const raw = tokens[i];
+    if (raw == null || raw === '') {
+      encoded[i] = null;
+      totalBytes += 2;
+      continue;
+    }
+    const u8 = enc.encode(String(raw));
+    if (u8.byteLength > MAX_VOCAB_TOKEN_BYTES) {
+      encoded[i] = null;
+      totalBytes += 2;
+    } else {
+      encoded[i] = u8;
+      totalBytes += 2 + u8.byteLength;
+    }
+  }
+  if (totalBytes > MAX_VOCAB_BIN_BYTES) {
+    throw new RangeError(`Encoded vocab binary (${totalBytes} B) exceeds limit ${MAX_VOCAB_BIN_BYTES} B`);
+  }
+  const out = new Uint8Array(totalBytes);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, count >>> 0, true);
+  let pos = 4;
+  for (let i = 0; i < count; i++) {
+    const u8 = encoded[i];
+    if (!u8 || u8.byteLength === 0) {
+      dv.setUint16(pos, 0, true);
+      pos += 2;
+    } else {
+      dv.setUint16(pos, u8.byteLength, true);
+      pos += 2;
+      out.set(u8, pos);
+      pos += u8.byteLength;
+    }
+  }
+  return out;
+}
+
+/**
+ * Builds a gproj JSON constraint spec from high-level OpenAI/SDK options.
+ * Precedence: `constraint` > `tools` (unless `toolChoice === 'none'`) > `responseFormat`.
+ */
+export function buildConstraintSpecFromOpts({
+  tools,
+  toolChoice,
+  responseFormat,
+  constraint,
+} = {}) {
+  if (constraint !== undefined && constraint !== null) {
+    return constraint;
+  }
+
+  if (Array.isArray(tools) && tools.length > 0 && toolChoice !== 'none') {
+    let open = '<tool_call>';
+    let close = '</tool_call>';
+    let selectedTools = tools;
+
+    const forcedName = typeof toolChoice === 'string'
+      ? (toolChoice !== 'auto' && toolChoice !== 'required' ? toolChoice : null)
+      : (toolChoice && typeof toolChoice === 'object' && toolChoice.type === 'function'
+          ? toolChoice.function?.name || null
+          : null);
+
+    if (toolChoice === 'required') {
+      open = '';
+      close = '';
+    } else if (forcedName) {
+      const matched = tools.filter((t) => (t?.function?.name || t?.name) === forcedName);
+      if (matched.length === 0) {
+        throw new Error(`Unknown tool_choice function: "${forcedName}"`);
+      }
+      open = '';
+      close = '';
+      selectedTools = matched;
+    }
+
+    return {
+      mode: 'tool_call',
+      open,
+      close,
+      tools: selectedTools,
+    };
+  }
+
+  if (responseFormat && typeof responseFormat === 'object') {
+    if (responseFormat.type === 'json_object') {
+      return {
+        mode: 'json_schema',
+        schema: { type: 'object' },
+      };
+    }
+    if (responseFormat.type === 'json_schema' && responseFormat.json_schema?.schema) {
+      return {
+        mode: 'json_schema',
+        schema: responseFormat.json_schema.schema,
+      };
+    }
+  }
+
+  return null;
+}
 
 const isNodeLike = () =>
   typeof process !== 'undefined' && Boolean(process.versions?.node);
@@ -111,6 +233,9 @@ export class AlienCandle {
     this._cache = opfsCache;
     this._ggufVocab = null;
     this._modelLoadedOnWebGpu = false;
+    this._vocabSyncedToWasm = false;
+    this._constraintActive = false;
+    this._activeConstraintSpec = null;
     this._disposed = false;
   }
 
@@ -341,6 +466,7 @@ export class AlienCandle {
     if (rc !== 0) throw new Error(`initSynthetic failed (rc=${rc}) ${this._lastError()}`);
     this._ggufVocab = null;
     this._modelLoadedOnWebGpu = false;
+    this._vocabSyncedToWasm = false;
     return this.getInfo();
   }
 
@@ -381,6 +507,14 @@ export class AlienCandle {
         await this._webgpu.loadGguf(u8);
         this._modelLoadedOnWebGpu = true;
         this._ggufVocab = buildGgufTokenizer(this._webgpu.header);
+        this._vocabSyncedToWasm = false;
+        if (this._ggufVocab?.tokens && typeof this._e.ac_wasm_set_vocab_bin === 'function') {
+          try {
+            this.setVocab(this._ggufVocab.tokens);
+          } catch {
+            // Defer error until constraint is actually requested.
+          }
+        }
         return this.getInfo();
       } catch {
         this._modelLoadedOnWebGpu = false;
@@ -404,6 +538,7 @@ export class AlienCandle {
 
     const info = this.getInfo();
     this._ggufVocab = info.has_gguf_vocab ? buildGgufTokenizer(u8) : null;
+    this._vocabSyncedToWasm = false;
     return this.getInfo();
   }
 
@@ -413,7 +548,114 @@ export class AlienCandle {
     const vocab = this._withBytes(u8, (p, n) => this._e.ac_wasm_load_tokenizer(p, n));
     if (vocab < 0) throw new Error(`loadTokenizer failed (rc=${vocab}) ${this._lastError()}`);
     this._ggufVocab = null;
+    this._vocabSyncedToWasm = false;
     return { vocab, info: this.getInfo() };
+  }
+
+  // ---- Constrained Decoding (Trie / JSON Schema / TagDispatch / ToolCall / SQL / Vars) ----
+
+  /**
+   * Uploads a string token vocabulary into the WASM constrained-decoding engine
+   * using the compact little-endian binary format (`encodeVocabBin`).
+   */
+  setVocab(tokens) {
+    this._assertAlive();
+    if (typeof this._e.ac_wasm_set_vocab_bin !== 'function') {
+      throw new Error('ac_wasm_set_vocab_bin is not available in this WASM build');
+    }
+    const bin = tokens instanceof Uint8Array ? tokens : encodeVocabBin(tokens);
+    const rc = this._withBytes(bin, (p, n) => this._e.ac_wasm_set_vocab_bin(p, n));
+    if (rc < 0) throw new Error(`setVocab failed (rc=${rc}) ${this._lastError()}`);
+    this._vocabSyncedToWasm = true;
+    return rc;
+  }
+
+  /**
+   * Compiles and activates a constrained-decoding session from a JSON string or spec object.
+   * On WebGPU, auto-syncs `this._ggufVocab.tokens` to WASM if not already synced.
+   */
+  setConstraint(spec) {
+    this._assertAlive();
+    if (typeof this._e.ac_wasm_constraint_set_json !== 'function') {
+      throw new Error('ac_wasm_constraint_set_json is not available in this WASM build');
+    }
+    if (this._modelLoadedOnWebGpu && this._ggufVocab?.tokens && !this._vocabSyncedToWasm) {
+      this.setVocab(this._ggufVocab.tokens);
+    }
+    const json = typeof spec === 'string' ? spec : JSON.stringify(spec);
+    const bytes = enc.encode(json);
+    const rc = this._withBytes(bytes, (p, n) => this._e.ac_wasm_constraint_set_json(p, n));
+    if (rc < 0) throw new Error(`setConstraint failed (rc=${rc}) ${this._lastError()}`);
+    this._constraintActive = true;
+    this._activeConstraintSpec = json;
+    return rc;
+  }
+
+  clearConstraint() {
+    this._assertAlive();
+    if (typeof this._e.ac_wasm_constraint_clear !== 'function') return 0;
+    const rc = this._e.ac_wasm_constraint_clear();
+    if (rc < 0) throw new Error(`clearConstraint failed (rc=${rc}) ${this._lastError()}`);
+    this._constraintActive = false;
+    this._activeConstraintSpec = null;
+    return rc;
+  }
+
+  resetConstraint() {
+    this._assertAlive();
+    if (typeof this._e.ac_wasm_constraint_reset !== 'function') {
+      throw new Error('ac_wasm_constraint_reset is not available in this WASM build');
+    }
+    const rc = this._e.ac_wasm_constraint_reset();
+    if (rc < 0) throw new Error(`resetConstraint failed (rc=${rc}) ${this._lastError()}`);
+    return rc;
+  }
+
+  getConstraintStats() {
+    this._assertAlive();
+    if (typeof this._e.ac_wasm_constraint_stats !== 'function') {
+      return { active: false };
+    }
+    return JSON.parse(this._readUtf8((p, c) => this._e.ac_wasm_constraint_stats(p, c), 256));
+  }
+
+  /**
+   * Reads the current token mask from WASM:
+   *   - `{ kind: 0 }` when unconstrained
+   *   - `{ kind: 1, ids: Uint32Array }` for sparse allowed token IDs
+   *   - `{ kind: 2, words: Uint32Array, validCount: number }` for dense bitset
+   */
+  getConstraintMask() {
+    this._assertAlive();
+    if (typeof this._e.ac_wasm_constraint_mask !== 'function') {
+      return { kind: 0 };
+    }
+    const raw = this._readBytes((p, c) => this._e.ac_wasm_constraint_mask(p, c), 256);
+    if (raw.byteLength < 8) return { kind: 0 };
+    const words = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2);
+    const kind = words[0];
+    const count = words[1];
+    if (kind === 1) {
+      return { kind: 1, ids: words.slice(2, 2 + count) };
+    }
+    if (kind === 2) {
+      return { kind: 2, words: words.slice(2), validCount: count };
+    }
+    return { kind: 0 };
+  }
+
+  /**
+   * Advances the active constraint state by `tokenId`.
+   * Returns `0` (active), `1` (complete/free-text), or `-2` (no active constraint).
+   */
+  advanceConstraint(tokenId) {
+    this._assertAlive();
+    if (typeof this._e.ac_wasm_constraint_advance !== 'function') return -2;
+    const rc = this._e.ac_wasm_constraint_advance(tokenId | 0);
+    if (rc < 0 && rc !== -2) {
+      throw new Error(`advanceConstraint failed (rc=${rc}) ${this._lastError()}`);
+    }
+    return rc;
   }
 
   resetKv() {
@@ -494,45 +736,82 @@ export class AlienCandle {
 
     const useWebGpu = Boolean(this._webgpu && this._modelLoadedOnWebGpu);
     const samplerOpts = { temperature, topK, topP, minP, repeatPenalty, seed };
+    const hasTempConstraintOpts =
+      opts.constraint !== undefined ||
+      opts.tools !== undefined ||
+      opts.toolChoice !== undefined ||
+      opts.responseFormat !== undefined;
+    const tempSpec = hasTempConstraintOpts ? buildConstraintSpecFromOpts(opts) : null;
+    const prevActive = this._constraintActive;
+    const prevSpec = this._activeConstraintSpec;
+    let installedTemp = false;
+    if (tempSpec !== null) {
+      this.setConstraint(tempSpec);
+      installedTemp = true;
+    }
+
+    const useConstraintOnGpu = useWebGpu && this._constraintActive;
     const t0 = nowMs();
 
-    let tok;
-    if (useWebGpu) {
-      tok = await this._webgpu.prefill(promptIds, samplerOpts);
-    } else {
-      tok = this._withI32s(promptIds, (p, n) =>
-        this._e.ac_wasm_prefill(p, n, tm, topK | 0, pm, mm, rm, seed | 0),
-      );
-    }
-    if (tok < 0) throw new Error(`prefill failed (rc=${tok}) ${this._lastError()}`);
-
-    const tDecStart = nowMs();
-    const sd = (this._ggufVocab && (useWebGpu || !this.getInfo().has_tokenizer))
-      ? this._ggufVocab.createStreamDecoder({ skipSpecial: false })
-      : null;
-    let emitted = 0;
-    let accum = '';
-
-    for (let i = 0; i < maxTokens; i++) {
-      if (signal?.aborted) break;
-      if (i > 0) {
-        tok = useWebGpu
-          ? await this._webgpu.step(tok, { ...samplerOpts, seed: -1 })
-          : this._e.ac_wasm_step(tok, tm, topK | 0, pm, mm, rm, -1);
-        if (tok < 0) throw new Error(`step failed (rc=${tok}) ${this._lastError()}`);
+    try {
+      let tok;
+      if (useWebGpu) {
+        const allowedMask = useConstraintOnGpu ? this.getConstraintMask() : null;
+        tok = await this._webgpu.prefill(
+          promptIds,
+          allowedMask ? { ...samplerOpts, allowedMask } : samplerOpts,
+        );
+      } else {
+        tok = this._withI32s(promptIds, (p, n) =>
+          this._e.ac_wasm_prefill(p, n, tm, topK | 0, pm, mm, rm, seed | 0),
+        );
       }
-      if (stopSet.has(tok)) break;
+      if (tok < 0) throw new Error(`prefill failed (rc=${tok}) ${this._lastError()}`);
+      if (useConstraintOnGpu) this.advanceConstraint(tok);
 
-      const text = sd ? sd.push(tok) : this.decode([tok]);
-      emitted++;
-      const dtMs = Math.max(0.001, (i === 0 ? (nowMs() - t0) : (nowMs() - tDecStart)));
-      const tokPerSec = Number((((i === 0 ? 1 : emitted - 1) * 1000) / dtMs).toFixed(2));
-      accum += text;
+      const tDecStart = nowMs();
+      const sd = (this._ggufVocab && (useWebGpu || !this.getInfo().has_tokenizer))
+        ? this._ggufVocab.createStreamDecoder({ skipSpecial: false })
+        : null;
+      let emitted = 0;
+      let accum = '';
 
-      yield { tokenId: tok, text, tokPerSec };
+      for (let i = 0; i < maxTokens; i++) {
+        if (signal?.aborted) break;
+        if (i > 0) {
+          if (useWebGpu) {
+            const allowedMask = useConstraintOnGpu ? this.getConstraintMask() : null;
+            tok = await this._webgpu.step(
+              tok,
+              allowedMask ? { ...samplerOpts, seed: -1, allowedMask } : { ...samplerOpts, seed: -1 },
+            );
+          } else {
+            tok = this._e.ac_wasm_step(tok, tm, topK | 0, pm, mm, rm, -1);
+          }
+          if (tok < 0) throw new Error(`step failed (rc=${tok}) ${this._lastError()}`);
+          if (useConstraintOnGpu) this.advanceConstraint(tok);
+        }
+        if (stopSet.has(tok)) break;
 
-      if (stopStrings.length > 0 && stopStrings.some((s) => s && accum.includes(s))) {
-        break;
+        const text = sd ? sd.push(tok) : this.decode([tok]);
+        emitted++;
+        const dtMs = Math.max(0.001, (i === 0 ? (nowMs() - t0) : (nowMs() - tDecStart)));
+        const tokPerSec = Number((((i === 0 ? 1 : emitted - 1) * 1000) / dtMs).toFixed(2));
+        accum += text;
+
+        yield { tokenId: tok, text, tokPerSec };
+
+        if (stopStrings.length > 0 && stopStrings.some((s) => s && accum.includes(s))) {
+          break;
+        }
+      }
+    } finally {
+      if (installedTemp) {
+        if (prevActive && prevSpec !== null) {
+          this.setConstraint(prevSpec);
+        } else {
+          this.clearConstraint();
+        }
       }
     }
   }
@@ -597,6 +876,9 @@ export class AlienCandle {
     }
     this._ggufVocab = null;
     this._modelLoadedOnWebGpu = false;
+    this._vocabSyncedToWasm = false;
+    this._constraintActive = false;
+    this._activeConstraintSpec = null;
     this._e = null;
     this._disposed = true;
   }

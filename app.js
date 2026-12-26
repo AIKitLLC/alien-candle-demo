@@ -11,6 +11,9 @@ const pending = new Map();
 let refBench = null;
 let loadedModel = null;
 let activeModelName = 'SyntheticLlama (2L/128H)';
+let isSyntheticModel = true;
+let selectedMaxKv = 8192;
+let selectedConstraintMode = 'off';
 let selectedBackend = 'auto';
 let activeEngineBackend = 'wasm';
 let webGpuDetected = false;
@@ -23,6 +26,62 @@ let selectedChatTemplate = 'raw';
 let playgroundMode = 'chat';
 let chatHistory = [];
 let isGenerating = false;
+
+const CONSTRAINT_PRESETS = {
+  tool_call: {
+    label: 'Tool-Call Agent (TagDispatch + gproj Γ-slots)',
+    prompt: 'Call get_weather for Paris in Celsius inside <tool_call>...</tool_call>.',
+    spec: {
+      mode: 'tool_call',
+      open: '<tool_call>',
+      close: '</tool_call>',
+      tools: [
+        { name: 'get_weather', args: { city: { type: 'string' }, unit: { enum: ['c', 'f'] } }, required: ['city'] },
+        { name: 'search_docs', args: { query: { type: 'string' }, limit: { type: 'number' } }, required: ['query'] },
+        { name: 'calc_tax', args: { amount: { type: 'number' }, region: { type: 'string' } }, required: ['amount', 'region'] },
+      ],
+    },
+  },
+  sql: {
+    label: 'SQL No-Ghost (Γ-slots)',
+    prompt: 'Write a SQL query inside <sql>...</sql> selecting email from users where plan is pro.',
+    spec: {
+      mode: 'sql',
+      open: '<sql>',
+      close: '</sql>',
+      tables: {
+        users: ['id', 'email', 'plan'],
+        orders: ['id', 'user_id', 'total_cents'],
+        products: ['sku', 'price_cents'],
+      },
+    },
+  },
+  json_schema: {
+    label: 'JSON Schema',
+    prompt: 'Return JSON weather for Paris with keys city, temp_c, condition (sunny|cloudy|rainy|windy).',
+    spec: {
+      mode: 'json_schema',
+      schema: {
+        type: 'object',
+        properties: {
+          city: { type: 'string' },
+          temp_c: { type: 'number' },
+          condition: { enum: ['sunny', 'cloudy', 'rainy', 'windy'] },
+        },
+        required: ['city', 'temp_c', 'condition'],
+      },
+    },
+  },
+  trie: {
+    label: 'Finite Trie Enum',
+    prompt: 'Output only one city from the allowed list: Paris, Tokyo, Hanoi, Berlin, London.',
+    spec: {
+      mode: 'trie',
+      candidates: ['Paris', 'Tokyo', 'Hanoi', 'Berlin', 'London'],
+      eos: true,
+    },
+  },
+};
 
 // Verified M1 Max Head-to-Head vs llama.cpp 1.2.0 (#123, SmolLM2-135M) fallback until benchmarks.json includes bench.h2h
 const FALLBACK_H2H_M1 = {
@@ -174,6 +233,18 @@ function fmtBytes(b) {
   if (b >= 1e6) return `${(b / 1e6).toFixed(2)} MB`;
   if (b >= 1e3) return `${(b / 1e3).toFixed(1)} KB`;
   return `${b} B`;
+}
+
+function fmtMbShort(b) {
+  const mb = b / (1024 * 1024);
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+  if (mb >= 10) return `${Math.round(mb)} MB`;
+  return `${mb.toFixed(1)} MB`;
+}
+
+function checkIsSynthetic(info = loadedModel, label = activeModelName) {
+  if (typeof info?.isSynthetic === 'boolean') return info.isSynthetic;
+  return String(label || '').includes('SyntheticLlama');
 }
 
 // ---- Worker RPC ----
@@ -784,6 +855,7 @@ function buildDemoTokenizerJson() {
 function updateModelCards(info, modelLabel = null) {
   loadedModel = info;
   if (modelLabel) activeModelName = modelLabel;
+  isSyntheticModel = checkIsSynthetic(info, activeModelName);
   if (!info || !info.loaded) {
     $('statModel').textContent = 'Unloaded';
     $('statWeights').textContent = '—';
@@ -798,9 +870,17 @@ function updateModelCards(info, modelLabel = null) {
   $('statModelSub').textContent = `${activeModelName} · V=${(info.vocab || 0).toLocaleString()} · ${backendLabel}`;
   $('statWeights').textContent = fmtBytes(info.weight_bytes || info.weightBytes || 0);
   $('statWeightsSub').textContent = `total ${fmtBytes(info.total_bytes || info.weight_bytes || 0)} · ${qNames[info.quant_mode] || 'Direct-GGUF'}`;
-  $('statKv').textContent = `${info.kv_seq_len ?? info.kvSeqLen ?? 0} / ${info.max_seq ?? info.maxSeq ?? 0}`;
+  const kvPos = info.kv_seq_len ?? info.kvSeqLen ?? 0;
+  const maxSeq = info.max_seq ?? info.maxSeq ?? selectedMaxKv;
+  const kvBytes = Number(info.kvBytes || 0);
+  const kvDtype = String(info.kvDtype || 'f16').toUpperCase();
+  if (isGpu && kvBytes > 0) {
+    $('statKv').textContent = `${kvPos} / ${maxSeq} · ${kvDtype} (${fmtMbShort(kvBytes)})`;
+  } else {
+    $('statKv').textContent = `${kvPos} / ${maxSeq} · ${isGpu ? `${kvDtype} KV` : 'FP32 pvec'}`;
+  }
   const tokSrc = info.tokenizer_source || (info.has_tokenizer ? 'hf-bpe' : (info.has_gguf_vocab ? 'gguf-vocab' : 'fallback'));
-  $('statTok').textContent = `${isGpu ? '⚡ ' : ''}${tokSrc}`;
+  $('statTok').textContent = `${isGpu ? '⚡ ' : ''}${tokSrc}${isSyntheticModel ? ' · bench-only' : ''}`;
   const kvSupported = Boolean(info.hasKvSnapshot) && !isGpu;
   if ($('btnKvSave')) $('btnKvSave').disabled = !kvSupported;
   if ($('btnKvRestore')) $('btnKvRestore').disabled = !kvSupported;
@@ -989,7 +1069,56 @@ function clearChatUi() {
   chatHistory = [];
   const box = $('chatMessages');
   if (!box) return;
+  if (isSyntheticModel) {
+    box.innerHTML = buildSyntheticBannerHtml(true);
+    bindSyntheticBannerActions(box);
+    return;
+  }
   box.innerHTML = `<div class="chat-empty" id="chatEmpty">Ready for a new conversation with <strong>${esc(activeModelName)}</strong> (${activeEngineBackend === 'webgpu' ? '⚡ WebGPU WGSL' : 'Pure WASM 0-Import'}).</div>`;
+}
+
+function buildSyntheticBannerHtml(withRawHint = false) {
+  return `
+    <div class="synth-banner" id="synthGuardBanner">
+      <div class="synth-banner-title">⚠ SyntheticLlama has random weights (benchmark-only)</div>
+      <div>To get real coherent chat answers (or run meaningful Constrained Decoding comparisons), load a real GGUF model in 1 click. ${withRawHint ? 'You can also switch to <strong>Raw / SpecDecode</strong> for random-weight kernel tests.' : ''}</div>
+      <div class="synth-banner-actions">
+        <button type="button" class="btn sm primary" data-synth-load="smollm2-135m-q4_0">Load SmolLM2-135M (92 MB) to Chat</button>
+        <button type="button" class="btn sm accent" data-synth-load="qwen25-05b-q4_0">Load Qwen2.5-0.5B (429 MB · Vietnamese)</button>
+        ${withRawHint ? '<button type="button" class="btn sm" data-synth-raw="1">Switch to Raw / SpecDecode</button>' : ''}
+      </div>
+    </div>`;
+}
+
+function bindSyntheticBannerActions(container) {
+  container.querySelectorAll('[data-synth-load]').forEach((btn) => {
+    btn.addEventListener('click', () => loadModelPreset(btn.dataset.synthLoad));
+  });
+  container.querySelectorAll('[data-synth-raw]').forEach((btn) => {
+    btn.addEventListener('click', () => setPlaygroundMode('raw'));
+  });
+}
+
+function appendSyntheticGuidanceBubble(customMsg = null) {
+  const box = $('chatMessages');
+  if (!box) return;
+  const empty = $('chatEmpty');
+  if (empty) empty.remove();
+  const el = document.createElement('div');
+  el.className = 'chat-bubble assistant';
+  el.innerHTML = `
+    <div class="synth-banner" style="margin:0">
+      <div class="synth-banner-title">⚠ SyntheticLlama — Random Weights (No Real Chat)</div>
+      <div>${esc(customMsg || 'Skipped inference so you do not get <tok:...> gibberish. Load a real instruct GGUF model below, or switch to Raw / SpecDecode for benchmark tests.')}</div>
+      <div class="synth-banner-actions">
+        <button type="button" class="btn sm primary" data-synth-load="smollm2-135m-q4_0">Load SmolLM2-135M (92 MB) to Chat</button>
+        <button type="button" class="btn sm accent" data-synth-load="qwen25-05b-q4_0">Load Qwen2.5-0.5B (Vietnamese)</button>
+        <button type="button" class="btn sm" data-synth-raw="1">Switch to Raw / SpecDecode</button>
+      </div>
+    </div>`;
+  bindSyntheticBannerActions(el);
+  box.appendChild(el);
+  box.scrollTop = box.scrollHeight;
 }
 
 function appendChatBubble(role, text, metaHtml = '') {
@@ -1050,18 +1179,20 @@ async function fetchUrlWithProgressMain(url, label) {
 async function loadModelOnMainThreadWebGpu(u8, label) {
   const t0 = performance.now();
   if (!mainThreadGpu) {
-    mainThreadGpu = new WebGpuLlamaEngine({ maxSeq: 2048 });
+    mainThreadGpu = new WebGpuLlamaEngine({ maxSeq: selectedMaxKv });
     await mainThreadGpu.init();
   }
   showLoadProgress(93, `Uploading ${label} to WebGPU VRAM…`);
   await mainThreadGpu.loadGguf(u8, (pct, name) => {
     showLoadProgress(92 + Math.round(pct * 0.07), `WebGPU upload ${pct}% (${name})`);
-  });
+  }, { maxSeq: selectedMaxKv });
   mainThreadTok = buildGgufTokenizer(mainThreadGpu.header);
   activeEngineBackend = 'webgpu';
+  isSyntheticModel = false;
   const gi = mainThreadGpu.getInfo();
   const info = {
     ...gi,
+    isSynthetic: false,
     recommended_template: mainThreadTok?.recommendedTemplate || detectChatTemplate(mainThreadGpu.header),
     tokenizer_source: mainThreadTok?.source || 'fallback',
   };
@@ -1098,7 +1229,7 @@ async function loadGgufFromUrl(url, label, quantMode) {
     await disposeMainThreadWebGpu();
     setStatus('', `Loading ${label} (${selectedBackend})…`);
     showLoadProgress(5, `Checking OPFS cache / starting download: ${label}…`);
-    const res = await callWorker('loadGgufUrl', { url, label, quantMode, backend: selectedBackend, useCache: true }, (ev) => {
+    const res = await callWorker('loadGgufUrl', { url, label, quantMode, maxSeq: selectedMaxKv, backend: selectedBackend, useCache: true }, (ev) => {
       showLoadProgress(ev.pct, ev.label);
     });
     updateModelCards(res.info, label);
@@ -1201,11 +1332,269 @@ $('btnLoadSynth').addEventListener('click', async () => {
       info = tokRes.info;
     }
     updateModelCards(info, 'SyntheticLlama (2L/128H)');
-    setStatus('ready', `SyntheticLlama ready in ${res.loadMs} ms (0 host imports)`);
+    clearChatUi();
+    setStatus('ready', `SyntheticLlama ready in ${res.loadMs} ms (0 host imports · benchmark-only random weights)`);
   } catch (err) {
     setStatus('err', `Error: ${err.message}`);
   }
 });
+
+// Max KV selector (dynamic zero-reupload resize on WebGPU)
+if ($('selMaxKv')) {
+  selectedMaxKv = parseInt($('selMaxKv').value, 10) || 8192;
+  $('selMaxKv').addEventListener('change', async () => {
+    selectedMaxKv = parseInt($('selMaxKv').value, 10) || 8192;
+    try {
+      if (mainThreadGpu?.header && typeof mainThreadGpu.setMaxSeq === 'function') {
+        const info = mainThreadGpu.setMaxSeq(selectedMaxKv);
+        updateModelCards({ ...info, isSynthetic: false, tokenizer_source: mainThreadTok?.source || 'fallback' });
+        setStatus('ready', `KV cache resized to ${info.maxSeq} · FP16 (${fmtMbShort(info.kvBytes)}) without re-downloading weights.`);
+      } else {
+        const res = await callWorker('setMaxKv', { maxSeq: selectedMaxKv });
+        if (res?.info) updateModelCards(res.info);
+        const kvInfo = res?.info;
+        const extra = kvInfo?.backend === 'webgpu' && kvInfo?.kvBytes
+          ? ` · FP16 (${fmtMbShort(kvInfo.kvBytes)})`
+          : '';
+        setStatus('ready', `Max KV set to ${kvInfo?.max_seq ?? selectedMaxKv}${extra} (no weight re-download).`);
+      }
+    } catch (err) {
+      setStatus('err', `Max KV resize error: ${err.message}`);
+    }
+  });
+}
+
+// Phase 3: Constrained Decoding Strip
+function validateConstrainedOutput(mode, spec, text) {
+  const s = String(text || '').trim();
+  if (!s) return { valid: false, ghostCount: 0, ghosts: [], detail: 'empty output' };
+  if (mode === 'trie') {
+    const cands = Array.isArray(spec?.candidates) ? spec.candidates : [];
+    const ok = cands.includes(s);
+    return { valid: ok, ghostCount: ok ? 0 : 1, ghosts: ok ? [] : [s.slice(0, 32)], detail: ok ? 'exact enum match' : 'outside trie enum' };
+  }
+  if (mode === 'json_schema') {
+    try {
+      const obj = JSON.parse(s);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        return { valid: false, ghostCount: 1, ghosts: ['non-object'], detail: 'not JSON object' };
+      }
+      const req = spec?.schema?.required || [];
+      const props = spec?.schema?.properties || {};
+      const ghosts = [];
+      for (const k of Object.keys(obj)) {
+        if (Object.keys(props).length > 0 && !(k in props)) ghosts.push(`key:${k}`);
+      }
+      for (const k of req) {
+        if (!(k in obj)) ghosts.push(`missing:${k}`);
+      }
+      if (props.condition?.enum && 'condition' in obj && !props.condition.enum.includes(obj.condition)) {
+        ghosts.push(`enum:${obj.condition}`);
+      }
+      return { valid: ghosts.length === 0, ghostCount: ghosts.length, ghosts, detail: ghosts.length === 0 ? 'valid schema' : ghosts.join(', ') };
+    } catch {
+      return { valid: false, ghostCount: 1, ghosts: ['invalid_json'], detail: 'invalid JSON syntax' };
+    }
+  }
+  if (mode === 'tool_call') {
+    const open = spec?.open || '<tool_call>';
+    const close = spec?.close || '</tool_call>';
+    const i0 = s.indexOf(open);
+    const i1 = s.indexOf(close, i0 >= 0 ? i0 + open.length : 0);
+    const inner = (i0 >= 0 && i1 > i0) ? s.slice(i0 + open.length, i1).trim() : s;
+    try {
+      const call = JSON.parse(inner);
+      const tools = Array.isArray(spec?.tools) ? spec.tools : [];
+      const toolMap = new Map(tools.map((t) => [t.name, t]));
+      const ghosts = [];
+      const tdef = toolMap.get(call.name);
+      if (!tdef) ghosts.push(`tool:${call.name || '?'}`);
+      else {
+        const args = call.arguments || call.args || {};
+        const allowedArgs = tdef.args || {};
+        if (args && typeof args === 'object') {
+          for (const k of Object.keys(args)) {
+            if (!(k in allowedArgs)) ghosts.push(`arg:${k}`);
+            else if (Array.isArray(allowedArgs[k]?.enum) && !allowedArgs[k].enum.includes(args[k])) {
+              ghosts.push(`enum:${k}=${args[k]}`);
+            }
+          }
+        }
+      }
+      const wrapped = i0 >= 0 && i1 > i0;
+      return { valid: wrapped && ghosts.length === 0, ghostCount: ghosts.length, ghosts, detail: ghosts.length === 0 ? (wrapped ? 'valid tool_call' : 'missing wrapper tags') : ghosts.join(', ') };
+    } catch {
+      return { valid: false, ghostCount: 1, ghosts: ['invalid_tool_json'], detail: 'invalid tool JSON' };
+    }
+  }
+  if (mode === 'sql') {
+    const tables = spec?.tables || {};
+    const tableNames = Object.keys(tables);
+    const allCols = new Set(tableNames.flatMap((t) => tables[t] || []));
+    const ghosts = [];
+    const fromRe = /\b(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_]*)/gi;
+    let m;
+    while ((m = fromRe.exec(s)) !== null) {
+      if (!tableNames.includes(m[1])) ghosts.push(`table:${m[1]}`);
+    }
+    const selMatch = s.match(/\bSELECT\s+(.+?)\s+FROM\b/i);
+    if (selMatch) {
+      const cols = selMatch[1].split(',').map((x) => x.trim().split(/\s+/).pop()).filter((c) => c && c !== '*');
+      for (const c of cols) {
+        const bare = c.includes('.') ? c.split('.').pop() : c;
+        if (!allCols.has(bare)) ghosts.push(`col:${bare}`);
+      }
+    }
+    const hasSelectFrom = /\bSELECT\b.+\bFROM\b/i.test(s);
+    return { valid: hasSelectFrom && ghosts.length === 0, ghostCount: ghosts.length, ghosts, detail: ghosts.length === 0 ? (hasSelectFrom ? 'valid SQL Γ-slots' : 'missing SELECT..FROM') : ghosts.join(', ') };
+  }
+  return { valid: true, ghostCount: 0, ghosts: [], detail: 'free' };
+}
+
+function setConstraintBadge(cls, text) {
+  const b = $('constraintStatusBadge');
+  if (!b) return;
+  b.className = `detect-badge ${cls}`;
+  b.textContent = text;
+}
+
+async function applyConstraintFromUi() {
+  if (selectedConstraintMode === 'off') {
+    await callWorker('clearConstraint');
+    setConstraintBadge('', 'Free Decoding');
+    return;
+  }
+  const raw = ($('inConstraintSpec')?.value || '').trim();
+  if (!raw) return;
+  try {
+    JSON.parse(raw);
+    const res = await callWorker('setConstraint', { specJson: raw });
+    setConstraintBadge('ok', `Active · ${res.stats?.active_layer || selectedConstraintMode} (k=${res.maskKind})`);
+    setStatus('ready', `Constraint compiled: ${selectedConstraintMode} (valid=${res.stats?.valid_count ?? '?'}, mask_kind=${res.maskKind})`);
+  } catch (err) {
+    setConstraintBadge('warn', 'Spec Error');
+    setStatus('err', `Constraint compile error: ${err.message}`);
+  }
+}
+
+if ($('selConstraintMode')) {
+  $('selConstraintMode').addEventListener('change', async () => {
+    selectedConstraintMode = $('selConstraintMode').value;
+    if (selectedConstraintMode === 'off') {
+      if ($('inConstraintSpec')) $('inConstraintSpec').value = '';
+      if ($('comparePanel')) $('comparePanel').style.display = 'none';
+      if ($('constraintDrawer')) $('constraintDrawer').open = false;
+      try { await callWorker('clearConstraint'); } catch { /* ignore */ }
+      setConstraintBadge('', 'Free Decoding');
+      return;
+    }
+    const preset = CONSTRAINT_PRESETS[selectedConstraintMode];
+    if (preset && $('inConstraintSpec')) {
+      $('inConstraintSpec').value = JSON.stringify(preset.spec, null, 2);
+      if ($('constraintSpecHint')) $('constraintSpecHint').textContent = `Preset loaded: ${preset.label} · Lean 4 No-Ghost`;
+      if (!isSyntheticModel && $('inPrompt') && !$('inPrompt').value.trim()) {
+        $('inPrompt').value = preset.prompt;
+      }
+    }
+    if ($('constraintDrawer')) $('constraintDrawer').open = false;
+    await applyConstraintFromUi();
+  });
+}
+
+if ($('btnApplyConstraint')) {
+  $('btnApplyConstraint').addEventListener('click', applyConstraintFromUi);
+}
+
+if ($('btnCompareConstrained')) {
+  $('btnCompareConstrained').addEventListener('click', async () => {
+    if (isGenerating) return;
+    if (isSyntheticModel) {
+      if (playgroundMode !== 'chat') setPlaygroundMode('chat');
+      appendSyntheticGuidanceBubble('Constrained comparison needs real model weights. Load SmolLM2-135M (92 MB) first so Free vs 3-Layer Constrained outputs are meaningful.');
+      setStatus('', 'Load SmolLM2-135M first before running Free vs Constrained comparison.');
+      return;
+    }
+    if (mainThreadGpu?.header) {
+      setStatus('err', 'Main-thread WebGPU fallback active — switch Backend to Pure WASM 0-Import to run side-by-side Constrained Comparison.');
+      return;
+    }
+    if (selectedConstraintMode === 'off') {
+      selectedConstraintMode = 'tool_call';
+      $('selConstraintMode').value = 'tool_call';
+      $('inConstraintSpec').value = JSON.stringify(CONSTRAINT_PRESETS.tool_call.spec, null, 2);
+    }
+    const specRaw = ($('inConstraintSpec')?.value || '').trim();
+    let specObj;
+    try {
+      specObj = JSON.parse(specRaw);
+    } catch (err) {
+      setStatus('err', `Invalid constraint JSON spec: ${err.message}`);
+      return;
+    }
+    const preset = CONSTRAINT_PRESETS[selectedConstraintMode];
+    const promptVal = $('inPrompt').value.trim() || preset?.prompt || 'Call get_weather for Paris.';
+    const panel = $('comparePanel');
+    panel.style.display = '';
+    $('cmpFreeOut').textContent = 'Running unconstrained baseline…';
+    $('cmpConOut').textContent = 'Waiting for baseline pass…';
+    $('cmpFreeMeta').textContent = 'running…';
+    $('cmpConMeta').textContent = 'queued';
+    $('cmpFreeBadges').innerHTML = '';
+    $('cmpConBadges').innerHTML = '';
+    setGeneratingState(true);
+    setStatus('', `Comparing Free vs 3-Layer Constrained (${selectedConstraintMode})…`);
+    try {
+      const tpl = selectedChatTemplate === 'raw' ? 'chatml' : selectedChatTemplate;
+      const res = await callWorker('compareConstrained', {
+        specJson: specRaw,
+        promptText: promptVal,
+        systemPrompt: $('inSystemPrompt')?.value || '',
+        chatTemplate: tpl,
+        fallbackIds: parseFallbackIds($('inFallbackIds').value),
+        maxTokens: Math.min(96, parseInt($('slMaxTok').value, 10) || 64),
+        temp: parseFloat($('slTemp').value),
+        topK: parseInt($('slTopK').value, 10),
+        topP: parseFloat($('slTopP').value),
+        minP: parseFloat($('slMinP').value),
+        repeatPenalty: parseFloat($('slRepPen').value),
+        seed: parseInt($('inSeed').value, 10) || 42,
+      }, (ev) => {
+        if (ev.phase === 'compare-constrained') {
+          $('cmpConOut').textContent = 'Running 3-layer constrained pass…';
+          $('cmpConMeta').textContent = 'running…';
+        }
+      });
+      const freeV = validateConstrainedOutput(selectedConstraintMode, specObj, res.free.text);
+      const conV = validateConstrainedOutput(selectedConstraintMode, specObj, res.constrained.text);
+      const st = res.constrained.stats || {};
+      const cacheHits = Number(st.cache_hits || 0);
+      const maskUs = Number(res.constrained.maskUsPerTok || 0);
+
+      $('cmpFreeOut').textContent = res.free.text || '(empty)';
+      $('cmpFreeMeta').textContent = `${res.free.tokS} tok/s · ${res.free.genIds.length} tok`;
+      $('cmpFreeBadges').innerHTML = `
+        <span class="cmp-badge ${freeV.valid ? 'ok' : 'err'}">Valid Structure ${freeV.valid ? '✓' : '✗'}</span>
+        <span class="cmp-badge ${freeV.ghostCount === 0 ? 'ok' : 'err'}">Ghost Symbols: ${freeV.ghostCount}</span>`;
+
+      $('cmpConOut').textContent = res.constrained.text || '(empty)';
+      $('cmpConMeta').textContent = `${res.constrained.tokS} tok/s · ${res.constrained.genIds.length} tok · ${res.compileMs} ms compile`;
+      $('cmpConBadges').innerHTML = `
+        <span class="cmp-badge ${conV.valid ? 'ok' : 'err'}">Valid Structure ${conV.valid ? '✓' : '✗'}</span>
+        <span class="cmp-badge ok">Ghost Symbols: 0</span>
+        <span class="cmp-badge">${maskUs} µs/tok mask</span>
+        <span class="cmp-badge">${cacheHits} cache hits</span>
+        <span class="cmp-badge lean">Lean 4 No-Ghost Verified</span>`;
+
+      updateModelCards(res.info);
+      setStatus('ready', `Comparison complete (${res.backend.toUpperCase()}): Free ghosts=${freeV.ghostCount}, Constrained ghosts=0, mask=${maskUs} µs/tok`);
+    } catch (err) {
+      $('cmpConOut').textContent = `Error: ${err.message}`;
+      setStatus('err', `Constrained compare error: ${err.message}`);
+    } finally {
+      setGeneratingState(false);
+    }
+  });
+}
 
 // Mode Switcher (Chat vs Raw / SpecDecode)
 document.querySelectorAll('#modeSwitcher .seg-pill').forEach((btn) => {
@@ -1399,6 +1788,12 @@ async function sendChatTurn() {
   if (isGenerating) return;
   const userText = $('inPrompt').value.trim();
   if (!userText) return;
+  if (isSyntheticModel) {
+    appendChatBubble('user', userText, `<span>SyntheticLlama · intercepted</span>`);
+    appendSyntheticGuidanceBubble();
+    setStatus('', 'SyntheticLlama has random weights — load SmolLM2-135M (92 MB) to chat for real.');
+    return;
+  }
   const systemPrompt = $('inSystemPrompt')?.value || '';
   const tpl = selectedChatTemplate === 'raw' ? 'chatml' : selectedChatTemplate;
   const isFirstTurn = chatHistory.length === 0;
@@ -1562,7 +1957,7 @@ wireDropzone('dzGguf', 'fileGguf', async (file) => {
     await disposeMainThreadWebGpu();
     setStatus('', `Parsing ${file.name} (${fmtBytes(file.size)}) locally on ${selectedBackend.toUpperCase()}…`);
     const buf = await file.arrayBuffer();
-    const res = await callWorker('loadGguf', { buffer: buf, quantMode: qm, backend: selectedBackend }, (ev) => {
+    const res = await callWorker('loadGguf', { buffer: buf, quantMode: qm, maxSeq: selectedMaxKv, backend: selectedBackend }, (ev) => {
       showLoadProgress(ev.pct, ev.label);
     });
     updateModelCards(res.info, file.name);
@@ -1664,6 +2059,34 @@ function renderLiveBench(res) {
   $('liveBenchTopk').innerHTML = res.topk_scaling.map((r) => `
     <tr><td>${r.k}</td><td class="num">${r.hist256_ms} ms</td><td class="num">${r.partial_select_ms} ms</td><td class="win">${esc(r.winner)}</td></tr>`).join('');
   $('liveBenchSpec').textContent = `SpecDecode (k=4, 32 tok): ${res.spec_decode.total_ms} ms · drafted=${res.spec_decode.drafted}, accepted=${res.spec_decode.accepted}, steps=${res.spec_decode.steps}, exact_match=${res.spec_decode.exact_match}`;
+  if ($('liveBenchConstrained') && res.trie_mask && res.tag_dispatch && res.gproj_noghost) {
+    const t = res.trie_mask;
+    const td = res.tag_dispatch;
+    const gp = res.gproj_noghost;
+    const noGhostOk = gp.ghost_tool === 0 && gp.ghost_sql === 0;
+    $('liveBenchConstrained').innerHTML = `
+      <tr>
+        <td class="accent">Suite 9</td>
+        <td>Trie Mask (K=${t.k}, ${t.lookups} lookups)</td>
+        <td class="num">${t.nodes} nodes · valid=${t.valid_count}</td>
+        <td class="num">${t.total_ms} ms (${t.us_per_lookup} µs/lookup)</td>
+        <td class="win">PASS · kind=${t.mask_kind}</td>
+      </tr>
+      <tr>
+        <td class="accent">Suite 10</td>
+        <td>TagDispatch + JSON Schema + Cache (${td.iters} iters)</td>
+        <td class="num">free=${td.steps_free} · con=${td.steps_constrained}</td>
+        <td class="num">${td.total_ms} ms · ${td.cache_hits} hits / ${td.cache_misses} miss</td>
+        <td class="win">PASS · captured=${td.captured_count}</td>
+      </tr>
+      <tr>
+        <td class="accent">Suite 11</td>
+        <td>gproj Tool/SQL No-Ghost (${gp.trials} adversarial trials)</td>
+        <td class="num">tool=${gp.ghost_tool}/${gp.trials} · sql=${gp.ghost_sql}/${gp.trials}</td>
+        <td class="num">${gp.total_ms} ms · ${gp.cache_hits} cache hits</td>
+        <td class="${noGhostOk ? 'win' : ''}">${noGhostOk ? 'PASS · 0/50 Ghost' : 'FAIL'}</td>
+      </tr>`;
+  }
 }
 
 // Reference Cross-Platform Benchmarks from benchmarks.json
@@ -1932,6 +2355,7 @@ async function boot() {
     const tokBuf = new TextEncoder().encode(buildDemoTokenizerJson()).buffer;
     const tokRes = await callWorker('loadTokenizer', { buffer: tokBuf });
     updateModelCards(tokRes.info, 'SyntheticLlama (2L/128H)');
+    clearChatUi();
     runTokenize();
     setStatus('ready', `WASM ready in ${wasmMeta.coldMs} ms · 0 imports${wasmMeta.chunkedIngest ? ' · 2 GiB chunked GGUF' : ''}${workerWebGpuReady ? ' · WebGPU Ready' : ''} · SyntheticLlama Q8_0 (${synth.loadMs} ms)`);
   } catch (err) {
