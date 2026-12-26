@@ -1659,3 +1659,53 @@ footer a:hover { text-decoration: underline; }
   gap: 6px;
   margin-top: 8px;
 }
+
+.download-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 16px;
+}
+.download-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.download-kicker {
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.download-card h3 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+.download-card p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+.download-card pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+.download-card .btn {
+  align-self: flex-start;
+  text-decoration: none;
+}
+@media (max-width: 760px) {
+  .download-grid { grid-template-columns: 1fr; }
+}

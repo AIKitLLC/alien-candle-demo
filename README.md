@@ -16,4 +16,16 @@ Zero-import WebAssembly (`wasm32-unknown-unknown`, `v128` SIMD, opt-in WebGPU WG
 - **Direct-Quant Zero-F32-Peak GGUF (`qmode=5`):** Stream real `SmolLM2-135M-Instruct-Q4_0.gguf`, `Qwen2.5-0.5B`, `stories15M`, `stories260K`, or offline `mini_llama_q8.gguf` with OPFS cache, ChatML/Llama-3 templates, and `.acstate` KV snapshots.
 - **Formal Verification & Vitals:** **74/74 Lean 4 theorems (`0 sorry`)**, Rubric A **`10.00/10`**, Rubric B **`L4.97/5`**.
 
-This public repository contains **only** static compiled demo artifacts.
+This public repository contains **only** static compiled demo artifacts, plus runnable platform packages under [`releases/`](./releases/).
+
+## Platform downloads
+
+| Package | Platform | Run |
+| :--- | :--- | :--- |
+| [`alien-candle-browser.tar.gz`](./releases/alien-candle-browser.tar.gz) | Browser | `python3 -m http.server 4177` |
+| [`alien-candle-node.tar.gz`](./releases/alien-candle-node.tar.gz) | Node.js 22+ | `node scripts/ac_openai_server.mjs --synthetic --port 8080` |
+| [`alien-candle-linux-x86_64.tar.gz`](./releases/alien-candle-linux-x86_64.tar.gz) | Linux x86_64 | `./alien-candle` |
+| [`alien-candle-linux-aarch64.tar.gz`](./releases/alien-candle-linux-aarch64.tar.gz) | Linux aarch64 | `./alien-candle` |
+| [`alien-candle-darwin-arm64.tar.gz`](./releases/alien-candle-darwin-arm64.tar.gz) | macOS Apple Silicon | `./alien-candle` |
+
+Verify with [`releases/SHA256SUMS`](./releases/SHA256SUMS). GitHub Releases: [v0.3.0](https://github.com/AIKitLLC/alien-candle-demo/releases/tag/v0.3.0).

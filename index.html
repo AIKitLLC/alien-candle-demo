@@ -61,6 +61,7 @@
       <button data-tab="tokenizer" role="tab">3. BPE Tokenizer Lab</button>
       <button data-tab="reference" role="tab">4. Cross-Platform Progress</button>
       <button data-tab="vitals" role="tab">5. Measurable Vitals Scorecard</button>
+      <button data-tab="downloads" role="tab">6. Platform Downloads</button>
     </nav>
 
     <!-- TAB 1: PLAYGROUND -->
@@ -530,6 +531,71 @@
           <span class="muted" id="vitalsIssuesSummary" style="font-family:var(--mono); font-size:0.75rem;">—</span>
         </h2>
         <div class="issues-list" id="vitalsIssuesList"></div>
+      </div>
+    </section>
+
+    <!-- TAB 6: DOWNLOADS -->
+    <section id="tab-downloads" class="panel">
+      <div class="card" style="margin-bottom:16px">
+        <h2>
+          <span>Runnable platform binaries</span>
+          <span class="race-pill">v0.3.0</span>
+        </h2>
+        <p class="muted" style="margin:0">Download a package for the machine you want to run. Browser and Node packages use the same committed <code>alien_candle.wasm</code> as this demo. Native CLIs are statically linked Linux / macOS executables for the SyntheticLlama smoke test. Real GGUF models run through the Node OpenAI-compatible server.</p>
+      </div>
+
+      <div class="download-grid">
+        <article class="download-card">
+          <div class="download-kicker">Browser</div>
+          <h3>WASM + WebGPU demo</h3>
+          <p>Static files for Chrome, Edge, Firefox, and Safari with WebAssembly SIMD. Serve over HTTP.</p>
+          <pre>python3 -m http.server 4177 --bind 127.0.0.1</pre>
+          <a class="btn primary" href="./releases/alien-candle-browser.tar.gz" download>Download browser package</a>
+        </article>
+
+        <article class="download-card">
+          <div class="download-kicker">Node.js 22+</div>
+          <h3>OpenAI-compatible server</h3>
+          <p>Runs on Linux, macOS, and Windows. Loads the bundled <code>mini_llama_q8.gguf</code> or a synthetic model.</p>
+          <pre>node scripts/ac_openai_server.mjs --gguf web/samples/mini_llama_q8.gguf --port 8080</pre>
+          <a class="btn primary" href="./releases/alien-candle-node.tar.gz" download>Download Node package</a>
+        </article>
+
+        <article class="download-card">
+          <div class="download-kicker">Linux x86_64</div>
+          <h3>Native CLI</h3>
+          <p>Static ELF binary. Prints the SyntheticLlama F32 / Q8_0 generation demo.</p>
+          <pre>tar -xzf alien-candle-linux-x86_64.tar.gz
+./alien-candle-linux-x86_64/alien-candle</pre>
+          <a class="btn primary" href="./releases/alien-candle-linux-x86_64.tar.gz" download>Download Linux x86_64</a>
+        </article>
+
+        <article class="download-card">
+          <div class="download-kicker">Linux aarch64</div>
+          <h3>Native CLI</h3>
+          <p>Static ARM64 ELF binary for Graviton, Ampere, Raspberry Pi OS 64-bit, and similar hosts.</p>
+          <pre>tar -xzf alien-candle-linux-aarch64.tar.gz
+./alien-candle-linux-aarch64/alien-candle</pre>
+          <a class="btn primary" href="./releases/alien-candle-linux-aarch64.tar.gz" download>Download Linux aarch64</a>
+        </article>
+
+        <article class="download-card" id="darwinDownloadCard">
+          <div class="download-kicker">macOS Apple Silicon</div>
+          <h3>Native CLI</h3>
+          <p>Mach-O arm64 binary. If Gatekeeper blocks the download, clear quarantine after extracting.</p>
+          <pre>tar -xzf alien-candle-darwin-arm64.tar.gz
+xattr -d com.apple.quarantine ./alien-candle-darwin-arm64/alien-candle
+./alien-candle-darwin-arm64/alien-candle</pre>
+          <a class="btn primary" id="darwinDownloadLink" href="./releases/alien-candle-darwin-arm64.tar.gz" download>Download macOS arm64</a>
+        </article>
+
+        <article class="download-card">
+          <div class="download-kicker">Checksums</div>
+          <h3>SHA256SUMS</h3>
+          <p>Verify every archive before running it. CUDA <code>sm_75+</code> and Metal GPU engines remain source builds and need <code>nvcc</code> or Xcode.</p>
+          <pre>sha256sum -c SHA256SUMS</pre>
+          <a class="btn accent" href="./releases/SHA256SUMS" download>Download SHA256SUMS</a>
+        </article>
       </div>
     </section>
 

@@ -1,0 +1,51 @@
+name: Publish demo binaries
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check committed release archives
+        run: |
+          test -f releases/alien-candle-browser.tar.gz
+          test -f releases/alien-candle-node.tar.gz
+          test -f releases/alien-candle-linux-x86_64.tar.gz
+          test -f releases/alien-candle-linux-aarch64.tar.gz
+          test -f releases/alien-candle-darwin-arm64.tar.gz
+          test -f releases/SHA256SUMS
+          (cd releases && sha256sum -c SHA256SUMS)
+
+      - name: Smoke-test native and Node packages
+        run: |
+          mkdir -p /tmp/ac-rel
+          tar -xzf releases/alien-candle-linux-x86_64.tar.gz -C /tmp/ac-rel
+          /tmp/ac-rel/alien-candle-linux-x86_64/alien-candle
+          tar -xzf releases/alien-candle-node.tar.gz -C /tmp/ac-rel
+          node /tmp/ac-rel/alien-candle-node/scripts/ac_openai_server.mjs --synthetic --host 127.0.0.1 --port 18080 &
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18080/health; then
+              exit 0
+            fi
+            sleep 0.3
+          done
+          echo "Node server failed to become healthy"
+          exit 1
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            releases/*.tar.gz
+            releases/SHA256SUMS
+          generate_release_notes: true
+          fail_on_unmatched_files: true
