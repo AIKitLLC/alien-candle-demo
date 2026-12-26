@@ -592,11 +592,13 @@ xattr -d com.apple.quarantine ./alien-candle-darwin-arm64/alien-candle
         <article class="download-card" id="mlxDownloadCard">
           <div class="download-kicker">macOS Apple Silicon · MLX</div>
           <h3>Apple MLX runtime</h3>
-          <p>Runs real 4-bit models on Apple GPU through upstream MLX-LM. Requires macOS 15+ and Python 3.11+; <code>install</code> builds a local <code>.venv</code> from pinned requirements (network). Model weights download from Hugging Face on first use.</p>
+          <p>Runs real 4-bit models on Apple GPU through upstream MLX-LM. Import new local MLX model directories or Hugging Face repo ids with <code>models import</code>, then use the alias from the CLI or the MCP stdio server (<code>mcp</code>). Requires macOS 15+, Python 3.11+; <code>install</code> builds a local <code>.venv</code> from pinned requirements (network).</p>
           <pre>tar -xzf alien-candle-mlx-darwin-arm64.tar.gz
 cd alien-candle-mlx-darwin-arm64
 ./alien-candle-mlx install
-./alien-candle-mlx serve --port 8080</pre>
+./alien-candle-mlx models import ./my-mlx-model --name my-model
+./alien-candle-mlx generate --model my-model --prompt "Hello"
+./alien-candle-mlx mcp</pre>
           <a class="btn primary" id="mlxDownloadLink" href="./releases/alien-candle-mlx-darwin-arm64.tar.gz" download>Download macOS MLX</a>
         </article>
 

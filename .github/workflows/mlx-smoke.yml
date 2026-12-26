@@ -44,6 +44,58 @@ jobs:
             --max-tokens 24 --temp 0 | tee /tmp/mlx-generate.txt
           grep -q "==========" /tmp/mlx-generate.txt
           grep -q "Generation:" /tmp/mlx-generate.txt
+      - name: Import a new model alias + MCP tools (generate, chat, remove)
+        env:
+          ALIEN_CANDLE_MLX_HOME: ${{ runner.temp }}/alien-candle-mlx-store
+        run: |
+          cd /tmp/alien-candle-mlx-darwin-arm64
+          ./alien-candle-mlx models import mlx-community/Qwen2.5-0.5B-Instruct-4bit --name ci-qwen
+          ./alien-candle-mlx models list --json | tee /tmp/mlx-model-list.json
+          grep -q 'ci-qwen' /tmp/mlx-model-list.json
+          ./alien-candle-mlx generate --model ci-qwen \
+            --prompt "Say hi in one short sentence." --max-tokens 12 --temp 0 | tee /tmp/mlx-alias-generate.txt
+          grep -q "Generation:" /tmp/mlx-alias-generate.txt
+          python3 - <<'PY'
+          import json
+          import subprocess
+
+          requests = [
+              {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+              {"jsonrpc": "2.0", "method": "notifications/initialized"},
+              {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+              {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "chat", "arguments": {"model": "ci-qwen", "messages": [{"role": "user", "content": "Count from 1 to 3."}], "max_tokens": 12, "temperature": 0}}},
+              {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "import_model", "arguments": {"source": "mlx-community/Qwen2.5-0.5B-Instruct-4bit", "name": "ci-mcp-qwen"}}},
+              {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "remove_model", "arguments": {"name": "ci-mcp-qwen"}}},
+          ]
+          proc = subprocess.run(
+              ["./alien-candle-mlx", "mcp"],
+              input="\n".join(json.dumps(r) for r in requests) + "\n",
+              text=True,
+              capture_output=True,
+              timeout=300,
+          )
+          print(proc.stderr, end="")
+          if proc.returncode != 0:
+              raise SystemExit(f"MCP server exited {proc.returncode}")
+          responses = {}
+          for line in proc.stdout.splitlines():
+              if not line.strip():
+                  continue
+              message = json.loads(line)
+              if message.get("id") is not None:
+                  responses[message["id"]] = message
+          assert responses[1]["result"]["protocolVersion"] == "2025-06-18", responses[1]
+          names = {tool["name"] for tool in responses[2]["result"]["tools"]}
+          assert {"runtime_info", "list_models", "import_model", "generate", "chat", "remove_model"} <= names, names
+          call = responses[3]["result"]
+          assert call.get("isError") is False, call
+          payload = json.loads(call["content"][0]["text"])
+          assert payload["text"].strip(), payload
+          print("MCP chat via ci-qwen:", payload["text"], "| tok/s:", payload["generation_tps"])
+          for request_id in (4, 5):
+              assert responses[request_id]["result"].get("isError") is False, responses[request_id]
+          print("MCP import_model/remove_model OK")
+          PY
       - name: OpenAI-compatible chat (JSON and SSE)
         run: |
           cd /tmp/alien-candle-mlx-darwin-arm64
