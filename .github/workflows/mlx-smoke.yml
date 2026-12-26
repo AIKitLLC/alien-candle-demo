@@ -21,8 +21,6 @@ jobs:
   macos-mlx:
     runs-on: macos-15
     timeout-minutes: 30
-    env:
-      ALIEN_CANDLE_MLX_HOME: ${{ runner.temp }}/alien-candle-mlx-store
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -47,6 +45,8 @@ jobs:
           grep -q "==========" /tmp/mlx-generate.txt
           grep -q "Generation:" /tmp/mlx-generate.txt
       - name: Import a new model alias + MCP tools (generate, chat, remove)
+        env:
+          ALIEN_CANDLE_MLX_HOME: ${{ runner.temp }}/alien-candle-mlx-store
         run: |
           cd /tmp/alien-candle-mlx-darwin-arm64
           ./alien-candle-mlx models import mlx-community/Qwen2.5-0.5B-Instruct-4bit --name ci-qwen
