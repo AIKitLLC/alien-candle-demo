@@ -582,9 +582,34 @@ function buildHeroScenarios(bench) {
   const wSynth = bench.wasm.synthetic_llama;
   const m135 = t4[0];
   const m3b = t4[3];
+  const m7b = bench?.native?.h2h?.t4_cuda_7b;
   const h2h = resolveH2hData(bench);
-  return [
+  const scenarios = [
     buildH2hScenario(h2h, 'M1 Max vs llama.cpp'),
+    {
+      label: 'T4 · Qwen2.5-7B dp4a',
+      baselineValue: m7b?.ac_pre_dp4a_tok_s || 21.78,
+      caption: 'Qwen2.5-7B-Instruct (7.6B, 4 shards, QKV bias) on Tesla T4 — Q8_1 + __dp4a + uint4 hits 263.4 GB/s (82% GDDR6 peak).',
+      lanes: [
+        { name: 'AC Q4_0 + FWHT-1024', tag: 'AC', tagClass: 'ac', theme: 'green', value: m7b?.q4_fwht_tok_s || 54.53, sub: `${m7b?.q4_fwht_bw_gbs || 263.36} GB/s · 1.57× vs llama.cpp` },
+        { name: 'AC Q4_0 (dp4a)', tag: 'AC', tagClass: 'ac', theme: 'green', value: m7b?.decode_wall_tps || 51.38, sub: `${m7b?.eff_bw_wall_gbs || 248.15} GB/s · 2.36× vs pre-dp4a` },
+        { name: 'llama.cpp b13712 Q4_0', tag: 'CPP', tagClass: 'base', theme: 'amber', value: m7b?.llamacpp_q4_0_tok_s || 34.71, sub: `${m7b?.llamacpp_q4_0_bw_gbs || 153.61} GB/s · same T4 VM` },
+        { name: 'AC Q4_0 (pre-dp4a)', tag: 'OLD', tagClass: 'base', theme: 'slate', value: m7b?.ac_pre_dp4a_tok_s || 21.78, sub: '105.2 GB/s before __dp4a' },
+      ],
+    },
+    {
+      label: 'T4 · Llama-3.2-3B dp4a',
+      baselineValue: m3b.eager,
+      caption: 'Llama-3.2-3B (2 shards, 128k vocab) · Q8_1 + __dp4a + uint4 beats llama.cpp b13712 by 1.37–1.49×.',
+      lanes: [
+        { name: 'AC Q4_0 + FWHT-1024', tag: 'AC', tagClass: 'ac', theme: 'green', value: m3b.q4_fwht, sub: `225.6 GB/s · 1.49× vs llama.cpp` },
+        { name: 'AC Q4_0_ALL (dp4a)', tag: 'AC', tagClass: 'ac', theme: 'green', value: 110.68, sub: '1.81 GB · 200.1 GB/s · 1.47× vs llama.cpp' },
+        { name: 'AC Q4_0 (dp4a)', tag: 'AC', tagClass: 'ac', theme: 'cyan', value: m3b.q4, sub: '207.2 GB/s · 1.81× vs pre-dp4a' },
+        { name: 'llama.cpp b13712 Q4_0', tag: 'CPP', tagClass: 'base', theme: 'amber', value: 75.47, sub: '144.5 GB/s · same T4 VM' },
+        { name: 'PyTorch torch.compile', tag: 'PT', tagClass: 'pt', theme: 'slate', value: m3b.compile, sub: `StaticCache · +${m3b.compile_warmup_s}s warmup` },
+        { name: 'PyTorch Eager', tag: 'PT', tagClass: 'pt', theme: 'rose', value: m3b.eager, sub: 'KV-loop baseline' },
+      ],
+    },
     {
       label: 'T4 · SmolLM2-135M',
       baselineValue: m135.eager,
@@ -595,18 +620,6 @@ function buildHeroScenarios(bench) {
         { name: 'AC FP16', tag: 'AC', tagClass: 'ac', theme: 'cyan', value: m135.fp16, sub: `256.6 MB · ${m135.fp16_load_s}s cold load · ${m135.fp16_bw_gbs} GB/s` },
         { name: 'PyTorch torch.compile', tag: 'PT', tagClass: 'pt', theme: 'amber', value: m135.compile, sub: `StaticCache · +${m135.compile_warmup_s}s compile warmup` },
         { name: 'PyTorch Eager', tag: 'PT', tagClass: 'pt', theme: 'rose', value: m135.eager, sub: 'KV-loop baseline' },
-      ],
-    },
-    {
-      label: 'T4 · Llama-3.2-3B',
-      baselineValue: m3b.eager,
-      caption: 'Llama-3.2-3B (2 shards, 128k vocab) · 1-bit FWHT-64 hits 100.0% Gate G1 top-1 (KL=0.0000).',
-      lanes: [
-        { name: 'AC Q4_0 + FWHT-1024', tag: 'AC', tagClass: 'ac', theme: 'green', value: m3b.q4_fwht, sub: '1.91 GB · 100% Gate G1 · 138.1 GB/s' },
-        { name: 'AC Q4_0', tag: 'AC', tagClass: 'ac', theme: 'green', value: m3b.q4, sub: '1.91 GB · 0s compile warmup' },
-        { name: 'AC FP16', tag: 'AC', tagClass: 'ac', theme: 'cyan', value: m3b.fp16, sub: `6.13 GB · ${m3b.fp16_bw_gbs} GB/s GDDR6` },
-        { name: 'PyTorch torch.compile', tag: 'PT', tagClass: 'pt', theme: 'amber', value: m3b.compile, sub: `StaticCache · +${m3b.compile_warmup_s}s compile warmup` },
-        { name: 'PyTorch Eager', tag: 'PT', tagClass: 'pt', theme: 'rose', value: m3b.eager, sub: 'KV-loop baseline' },
       ],
     },
     {
