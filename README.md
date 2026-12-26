@@ -27,5 +27,23 @@ This public repository contains **only** static compiled demo artifacts, plus ru
 | [`alien-candle-linux-x86_64.tar.gz`](./releases/alien-candle-linux-x86_64.tar.gz) | Linux x86_64 | `./alien-candle` |
 | [`alien-candle-linux-aarch64.tar.gz`](./releases/alien-candle-linux-aarch64.tar.gz) | Linux aarch64 | `./alien-candle` |
 | [`alien-candle-darwin-arm64.tar.gz`](./releases/alien-candle-darwin-arm64.tar.gz) | macOS Apple Silicon | `./alien-candle` |
+| [`alien-candle-mlx-darwin-arm64.tar.gz`](./releases/alien-candle-mlx-darwin-arm64.tar.gz) | macOS 15+ Apple Silicon · Python 3.11+ | `./alien-candle-mlx install`, then `./alien-candle-mlx serve` |
 
 Verify with [`releases/SHA256SUMS`](./releases/SHA256SUMS). GitHub Releases: [v0.3.0](https://github.com/AIKitLLC/alien-candle-demo/releases/tag/v0.3.0).
+
+### Apple MLX runtime (macOS Apple Silicon)
+
+An optional runtime package that runs real 4-bit models on Apple GPU through Apple's upstream MLX-LM. It is separate from the `darwin-arm64` SyntheticLlama CLI above.
+
+```bash
+tar -xzf alien-candle-mlx-darwin-arm64.tar.gz
+cd alien-candle-mlx-darwin-arm64
+./alien-candle-mlx install      # one-time: ./.venv + pinned MLX 0.33.0 / MLX-LM 0.32.2 (network)
+./alien-candle-mlx doctor       # Python, macOS, pins, MLX Metal GPU
+./alien-candle-mlx selftest     # real mlx.core Metal matmul + softmax
+./alien-candle-mlx generate --model mlx-community/Qwen2.5-0.5B-Instruct-4bit \
+  --prompt "Explain why the sky is blue in one sentence." --max-tokens 24
+./alien-candle-mlx serve --model mlx-community/Qwen2.5-0.5B-Instruct-4bit --port 8080
+```
+
+`serve` exposes `GET /health`, `GET /v1/models`, and `POST /v1/chat/completions` (JSON and `stream:true` SSE) from upstream `mlx_lm server` on `127.0.0.1:8080`. Requirements: Apple Silicon (`arm64`), macOS 15+, Python 3.11+; model weights are fetched from Hugging Face on first use. The example model is not gated. Build source and checks live in [AIKitLLC/alien-candle](https://github.com/AIKitLLC/alien-candle) (`docs/RELEASE.md`); tracking issue [#5](https://github.com/AIKitLLC/alien-candle-demo/issues/5).

@@ -14,6 +14,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Check committed release archives
         run: |
@@ -22,6 +25,7 @@ jobs:
           test -f releases/alien-candle-linux-x86_64.tar.gz
           test -f releases/alien-candle-linux-aarch64.tar.gz
           test -f releases/alien-candle-darwin-arm64.tar.gz
+          test -f releases/alien-candle-mlx-darwin-arm64.tar.gz
           test -f releases/SHA256SUMS
           (cd releases && sha256sum -c SHA256SUMS)
 
@@ -30,6 +34,8 @@ jobs:
           mkdir -p /tmp/ac-rel
           tar -xzf releases/alien-candle-linux-x86_64.tar.gz -C /tmp/ac-rel
           /tmp/ac-rel/alien-candle-linux-x86_64/alien-candle
+          tar -xzf releases/alien-candle-mlx-darwin-arm64.tar.gz -C /tmp/ac-rel
+          /tmp/ac-rel/alien-candle-mlx-darwin-arm64/alien-candle-mlx version
           tar -xzf releases/alien-candle-node.tar.gz -C /tmp/ac-rel
           node /tmp/ac-rel/alien-candle-node/scripts/ac_openai_server.mjs --synthetic --host 127.0.0.1 --port 18080 &
           for i in $(seq 1 30); do

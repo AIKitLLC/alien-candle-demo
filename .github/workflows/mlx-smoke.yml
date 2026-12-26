@@ -1,0 +1,76 @@
+name: Verify macOS MLX package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "releases/alien-candle-mlx-darwin-arm64.tar.gz"
+      - "releases/SHA256SUMS"
+      - ".github/workflows/mlx-smoke.yml"
+  pull_request:
+    paths:
+      - "releases/alien-candle-mlx-darwin-arm64.tar.gz"
+      - "releases/SHA256SUMS"
+      - ".github/workflows/mlx-smoke.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  macos-mlx:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify SHA256SUMS
+        run: cd releases && shasum -a 256 -c SHA256SUMS
+      - name: Install pinned Apple MLX runtime from the archive
+        run: |
+          tar -xzf releases/alien-candle-mlx-darwin-arm64.tar.gz -C /tmp
+          cd /tmp/alien-candle-mlx-darwin-arm64
+          ./alien-candle-mlx install
+          ./alien-candle-mlx doctor
+          ./alien-candle-mlx selftest
+      - name: Generate with the example 4-bit MLX model
+        run: |
+          cd /tmp/alien-candle-mlx-darwin-arm64
+          ./alien-candle-mlx generate \
+            --model mlx-community/Qwen2.5-0.5B-Instruct-4bit \
+            --prompt "Explain why the sky is blue in one sentence." \
+            --max-tokens 24 --temp 0 | tee /tmp/mlx-generate.txt
+          grep -q "==========" /tmp/mlx-generate.txt
+          grep -q "Generation:" /tmp/mlx-generate.txt
+      - name: OpenAI-compatible chat (JSON and SSE)
+        run: |
+          cd /tmp/alien-candle-mlx-darwin-arm64
+          ./alien-candle-mlx serve \
+            --model mlx-community/Qwen2.5-0.5B-Instruct-4bit \
+            --host 127.0.0.1 --port 18080 > /tmp/mlx-server.log 2>&1 &
+          SERVER_PID=$!
+          for i in $(seq 1 240); do
+            if curl -sf http://127.0.0.1:18080/health > /tmp/mlx-health.json; then break; fi
+            sleep 0.5
+          done
+          cat /tmp/mlx-health.json
+          grep -q '"status": "ok"' /tmp/mlx-health.json
+          curl -sf http://127.0.0.1:18080/v1/models | tee /tmp/mlx-models.json
+          grep -q 'Qwen2.5-0.5B-Instruct-4bit' /tmp/mlx-models.json
+          curl -sf http://127.0.0.1:18080/v1/chat/completions \
+            -H 'Content-Type: application/json' \
+            -d '{"model":"mlx-community/Qwen2.5-0.5B-Instruct-4bit","messages":[{"role":"user","content":"Say hello in one short sentence."}],"max_tokens":24,"temperature":0}' \
+            | tee /tmp/mlx-chat.json
+          grep -q '"content"' /tmp/mlx-chat.json
+          curl -sfN http://127.0.0.1:18080/v1/chat/completions \
+            -H 'Content-Type: application/json' \
+            -d '{"model":"mlx-community/Qwen2.5-0.5B-Instruct-4bit","messages":[{"role":"user","content":"Count from 1 to 3."}],"max_tokens":16,"temperature":0,"stream":true}' \
+            | tee /tmp/mlx-chat-stream.txt
+          grep -q '^data: ' /tmp/mlx-chat-stream.txt
+          grep -q '\[DONE\]' /tmp/mlx-chat-stream.txt
+          kill "$SERVER_PID" || true
+      - name: Show server log on failure
+        if: failure()
+        run: tail -100 /tmp/mlx-server.log 2>/dev/null || true
