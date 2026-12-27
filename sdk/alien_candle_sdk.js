@@ -24,6 +24,29 @@ import { checkIndexFreshness, buildSymbolInjectionPayload } from '../codegraph_b
 
 export { formatChat, formatFim, isBalancedSexp };
 
+/**
+ * SGLang-style Jump-Forward constrained decoding helper.
+ * Walks consecutive single-valid-token states ({ kind: 1, ids } with ids.length === 1)
+ * without running logits sampling or top-k/top-p sorting.
+ */
+export function collectJumpForwardChain(maskFn, advanceFn, maxSteps = 32) {
+  const limit = Math.max(0, maxSteps | 0);
+  const chain = [];
+  for (let step = 0; step < limit; step++) {
+    const mask = maskFn();
+    if (!mask || mask.kind !== 1 || !mask.ids || mask.ids.length !== 1) {
+      break;
+    }
+    const nextTok = mask.ids[0] >>> 0;
+    chain.push(nextTok);
+    if (typeof advanceFn === 'function') {
+      const rc = advanceFn(nextTok);
+      if (typeof rc === 'number' && rc < 0) break;
+    }
+  }
+  return chain;
+}
+
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const CHUNK_BYTES = 4 * 1024 * 1024;
@@ -240,6 +263,9 @@ export class AlienCandle {
     this._fsm = null;
     this._fsmLoadPromise = null;
     this._prefixCache = null;
+    this._radixRouter = null;
+    this._jumpForwardSkippedTokens = 0;
+    this._jumpForwardChains = 0;
     this._ggufVocab = null;
     this._modelLoadedOnWebGpu = false;
     this._vocabSyncedToWasm = false;
@@ -710,9 +736,33 @@ export class AlienCandle {
   getConstraintStats() {
     this._assertAlive();
     if (!this._fsm || typeof this._fsm.ac_fsm_stats !== 'function') {
-      return { active: false, fsmLoaded: false };
+      return {
+        active: false,
+        fsmLoaded: false,
+        jumpForwardSkippedTokens: this._jumpForwardSkippedTokens,
+        jumpForwardChains: this._jumpForwardChains,
+      };
     }
-    return JSON.parse(this._fsmReadUtf8((p, c) => this._fsm.ac_fsm_stats(p, c), 256));
+    const base = JSON.parse(this._fsmReadUtf8((p, c) => this._fsm.ac_fsm_stats(p, c), 256));
+    return {
+      ...base,
+      jumpForwardSkippedTokens: this._jumpForwardSkippedTokens,
+      jumpForwardChains: this._jumpForwardChains,
+    };
+  }
+
+  attachRadixRouter(router) {
+    this._assertAlive();
+    this._radixRouter = router || null;
+    return this._radixRouter;
+  }
+
+  getRadixStats() {
+    this._assertAlive();
+    if (!this._radixRouter || typeof this._radixRouter.getStats !== 'function') {
+      return null;
+    }
+    return this._radixRouter.getStats();
   }
 
   getConstraintMask() {
@@ -899,13 +949,39 @@ export class AlienCandle {
       stopStrings = [],
       resetKv = true,
       signal = null,
+      jumpForward = true,
+      maxJumpForwardSteps = 32,
     } = opts;
 
     if (maxTokens <= 0) return;
-    if (resetKv) this.resetKv();
 
     const promptIds = Array.isArray(prompt) ? prompt.map((x) => x | 0) : this.encode(String(prompt ?? ''));
     if (promptIds.length === 0) promptIds.push(1);
+
+    const useWebGpu = Boolean(this._webgpu && this._modelLoadedOnWebGpu);
+    let prefillIds = promptIds;
+    let restoredFromRadix = false;
+    const useRadix = Boolean(
+      resetKv &&
+      this._radixRouter &&
+      !useWebGpu &&
+      this.supportsKvSnapshot(),
+    );
+
+    if (useRadix && promptIds.length > 1) {
+      const match = this._radixRouter.matchLongestPrefix(promptIds.slice(0, -1));
+      if (match && match.matchedLen > 0 && match.snapshotBytes) {
+        try {
+          this.loadKvSnapshot(match.snapshotBytes);
+          prefillIds = promptIds.slice(match.matchedLen);
+          restoredFromRadix = true;
+        } catch {
+          prefillIds = promptIds;
+          restoredFromRadix = false;
+        }
+      }
+    }
+    if (resetKv && !restoredFromRadix) this.resetKv();
 
     const stopSet = new Set(stopTokenIds);
     const tm = Math.round(temperature * 1000);
@@ -913,7 +989,6 @@ export class AlienCandle {
     const mm = Math.round(minP * 1000);
     const rm = Math.round(repeatPenalty * 1000);
 
-    const useWebGpu = Boolean(this._webgpu && this._modelLoadedOnWebGpu);
     const samplerOpts = { temperature, topK, topP, minP, repeatPenalty, seed };
     const hasTempConstraintOpts =
       opts.constraint !== undefined ||
@@ -931,10 +1006,11 @@ export class AlienCandle {
     }
 
     const useConstraint = Boolean(this._fsm && this._constraintActive);
+    const enableJumpForward = Boolean(useConstraint && jumpForward);
     const t0 = nowMs();
 
-    // Optional .acstate LRU prefix cache restore on WASM when prefix matches
-    const prefixKey = (this._prefixCache && !useWebGpu && this.supportsKvSnapshot())
+    // Optional .acstate LRU prefix cache restore on WASM when prefix matches (skipped if radix already restored)
+    const prefixKey = (!useRadix && this._prefixCache && !useWebGpu && this.supportsKvSnapshot())
       ? computePrefixKey(opts.modelDigest || 'ac-model', opts.tokenizerDigest || 'ac-tok', promptIds)
       : null;
     if (prefixKey) {
@@ -949,23 +1025,28 @@ export class AlienCandle {
       if (useWebGpu) {
         const allowedMask = useConstraint ? this.getConstraintMask() : null;
         tok = await this._webgpu.prefill(
-          promptIds,
+          prefillIds,
           allowedMask ? { ...samplerOpts, allowedMask } : samplerOpts,
         );
       } else if (useConstraint && typeof this._e.ac_wasm_prefill_masked === 'function') {
         const rawMask = this._fsmReadMaskRaw();
-        tok = this._withI32s(promptIds, (p, n) => this._withBytes(rawMask, (mp, mn) =>
+        tok = this._withI32s(prefillIds, (p, n) => this._withBytes(rawMask, (mp, mn) =>
           this._e.ac_wasm_prefill_masked(p, n, mp, mn, tm, topK | 0, pm, mm, rm, seed | 0),
         ));
       } else {
-        tok = this._withI32s(promptIds, (p, n) =>
+        tok = this._withI32s(prefillIds, (p, n) =>
           this._e.ac_wasm_prefill(p, n, tm, topK | 0, pm, mm, rm, seed | 0),
         );
       }
       if (tok < 0) throw new Error(`prefill failed (rc=${tok}) ${this._lastError()}`);
       if (useConstraint) this.advanceConstraint(tok);
 
-      if (prefixKey && this.supportsKvSnapshot()) {
+      if (useRadix && this.supportsKvSnapshot()) {
+        try {
+          const snap = this.saveKvSnapshot();
+          this._radixRouter.insertPrefix(promptIds, snap);
+        } catch { /* ignore */ }
+      } else if (prefixKey && this.supportsKvSnapshot()) {
         try {
           const snap = this.saveKvSnapshot();
           await this._prefixCache.put(prefixKey, snap, { seqLen: promptIds.length, prefillMs: nowMs() - t0 });
@@ -978,11 +1059,32 @@ export class AlienCandle {
         : null;
       let emitted = 0;
       let accum = '';
+      let pendingKvTokens = [];
+      let stopped = false;
 
-      for (let i = 0; i < maxTokens; i++) {
+      for (let i = 0; i < maxTokens && !stopped; ) {
         if (signal?.aborted) break;
         if (i > 0) {
-          if (useWebGpu) {
+          if (pendingKvTokens.length > 0) {
+            const batch = pendingKvTokens;
+            pendingKvTokens = [];
+            if (useWebGpu) {
+              const allowedMask = useConstraint ? this.getConstraintMask() : null;
+              tok = await this._webgpu.prefill(
+                batch,
+                allowedMask ? { ...samplerOpts, seed: -1, allowedMask } : { ...samplerOpts, seed: -1 },
+              );
+            } else if (useConstraint && typeof this._e.ac_wasm_prefill_masked === 'function') {
+              const rawMask = this._fsmReadMaskRaw();
+              tok = this._withI32s(batch, (p, n) => this._withBytes(rawMask, (mp, mn) =>
+                this._e.ac_wasm_prefill_masked(p, n, mp, mn, tm, topK | 0, pm, mm, rm, -1),
+              ));
+            } else {
+              tok = this._withI32s(batch, (p, n) =>
+                this._e.ac_wasm_prefill(p, n, tm, topK | 0, pm, mm, rm, -1),
+              );
+            }
+          } else if (useWebGpu) {
             const allowedMask = useConstraint ? this.getConstraintMask() : null;
             tok = await this._webgpu.step(
               tok,
@@ -1006,11 +1108,53 @@ export class AlienCandle {
         const dtMs = Math.max(0.001, (i === 0 ? (nowMs() - t0) : (nowMs() - tDecStart)));
         const tokPerSec = Number((((i === 0 ? 1 : emitted - 1) * 1000) / dtMs).toFixed(2));
         accum += text;
+        i++;
 
         yield { tokenId: tok, text, tokPerSec };
 
         if (stopStrings.length > 0 && stopStrings.some((s) => s && accum.includes(s))) {
           break;
+        }
+
+        if (enableJumpForward && i < maxTokens && !signal?.aborted) {
+          const maxJump = Math.min(Math.max(1, maxJumpForwardSteps | 0), maxTokens - i);
+          const chain = collectJumpForwardChain(
+            () => this.getConstraintMask(),
+            (id) => this.advanceConstraint(id),
+            maxJump,
+          );
+          if (chain.length > 0) {
+            this._jumpForwardChains++;
+            const batch = [tok];
+            let skippedHere = 0;
+            for (const forcedTok of chain) {
+              if (signal?.aborted || i >= maxTokens) {
+                stopped = true;
+                break;
+              }
+              if (stopSet.has(forcedTok)) {
+                stopped = true;
+                break;
+              }
+              const fText = sd ? sd.push(forcedTok) : this.decode([forcedTok]);
+              emitted++;
+              skippedHere++;
+              i++;
+              accum += fText;
+              const fDtMs = Math.max(0.001, nowMs() - tDecStart);
+              const fTokPerSec = Number((((emitted - 1) * 1000) / fDtMs).toFixed(2));
+              yield { tokenId: forcedTok, text: fText, tokPerSec: fTokPerSec };
+              batch.push(forcedTok);
+              if (stopStrings.length > 0 && stopStrings.some((s) => s && accum.includes(s))) {
+                stopped = true;
+                break;
+              }
+            }
+            this._jumpForwardSkippedTokens += skippedHere;
+            if (!stopped && i < maxTokens) {
+              pendingKvTokens = batch;
+            }
+          }
         }
       }
     } finally {
@@ -1083,6 +1227,7 @@ export class AlienCandle {
       try { this._e.alien_wasm_reset(); } catch { /* ignore */ }
     }
     this._ggufVocab = null;
+    this._radixRouter = null;
     this._modelLoadedOnWebGpu = false;
     this._vocabSyncedToWasm = false;
     this._constraintActive = false;

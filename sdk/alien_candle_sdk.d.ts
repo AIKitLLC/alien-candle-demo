@@ -91,6 +91,7 @@ export type ConstraintMask =
 
 export interface ConstraintStats {
   active?: boolean;
+  fsmLoaded?: boolean;
   mode?: ConstraintMode | string;
   active_layer?: string;
   steps_constrained?: number;
@@ -98,7 +99,28 @@ export interface ConstraintStats {
   ghost_blocked?: number;
   cache_hits?: number;
   cache_misses?: number;
+  jumpForwardSkippedTokens?: number;
+  jumpForwardChains?: number;
   [key: string]: unknown;
+}
+
+export interface RadixKvStats {
+  hits: number;
+  misses: number;
+  savedPromptTokens: number;
+  evictions: number;
+  entries: number;
+  bytesUsed: number;
+  maxEntries: number;
+  maxBytes: number;
+  pinnedEntries: number;
+  hitRate: number;
+}
+
+export interface RadixKvRouterLike {
+  matchLongestPrefix(tokens: Uint32Array | Int32Array | number[]): { matchedLen: number; snapshotBytes: Uint8Array | null; nodeId: number | null };
+  insertPrefix(tokens: Uint32Array | Int32Array | number[], snapshotBytes: Uint8Array | ArrayBuffer | ArrayBufferView, opts?: { pinned?: boolean }): { nodeId: number | null; inserted: boolean };
+  getStats(): RadixKvStats;
 }
 
 export interface GenerateOptions {
@@ -113,6 +135,8 @@ export interface GenerateOptions {
   stopStrings?: string[];
   resetKv?: boolean;
   signal?: AbortSignal;
+  jumpForward?: boolean;
+  maxJumpForwardSteps?: number;
   tools?: ToolDefinition[];
   toolChoice?: ToolChoice;
   responseFormat?: ResponseFormat;
@@ -172,6 +196,11 @@ export function formatChat(messages: ChatMessage[], template?: ChatTemplate): st
 export function formatFim(prefix: string, suffix?: string, template?: FimTemplate): string;
 export function isBalancedSexp(prefix: string, middle: string): { balanced: boolean; depth: number; openCount: number; hasContent: boolean; inString: boolean };
 export function encodeVocabBin(tokens: string[]): Uint8Array;
+export function collectJumpForwardChain(
+  maskFn: () => ConstraintMask | null | undefined,
+  advanceFn?: (tokenId: number) => number | void,
+  maxSteps?: number,
+): number[];
 export function buildConstraintSpecFromOpts(opts?: {
   tools?: ToolDefinition[];
   toolChoice?: ToolChoice;
@@ -199,6 +228,8 @@ export class AlienCandle {
   injectSymbols(opts: { symbols?: string[]; indexMeta?: Record<string, unknown>; liveMeta?: Record<string, unknown> }): Promise<{ staleWarning: boolean; warning: string; symbolCount: number }>;
   enablePrefixCache(cfg?: Record<string, unknown>): Record<string, unknown>;
   getPrefixCacheStats(): Record<string, unknown> | null;
+  attachRadixRouter(router: RadixKvRouterLike | null): RadixKvRouterLike | null;
+  getRadixStats(): RadixKvStats | null;
   fim(opts: FimOptions): AsyncGenerator<TokenChunk, void, unknown>;
   edit(opts: EditOptions): AsyncGenerator<TokenChunk, void, unknown>;
   getConstraintStats(): ConstraintStats;
