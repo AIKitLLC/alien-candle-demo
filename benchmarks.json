@@ -615,6 +615,111 @@
         "niah_32k_s": 105.12,
         "llamacpp_128k_bench_s": 459.8,
         "llamacpp_128k_tps": 285.0
+      },
+      "t4_wave8_1_turbo": {
+        "date_utc": "2026-12-27T17:43:12Z",
+        "device": "Tesla T4 (sm_75, 15,360 MiB)",
+        "qwen25_7b_1m_128k": {
+          "total_s": 426.66,
+          "total_tok_s": 307.2,
+          "prefill_s": 417.65,
+          "prefill_tok_s": 313.7,
+          "decode_tok_s": 7.11,
+          "vram_peak_mib": 11923.0,
+          "slope_s_per_8k": 2.19,
+          "llamacpp_b13725_s": 459.8,
+          "llamacpp_b13725_tok_s": 285.0,
+          "speedup_vs_llamacpp_x": 1.078,
+          "speedup_vs_wave7_x": 2.943
+        },
+        "qwen25_7b_1m_256k": {
+          "total_s": 1414.42,
+          "total_tok_s": 185.3,
+          "prefill_s": 1397.74,
+          "prefill_tok_s": 187.5,
+          "decode_tok_s": 3.84,
+          "vram_peak_mib": 11923.0,
+          "slope_s_per_8k": 2.18,
+          "llamacpp_b13725_s": 1912.2,
+          "llamacpp_b13725_tok_s": 137.1,
+          "speedup_vs_llamacpp_x": 1.352
+        },
+        "qwen25_7b_1m_niah": [
+          {
+            "target_len": 8192,
+            "depth": 0.1,
+            "hit": true,
+            "prefill_s": 9.43,
+            "prefill_tok_s": 868.7
+          },
+          {
+            "target_len": 32768,
+            "depth": 0.1,
+            "hit": true,
+            "prefill_s": 52.93,
+            "prefill_tok_s": 619.1
+          },
+          {
+            "target_len": 131008,
+            "depth": 0.1,
+            "hit": true,
+            "prefill_s": 415.78,
+            "prefill_tok_s": 315.1
+          }
+        ],
+        "llama31_8b": [
+          {
+            "format": "Q4_0",
+            "decode_tps": 50.54,
+            "eff_bw_gbs": 254.86,
+            "prefill_tps": 448.31,
+            "cold_load_s": 64.34
+          },
+          {
+            "format": "Q4_0+FWHT-1024",
+            "decode_tps": 53.58,
+            "eff_bw_gbs": 270.23,
+            "prefill_tps": 423.76,
+            "cold_load_s": 63.29
+          },
+          {
+            "format": "Q4_0_ALL",
+            "decode_tps": 51.76,
+            "eff_bw_gbs": 233.84,
+            "prefill_tps": 402.03,
+            "cold_load_s": 63.38
+          },
+          {
+            "format": "Q8_0",
+            "decode_tps": 29.89,
+            "eff_bw_gbs": 255.01,
+            "prefill_tps": 345.17,
+            "cold_load_s": 63.35
+          }
+        ],
+        "qwen25_14b": [
+          {
+            "format": "Q4_0",
+            "decode_tps": 27.01,
+            "eff_bw_gbs": 245.49,
+            "prefill_tps": 237.57,
+            "cold_load_s": 120.5
+          },
+          {
+            "format": "Q4_0+FWHT-1024",
+            "decode_tps": 27.82,
+            "eff_bw_gbs": 252.92,
+            "prefill_tps": 216.16,
+            "cold_load_s": 119.8
+          },
+          {
+            "format": "Q4_0_ALL",
+            "decode_tps": 26.97,
+            "eff_bw_gbs": 224.15,
+            "prefill_tps": 204.7,
+            "cold_load_s": 119.79
+          }
+        ]
       }
     }
   }

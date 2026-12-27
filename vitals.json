@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "evaluated_at": "2026-12-27T15:50:05.750Z",
+  "evaluated_at": "2026-12-27T17:43:34.148Z",
   "rubric_a": {
     "name": "Rubric A (7-Axis Engineering & Runtime Score)",
     "scale_max": 10,
@@ -1005,7 +1005,7 @@
       "wasm_pre_constrained_raw_bytes": 887769,
       "wasm_pre_constrained_gzip_bytes": 318151,
       "webgpu_wgsl_shader_count": 18,
-      "wasm_cold_init_ms": 0.157,
+      "wasm_cold_init_ms": 0.183,
       "wasm_host_imports": 0,
       "wasm_export_count": 38,
       "wasm_synth_q8_tok_s": 928.37,

@@ -247,3 +247,8 @@ make bench-metal        # CPU vs Metal GPU micro-kernel benchmark (sync & batche
 make bench-metal-llama  # Full-GPU SmolLM2-135M FP16/Q4_0/Q4_0_ALL/Fast decode benchmark
 make demo               # Run F32 + Q8_0 SyntheticLlama demo
 ```
+
+### Wave 8.1 CUDA Tesla T4 Update (2026-12-27)
+- **Surpasses `llama.cpp b13725` at BOTH 128K & 256K** on `Qwen2.5-7B-Instruct-1M` (`Q4_0_ALL`, `INT8 KV`, 0-spill PTX `mma.sync.m16n8k8` GQA-packed FA2): **128K `426.66 s` (`307.2 tok/s`) vs `459.8 s` (`285.0 tok/s`, `1.08×`)**, **256K `1,414.42 s` (`185.3 tok/s`) vs `1,912.2 s` (`137.1 tok/s`, `1.35×`, `-8.3 min`!)**, **3/3 NIAH HIT** (`8K`, `32K`, `128K` `'ORCHID-7429'`), GPU streaming loader **`4.46×` faster** (`221.4 → 49.6 s`).
+- **`Meta-Llama-3.1-8B-Instruct`:** `Q4_0+FWHT-1024` **`53.58 tok/s` (`270.23 GB/s`, `1.66×` vs `llama.cpp Q4_0`)**, `p=64` prefill **`448.31 tok/s`**.
+- **`Qwen2.5-14B-Instruct`:** `Q4_0+FWHT-1024` **`27.82 tok/s` (`1.31×` vs `llama.cpp Q4_0`)**, cold load **`384.5 → 119.8 s`**.
