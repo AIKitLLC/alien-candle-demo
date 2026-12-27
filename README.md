@@ -252,3 +252,9 @@ make demo               # Run F32 + Q8_0 SyntheticLlama demo
 - **Surpasses `llama.cpp b13725` at BOTH 128K & 256K** on `Qwen2.5-7B-Instruct-1M` (`Q4_0_ALL`, `INT8 KV`, 0-spill PTX `mma.sync.m16n8k8` GQA-packed FA2): **128K `426.66 s` (`307.2 tok/s`) vs `459.8 s` (`285.0 tok/s`, `1.08×`)**, **256K `1,414.42 s` (`185.3 tok/s`) vs `1,912.2 s` (`137.1 tok/s`, `1.35×`, `-8.3 min`!)**, **3/3 NIAH HIT** (`8K`, `32K`, `128K` `'ORCHID-7429'`), GPU streaming loader **`4.46×` faster** (`221.4 → 49.6 s`).
 - **`Meta-Llama-3.1-8B-Instruct`:** `Q4_0+FWHT-1024` **`53.58 tok/s` (`270.23 GB/s`, `1.66×` vs `llama.cpp Q4_0`)**, `p=64` prefill **`448.31 tok/s`**.
 - **`Qwen2.5-14B-Instruct`:** `Q4_0+FWHT-1024` **`27.82 tok/s` (`1.31×` vs `llama.cpp Q4_0`)**, cold load **`384.5 → 119.8 s`**.
+
+### Wave 9 WASM, Direct GGUF & 30-Axis Update (2026-12-27)
+- **WASM Rubric A = `10.00/10` (`0` open vitals):** `Q8_0` Synthetic Llama jumped to **`1,200.71 tok/s`** (`13.33 ms`, `910,739 B` raw / `333,539 B` gzip, `0` host imports). Rubric B: **`L4.97/5`**, Rubric C: **`10.00/10`**.
+- **Tesla T4 `128K` All-Time Record (`64`-split GQA):** `Qwen2.5-7B-Instruct-1M` = **`415.29 s` (`315.6 tok/s`, `9.90 tok/s` dec, `8,221.0 MiB` peak)** — beats `llama.cpp b13725` on speed (`1.11×`), throughput, AND peak VRAM (`-84 MiB`).
+- **Direct Native GGUF (`Meta-Llama-3.1-8B-Instruct`):** `Q4_0` **`1.60 s` load (`40.2×` vs BF16) / `54.05 tok/s` (`272.60 GB/s`)**; `Q8_0` **`665.74 tok/s` prefill (`1.36×` vs `llama.cpp b13731`) & `30.78 tok/s` dec (`1.47×`)**; `Q4_K_M` **`50.59 tok/s` (`1.96×`)**. *(Honest note: `bartowski` Qwen2.5-14B `Q4_0` GGUF hit an unsupported mixed tensor type error.)*
+- **30-Axis × 10-Competitor Matrix (`100` pts/axis):** **`#3` Balanced (`77.37/100`)**, **`#1` Single-GPU Long-Ctx (`86.18`)**, **`#1` Edge / Browser / Safety (`87.73`)**, **`#9` Datacenter Multi-User Serving (`60.30`, honest `D6 = 19.7/100`)**.

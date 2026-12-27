@@ -3,16 +3,16 @@
     "environment": {
       "runtime": "Node.js v24.19.0 (V8 WASM v128 SIMD)",
       "target": "wasm32-unknown-unknown",
-      "raw_bytes": 895007,
-      "gzip_bytes": 326390,
-      "cold_init_ms": 4.56,
+      "raw_bytes": 910739,
+      "gzip_bytes": 333027,
+      "cold_init_ms": 1.41,
       "host_imports": 0,
-      "measured_at": "2026-12-27T00:27:15.782Z"
+      "measured_at": "2026-12-27T18:43:01.872Z"
     },
     "fsm": {
-      "raw_bytes": 633456,
-      "gzip_bytes": 230856,
-      "cold_init_ms": 2.32,
+      "raw_bytes": 633623,
+      "gzip_bytes": 230963,
+      "cold_init_ms": 0.97,
       "host_imports": 0,
       "export_count": 30
     },
@@ -21,9 +21,9 @@
         "mode": "F32",
         "quant_mode": 0,
         "tokens": 16,
-        "total_ms": 40.74,
-        "ms_per_tok": 2.55,
-        "tok_s": 392.74,
+        "total_ms": 28.02,
+        "ms_per_tok": 1.75,
+        "tok_s": 571,
         "weight_bytes": 2228224,
         "total_bytes": 2228224,
         "compression_x": 1,
@@ -33,9 +33,9 @@
         "mode": "Q8_0",
         "quant_mode": 1,
         "tokens": 16,
-        "total_ms": 17.23,
-        "ms_per_tok": 1.08,
-        "tok_s": 928.37,
+        "total_ms": 13.33,
+        "ms_per_tok": 0.83,
+        "tok_s": 1200.71,
         "weight_bytes": 557056,
         "total_bytes": 626688,
         "compression_x": 4,
@@ -45,9 +45,9 @@
         "mode": "Q4_LUT",
         "quant_mode": 2,
         "tokens": 16,
-        "total_ms": 20.78,
-        "ms_per_tok": 1.3,
-        "tok_s": 770.05,
+        "total_ms": 16.22,
+        "ms_per_tok": 1.01,
+        "tok_s": 986.66,
         "weight_bytes": 278528,
         "total_bytes": 294912,
         "compression_x": 8,
@@ -57,9 +57,9 @@
         "mode": "Q4_LUT+FWHT64",
         "quant_mode": 3,
         "tokens": 16,
-        "total_ms": 34.65,
-        "ms_per_tok": 2.17,
-        "tok_s": 461.8,
+        "total_ms": 19.42,
+        "ms_per_tok": 1.21,
+        "tok_s": 824.06,
         "weight_bytes": 278528,
         "total_bytes": 294912,
         "compression_x": 8,
@@ -69,9 +69,9 @@
         "mode": "Ternary-1.58b",
         "quant_mode": 4,
         "tokens": 16,
-        "total_ms": 24.82,
-        "ms_per_tok": 1.55,
-        "tok_s": 644.65,
+        "total_ms": 17.43,
+        "ms_per_tok": 1.09,
+        "tok_s": 917.9,
         "weight_bytes": 139264,
         "total_bytes": 155648,
         "compression_x": 16,
@@ -86,7 +86,7 @@
         "compression_x": 1,
         "rmse": 0,
         "matmul_max_diff": 2.98e-08,
-        "roundtrip_us": 78.1
+        "roundtrip_us": 92.1
       },
       {
         "name": "F16",
@@ -95,7 +95,7 @@
         "compression_x": 2,
         "rmse": 2.023e-05,
         "matmul_max_diff": 2.98e-08,
-        "roundtrip_us": 193.4
+        "roundtrip_us": 204.7
       },
       {
         "name": "Q8_0",
@@ -104,7 +104,7 @@
         "compression_x": 3.76,
         "rmse": 0.0004742,
         "matmul_max_diff": 2.98e-08,
-        "roundtrip_us": 124.1
+        "roundtrip_us": 120.7
       },
       {
         "name": "Q6_K",
@@ -113,7 +113,7 @@
         "compression_x": 4.88,
         "rmse": 0.001726,
         "matmul_max_diff": 2.98e-08,
-        "roundtrip_us": 158.7
+        "roundtrip_us": 151.5
       },
       {
         "name": "Q4_K",
@@ -122,7 +122,7 @@
         "compression_x": 7.11,
         "rmse": 0.007337,
         "matmul_max_diff": 3.353e-08,
-        "roundtrip_us": 164.7
+        "roundtrip_us": 160.1
       },
       {
         "name": "Q4_0",
@@ -131,91 +131,91 @@
         "compression_x": 7.11,
         "rmse": 0.007733,
         "matmul_max_diff": 2.98e-08,
-        "roundtrip_us": 117.8
+        "roundtrip_us": 102.9
       }
     ],
     "pvec_kv_scaling": [
       {
         "seq_len": 64,
-        "total_ms": 0.108,
-        "us_per_tok": 1.69
+        "total_ms": 0.096,
+        "us_per_tok": 1.51
       },
       {
         "seq_len": 256,
-        "total_ms": 0.409,
-        "us_per_tok": 1.6
+        "total_ms": 0.381,
+        "us_per_tok": 1.49
       },
       {
         "seq_len": 1024,
-        "total_ms": 1.531,
-        "us_per_tok": 1.5
+        "total_ms": 1.056,
+        "us_per_tok": 1.03
       },
       {
         "seq_len": 4096,
-        "total_ms": 3.623,
-        "us_per_tok": 0.88
+        "total_ms": 3.522,
+        "us_per_tok": 0.86
       }
     ],
     "sdpa_scaling": [
       {
         "seq_len": 64,
-        "exact_ms": 0.472,
-        "window_ms": 0.214,
-        "speedup_x": 2.21
+        "exact_ms": 0.291,
+        "window_ms": 0.171,
+        "speedup_x": 1.7
       },
       {
         "seq_len": 256,
-        "exact_ms": 1.267,
-        "window_ms": 0.223,
-        "speedup_x": 5.68
+        "exact_ms": 1.187,
+        "window_ms": 0.221,
+        "speedup_x": 5.37
       },
       {
         "seq_len": 1024,
-        "exact_ms": 6.696,
-        "window_ms": 0.379,
-        "speedup_x": 17.67
+        "exact_ms": 4.879,
+        "window_ms": 0.372,
+        "speedup_x": 13.12
       },
       {
         "seq_len": 2048,
-        "exact_ms": 13.224,
-        "window_ms": 0.592,
-        "speedup_x": 22.33
+        "exact_ms": 10.014,
+        "window_ms": 0.566,
+        "speedup_x": 17.7
       }
     ],
     "topk_scaling": [
       {
         "k": 16,
-        "hist256_ms": 0.9,
+        "hist256_ms": 0.8,
         "partial_select_ms": 0.22,
         "winner": "partial-select",
-        "ratio_ps_over_hist": 0.25
+        "ratio_ps_over_hist": 0.27
       },
       {
         "k": 64,
-        "hist256_ms": 0.46,
-        "partial_select_ms": 0.24,
+        "hist256_ms": 0.44,
+        "partial_select_ms": 0.23,
         "winner": "partial-select",
-        "ratio_ps_over_hist": 0.53
+        "ratio_ps_over_hist": 0.52
       },
       {
         "k": 200,
         "hist256_ms": 0.47,
-        "partial_select_ms": 0.29,
+        "partial_select_ms": 0.28,
         "winner": "partial-select",
-        "ratio_ps_over_hist": 0.62
+        "ratio_ps_over_hist": 0.6
       },
       {
         "k": 1000,
-        "hist256_ms": 0.67,
+        "hist256_ms": 0.64,
         "partial_select_ms": 0.56,
         "winner": "partial-select",
-        "ratio_ps_over_hist": 0.84
+        "ratio_ps_over_hist": 0.87
       }
     ],
     "spec_decode": {
       "draft_k": 4,
       "tokens": 32,
-      "total_ms": 107.17,
+      "total_ms": 95.71,
       "drafted": 8,
       "accepted": 5,
       "steps": 27,
@@ -226,11 +226,11 @@
       "vocab": 49152,
       "input_bytes": 10900,
       "tokens": 2801,
-      "load_ms": 351.08,
-      "encode_ms": 2.022,
-      "encode_mb_s": 5.39,
-      "decode_ms": 0.094,
-      "decode_mtok_s": 29.82,
+      "load_ms": 97.02,
+      "encode_ms": 0.853,
+      "encode_mb_s": 12.78,
+      "decode_ms": 0.088,
+      "decode_mtok_s": 31.83,
       "roundtrip_ok": true
     },
     "constrained_decoding": {
@@ -240,7 +240,7 @@
         "valid_count": 4,
         "mask_kind": 1,
         "lookups": 1000,
-        "total_ms": 4.66
+        "total_ms": 2.52
       },
       "tag_dispatch": {
         "iters": 50,
@@ -249,7 +249,7 @@
         "cache_hits": 2,
         "cache_misses": 2,
         "captured_count": 50,
-        "total_ms": 4.39
+        "total_ms": 2.84
       },
       "gproj_noghost": {
         "trials": 50,
@@ -257,7 +257,7 @@
         "ghost_sql": 0,
         "cache_hits": 2,
         "cache_misses": 6,
-        "total_ms": 4.81
+        "total_ms": 4
       },
       "code_grammars": {
         "search_replace_ok": true,
@@ -265,13 +265,13 @@
         "alien_core_ok": true,
         "undo_rollback_ok": true,
         "type_heads_i64": 4,
-        "total_ms": 0.22
+        "total_ms": 0.04
       },
       "synthetic_llama_16tok": {
         "tokens": 16,
-        "unconstrained_ms": 27.96,
-        "constrained_ms": 39.63,
-        "overhead_x": 1.418
+        "unconstrained_ms": 19.42,
+        "constrained_ms": 21.21,
+        "overhead_x": 1.092
       }
     }
   },
@@ -576,7 +576,7 @@
           "llamacpp_q4_k_m_tok_s": 25.81,
           "llamacpp_q8_0_tok_s": 20.98,
           "pytorch_bnb_nf4_tok_s": 13.55,
-          "fwht_parity_max_diff": 0.0
+          "fwht_parity_max_diff": 0
         },
         "qwen2_5_14b": {
           "model": "Qwen/Qwen2.5-14B-Instruct",
@@ -591,7 +591,7 @@
           "llamacpp_q4_0_tok_s": 21.24,
           "llamacpp_q4_k_m_tok_s": 14.07,
           "pytorch_bnb_nf4_tok_s": 8.97,
-          "fwht_parity_max_diff": 0.0
+          "fwht_parity_max_diff": 0
         }
       },
       "t4_long_context_p0": {
@@ -599,7 +599,7 @@
         "quant_mode": "Q4_0_ALL",
         "kv_quant": "INT8_prealloc_exclusive",
         "max_ctx_allocated": 262144,
-        "vram_256k_load_used_mib": 11664.0,
+        "vram_256k_load_used_mib": 11664,
         "vram_256k_load_free_mib": 3143.8,
         "p8k_wmma_prefill_s": 10.765,
         "p8k_scalar_prefill_s": 61.338,
@@ -614,7 +614,7 @@
         "niah_32k_hit": true,
         "niah_32k_s": 105.12,
         "llamacpp_128k_bench_s": 459.8,
-        "llamacpp_128k_tps": 285.0
+        "llamacpp_128k_tps": 285
       },
       "t4_wave8_1_turbo": {
         "date_utc": "2026-12-27T17:43:12Z",
@@ -625,10 +625,10 @@
           "prefill_s": 417.65,
           "prefill_tok_s": 313.7,
           "decode_tok_s": 7.11,
-          "vram_peak_mib": 11923.0,
+          "vram_peak_mib": 11923,
           "slope_s_per_8k": 2.19,
           "llamacpp_b13725_s": 459.8,
-          "llamacpp_b13725_tok_s": 285.0,
+          "llamacpp_b13725_tok_s": 285,
           "speedup_vs_llamacpp_x": 1.078,
           "speedup_vs_wave7_x": 2.943
         },
@@ -638,7 +638,7 @@
           "prefill_s": 1397.74,
           "prefill_tok_s": 187.5,
           "decode_tok_s": 3.84,
-          "vram_peak_mib": 11923.0,
+          "vram_peak_mib": 11923,
           "slope_s_per_8k": 2.18,
           "llamacpp_b13725_s": 1912.2,
           "llamacpp_b13725_tok_s": 137.1,
@@ -720,6 +720,243 @@
             "cold_load_s": 119.79
           }
         ]
+      },
+      "t4_wave9_direct_gguf_64split": {
+        "date_utc": "2026-12-27T19:37:00Z",
+        "device": "Tesla T4 (sm_75, 15,360 MiB)",
+        "wasm_q8_0_tok_s": 1200.71,
+        "qwen25_7b_1m_128k": {
+          "total_s": 415.29,
+          "total_tok_s": 315.6,
+          "prefill_s": 408.83,
+          "prefill_tok_s": 320.4,
+          "decode_tok_s": 9.9,
+          "vram_peak_mib": 8221.0,
+          "sdpa_splits": 64,
+          "llamacpp_b13725_s": 459.8,
+          "llamacpp_b13725_tok_s": 285.0,
+          "llamacpp_b13725_vram_mib": 8305.0,
+          "speedup_vs_llamacpp_x": 1.107,
+          "vram_savings_vs_llamacpp_mib": 84.0
+        },
+        "mmq_q8_m64_vs_fp16mma_x": 1.101,
+        "gqa_split32_kv8128_tps": 44.5,
+        "gqa_perhead_kv8128_tps": 35.2,
+        "llama31_8b_direct_gguf": [
+          {
+            "label": "Q4_0",
+            "sieve_k": 0,
+            "cold_load_s": 1.596,
+            "prefill_tps": 463.43,
+            "decode_tps": 50.55,
+            "eff_bw_gbs": 254.95,
+            "vram_mib": 5315.0
+          },
+          {
+            "label": "Q4_0",
+            "sieve_k": 1024,
+            "cold_load_s": 1.596,
+            "prefill_tps": 451.85,
+            "decode_tps": 54.05,
+            "eff_bw_gbs": 272.6,
+            "vram_mib": 5315.0
+          },
+          {
+            "label": "Q8_0",
+            "sieve_k": 0,
+            "cold_load_s": 28.751,
+            "prefill_tps": 665.74,
+            "decode_tps": 30.78,
+            "eff_bw_gbs": 262.62,
+            "vram_mib": 8643.0
+          },
+          {
+            "label": "Q4_K_M",
+            "sieve_k": 0,
+            "cold_load_s": 17.596,
+            "prefill_tps": 463.32,
+            "decode_tps": 50.59,
+            "eff_bw_gbs": 255.13,
+            "vram_mib": 5207.0
+          }
+        ],
+        "competitor_30axis": {
+          "balanced_rank": 3,
+          "balanced_score": 77.37,
+          "num1_axes": 11,
+          "total_axes": 30,
+          "leaderboard": [
+            {
+              "id": "llama-cpp",
+              "name": "llama.cpp (b13731)",
+              "overall": 84.08,
+              "domains": {
+                "D1": 81.9,
+                "D2": 89.44,
+                "D3": 91.25,
+                "D4": 73.63,
+                "D5": 80.83,
+                "D6": 86.22
+              }
+            },
+            {
+              "id": "ollama",
+              "name": "Ollama",
+              "overall": 78.92,
+              "domains": {
+                "D1": 77.8,
+                "D2": 83.33,
+                "D3": 85.06,
+                "D4": 63.88,
+                "D5": 81.17,
+                "D6": 82.17
+              }
+            },
+            {
+              "id": "alien-candle",
+              "name": "alien-candle (Wave 9)",
+              "overall": 77.37,
+              "domains": {
+                "D1": 90.8,
+                "D2": 95.11,
+                "D3": 85.31,
+                "D4": 91.75,
+                "D5": 85.17,
+                "D6": 19.67
+              }
+            },
+            {
+              "id": "vllm",
+              "name": "vLLM",
+              "overall": 76.04,
+              "domains": {
+                "D1": 78.25,
+                "D2": 67.67,
+                "D3": 91.44,
+                "D4": 40.75,
+                "D5": 82,
+                "D6": 95.67
+              }
+            },
+            {
+              "id": "sglang",
+              "name": "SGLang",
+              "overall": 75.68,
+              "domains": {
+                "D1": 77.65,
+                "D2": 69.72,
+                "D3": 91.5,
+                "D4": 40,
+                "D5": 83.25,
+                "D6": 92.06
+              }
+            },
+            {
+              "id": "tensorrt-llm",
+              "name": "TensorRT-LLM",
+              "overall": 73.17,
+              "domains": {
+                "D1": 75.9,
+                "D2": 66.56,
+                "D3": 94.19,
+                "D4": 36.56,
+                "D5": 73.33,
+                "D6": 90.5
+              }
+            },
+            {
+              "id": "onnx-genai",
+              "name": "ONNX Runtime GenAI",
+              "overall": 68.08,
+              "domains": {
+                "D1": 65,
+                "D2": 67.33,
+                "D3": 73.25,
+                "D4": 68.5,
+                "D5": 61.5,
+                "D6": 71.67
+              }
+            },
+            {
+              "id": "mlx-lm",
+              "name": "MLX (mlx-lm)",
+              "overall": 67.83,
+              "domains": {
+                "D1": 62.45,
+                "D2": 78.89,
+                "D3": 82.25,
+                "D4": 43.13,
+                "D5": 65.5,
+                "D6": 73.44
+              }
+            },
+            {
+              "id": "candle-rs",
+              "name": "Candle (Rust)",
+              "overall": 62.54,
+              "domains": {
+                "D1": 52.5,
+                "D2": 67.22,
+                "D3": 63.88,
+                "D4": 76.38,
+                "D5": 53.67,
+                "D6": 61.44
+              }
+            },
+            {
+              "id": "webllm",
+              "name": "WebLLM (MLC)",
+              "overall": 61.32,
+              "domains": {
+                "D1": 47.1,
+                "D2": 67.89,
+                "D3": 67.38,
+                "D4": 66.63,
+                "D5": 70,
+                "D6": 54.67
+              }
+            },
+            {
+              "id": "pytorch-bnb",
+              "name": "PyTorch + bnb",
+              "overall": 56.2,
+              "domains": {
+                "D1": 41.4,
+                "D2": 38.11,
+                "D3": 75.81,
+                "D4": 36.94,
+                "D5": 66.67,
+                "D6": 83.44
+              }
+            }
+          ],
+          "scenario_ranks": {
+            "balanced": {
+              "rank": 3,
+              "id": "alien-candle",
+              "name": "alien-candle (Wave 9)",
+              "score": 77.37
+            },
+            "single_gpu_local_longctx": {
+              "rank": 1,
+              "id": "alien-candle",
+              "name": "alien-candle (Wave 9)",
+              "score": 86.18
+            },
+            "edge_browser_safety": {
+              "rank": 1,
+              "id": "alien-candle",
+              "name": "alien-candle (Wave 9)",
+              "score": 87.73
+            },
+            "datacenter_serving": {
+              "rank": 9,
+              "id": "alien-candle",
+              "name": "alien-candle (Wave 9)",
+              "score": 60.3
+            }
+          }
+        }
       }
     }
   }
