@@ -1,0 +1,45 @@
+# alien-candle — Compact Agent & SDK Index
+
+> Pure-Alien LLM inference engine with zero-import WASM v128 SIMD, WebGPU WGSL (FP16 KV, 2K–32K context, 18 shaders), lazy-loaded AlienFSM constrained decoding, rul-codegraph bridge, and Lean 4 formal proofs.
+
+## Runtime Artifacts
+- `alien_candle.wasm` — Core inference engine (0 host imports, v128 SIMD, Direct-GGUF qmode=5, SuffixDecoding + Predicted Outputs, `.acstate` KV snapshots).
+- `alien_candle_fsm.wasm` — Lazy-loaded constrained decoding side-module (0 host imports; loaded only on first constrained/`fim()`/`edit()` call; core stays lean).
+- `webgpu_engine.js` — Zero-dep WebGPU WGSL engine (18 Core WGSL 1.0 shaders, FP16 packed KV cache, batched prefill, GPU `mask_logits_dense` & `argmax_sparse`).
+- `gguf_tokenizer.js` — Universal GGUF BPE/SentencePiece tokenizer + `chatml`/`llama3`/`fim`/`qwen-fim`/`codestral-fim`/`starcoder-fim` + `isBalancedSexp`.
+- `prefix_cache.js` — Multi-entry `.acstate` LRU KV prefix cache (+ optional OPFS persistence).
+- `codegraph_bridge.js` — Deterministic 1–2 hop context packer, live symbol-trie injection with freshness guard, `QuadraticAccumulator` perf gate.
+- `sdk/alien_candle_sdk.js` — Zero-dep ESM SDK (`AlienCandle.create`, `loadGGUF`, `generate`, `chat`, `fim`, `edit`, `enablePrefixCache`, `setConstraint`, `injectSymbols`, `saveKvSnapshot`, `loadKvSnapshot`).
+
+## Code Mode Quick Example
+```js
+import { AlienCandle } from './sdk/alien_candle_sdk.js';
+
+const ac = await AlienCandle.create({ backend: 'auto' });
+await ac.loadGGUF(modelUrl);
+ac.enablePrefixCache({ maxEntries: 16, maxBytes: 128 * 1024 * 1024, opfsPersist: true });
+
+// FIM with delimiter-balance stop
+for await (const chunk of ac.fim({ prefix: '(def add ((a i64) (b i64)) -> i64 ', suffix: ')', stopOnBalancedSexp: true })) {
+  process.stdout.write(chunk.text);
+}
+
+// Fast-Apply edit with lossless Predicted Outputs verification
+for await (const chunk of ac.edit({ source, instruction: 'rename foo to bar', editFormat: 'full-file', predictedOutput: updated })) {
+  process.stdout.write(chunk.text);
+}
+```
+
+## Constrained Grammars (lazy `alien_candle_fsm.wasm`)
+- `json-schema` (Draft 2020-12 tool calls)
+- `search-replace` (`<<<SEARCH ... === ... >>>REPLACE`)
+- `unified-diff` (`---` / `+++` / `@@` disciplined hunks)
+- `alien-core` DPDA (`--caps none` safe subset, `MAX_SEXP_DEPTH=32`, optional `alien-h`)
+- `tool_call` / `sql` / `vars` (`gproj` Γ-slots, No-Ghost soundness)
+- `trie` / `tag_dispatch` (Aho-Corasick hybrid sparse/dense token masks)
+- `UndoJournal` O(1) rollback + `verify_draft_tree` CSR speculative verification
+
+## Safety & Verification
+- Generated-code sandbox strictly refuses `--caps all`, `ffi`, `syscall`, `net`, `exec`, `fs-rw`.
+- Stale codegraph index `(repo_commit, file_digest)` fails open with explicit staleness warning.
+- Core invariants kernel-checked in Lean 4.36.0 (0 `sorry`).

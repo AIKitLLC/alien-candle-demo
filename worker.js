@@ -30,8 +30,11 @@ let abortRequested = false;
 let requestedMaxSeq = 8192;
 let isSyntheticModel = true;
 let activeConstraintSpec = null; // string | null
-let vocabSyncedToWasm = false;
+let vocabSyncedToFsm = false;
 let vocabSyncKey = '';
+let fsmExports = null;
+let fsmMeta = null;
+let fsmLoadPromise = null;
 
 function clampRequestedMaxSeq(val) {
   const n = Number(val) | 0;
@@ -105,40 +108,131 @@ function encodeVocabBin(tokens, tokHelper = null) {
   return out;
 }
 
+function fsmAlloc(sz) {
+  const n = Math.max(1, sz | 0);
+  const p = fsmExports.alien_wasm_alloc(n) >>> 0;
+  if (p === 0) throw new Error(`FSM alien_wasm_alloc(${n}) failed`);
+  return { p, n };
+}
+
+function fsmFree(buf) {
+  fsmExports.alien_wasm_free(buf.p, buf.n);
+}
+
+function fsmWithBytes(u8, fn) {
+  const a = fsmAlloc(u8.length);
+  try {
+    new Uint8Array(fsmExports.memory.buffer, a.p, u8.length).set(u8);
+    return fn(a.p, u8.length);
+  } finally {
+    fsmFree(a);
+  }
+}
+
+function fsmLastError() {
+  try {
+    const p = fsmExports?.alien_last_error ? (fsmExports.alien_last_error() >>> 0) : 0;
+    if (!p) return '';
+    const u8 = new Uint8Array(fsmExports.memory.buffer, p, Math.min(256, fsmExports.memory.buffer.byteLength - p));
+    const z = u8.indexOf(0);
+    return dec.decode(z >= 0 ? u8.subarray(0, z) : u8);
+  } catch {
+    return '';
+  }
+}
+
+function fsmReadBytes(fnCall, initCap = 1024) {
+  let cap = Math.max(1, initCap);
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const a = fsmAlloc(cap);
+    try {
+      const rc = fnCall(a.p, cap);
+      if (rc === -6) {
+        cap = Math.max(cap + 1, fsmExports.ac_fsm_last_needed());
+        continue;
+      }
+      if (rc < 0) throw new Error(`FSM call failed (rc=${rc}) ${fsmLastError()}`);
+      return new Uint8Array(fsmExports.memory.buffer, a.p, rc).slice();
+    } finally {
+      fsmFree(a);
+    }
+  }
+  throw new Error('FSM exceeded -6 buffer resize retries');
+}
+
+function fsmReadUtf8(fnCall, initCap = 1024) {
+  return dec.decode(fsmReadBytes(fnCall, initCap));
+}
+
+async function ensureFsmWasm() {
+  if (fsmExports) return fsmExports;
+  if (fsmLoadPromise) return fsmLoadPromise;
+  fsmLoadPromise = (async () => {
+    const t0 = performance.now();
+    const resp = await fetch('./alien_candle_fsm.wasm');
+    if (!resp.ok) throw new Error(`Failed to fetch alien_candle_fsm.wasm: HTTP ${resp.status}`);
+    const bytes = await resp.arrayBuffer();
+    const mod = await WebAssembly.compile(bytes);
+    const imports = WebAssembly.Module.imports(mod);
+    if (imports.length !== 0) throw new Error(`Unexpected FSM host imports: ${imports.length}`);
+    const inst = await WebAssembly.instantiate(mod, {});
+    fsmExports = inst.exports;
+    fsmMeta = {
+      abi: fsmExports.ac_fsm_abi_version(),
+      rawBytes: bytes.byteLength,
+      imports: imports.length,
+      coldMs: Number((performance.now() - t0).toFixed(2)),
+    };
+    vocabSyncedToFsm = false;
+    vocabSyncKey = '';
+    return fsmExports;
+  })();
+  try {
+    return await fsmLoadPromise;
+  } catch (err) {
+    fsmLoadPromise = null;
+    throw err;
+  }
+}
+
 function hasConstraintExports() {
   return Boolean(
-    e &&
-    typeof e.ac_wasm_set_vocab_bin === 'function' &&
-    typeof e.ac_wasm_constraint_set_json === 'function' &&
-    typeof e.ac_wasm_constraint_clear === 'function' &&
-    typeof e.ac_wasm_constraint_reset === 'function' &&
-    typeof e.ac_wasm_constraint_mask === 'function' &&
-    typeof e.ac_wasm_constraint_advance === 'function' &&
-    typeof e.ac_wasm_constraint_stats === 'function'
+    fsmExports &&
+    typeof fsmExports.ac_fsm_set_vocab_bin === 'function' &&
+    typeof fsmExports.ac_fsm_compile_json === 'function' &&
+    typeof fsmExports.ac_fsm_clear === 'function' &&
+    typeof fsmExports.ac_fsm_reset === 'function' &&
+    typeof fsmExports.ac_fsm_mask === 'function' &&
+    typeof fsmExports.ac_fsm_advance === 'function' &&
+    typeof fsmExports.ac_fsm_stats === 'function'
   );
 }
 
-function syncVocabToWasm(force = false) {
-  if (!hasConstraintExports()) return { synced: false, reason: 'missing_exports' };
+async function syncVocabToFsm(force = false) {
+  await ensureFsmWasm();
   const tokens = webgpuEngine?.header?.vocab?.tokens || ggufTok?.tokens || null;
   if (!tokens || tokens.length === 0) {
-    return { synced: false, count: 0, reason: 'use_wasm_internal' };
+    return { synced: false, count: 0, reason: 'no_vocab_loaded' };
   }
   const key = `${activeBackend}:${tokens.length}:${tokens[0] || ''}:${tokens[tokens.length - 1] || ''}`;
-  if (!force && vocabSyncedToWasm && vocabSyncKey === key) {
+  if (!force && vocabSyncedToFsm && vocabSyncKey === key) {
     return { synced: true, count: tokens.length, cached: true };
   }
   const bin = encodeVocabBin(tokens, ggufTok);
-  const rc = withBytes(bin, (p, n) => e.ac_wasm_set_vocab_bin(p, n));
-  if (rc < 0) throw new Error(`ac_wasm_set_vocab_bin failed (rc=${rc}) ${lastError()}`);
-  vocabSyncedToWasm = true;
+  const rc = fsmWithBytes(bin, (p, n) => fsmExports.ac_fsm_set_vocab_bin(p, n));
+  if (rc < 0) throw new Error(`ac_fsm_set_vocab_bin failed (rc=${rc}) ${fsmLastError()}`);
+  vocabSyncedToFsm = true;
   vocabSyncKey = key;
   return { synced: true, count: rc, bytes: bin.byteLength };
 }
 
+function readConstraintMaskRaw() {
+  if (!hasConstraintExports()) return new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0]);
+  return fsmReadBytes((p, cap) => fsmExports.ac_fsm_mask(p, cap), 1024);
+}
+
 function readConstraintMask() {
-  if (!hasConstraintExports()) return { kind: 0 };
-  const raw = readBytes((p, cap) => e.ac_wasm_constraint_mask(p, cap), 1024);
+  const raw = readConstraintMaskRaw();
   if (raw.byteLength < 8) return { kind: 0 };
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const kind = dv.getUint32(0, true);
@@ -161,35 +255,32 @@ function readConstraintMask() {
 function readConstraintStats() {
   if (!hasConstraintExports()) return { active: false };
   try {
-    return JSON.parse(readUtf8((p, cap) => e.ac_wasm_constraint_stats(p, cap), 256));
+    return JSON.parse(fsmReadUtf8((p, cap) => fsmExports.ac_fsm_stats(p, cap), 256));
   } catch {
     return { active: false };
   }
 }
 
-function applyConstraintSpecJson(specJson) {
-  if (!hasConstraintExports()) {
-    throw new Error('Constrained decoding exports missing from alien_candle.wasm');
-  }
+async function applyConstraintSpecJson(specJson) {
+  await ensureFsmWasm();
   const s = typeof specJson === 'string' ? specJson.trim() : JSON.stringify(specJson);
   if (!s) throw new Error('Empty constraint JSON spec');
-  // Always ensure WebGPU / GGUF vocab is synced into WASM before compiling constraint session.
-  if (activeBackend === 'webgpu' || ggufTok?.tokens?.length) {
-    syncVocabToWasm(false);
+  if (webgpuEngine?.header?.vocab?.tokens || ggufTok?.tokens?.length) {
+    await syncVocabToFsm(false);
   }
   const u8 = enc.encode(s);
-  const rc = withBytes(u8, (p, n) => e.ac_wasm_constraint_set_json(p, n));
-  if (rc < 0) throw new Error(`ac_wasm_constraint_set_json failed (rc=${rc}) ${lastError()}`);
+  const rc = fsmWithBytes(u8, (p, n) => fsmExports.ac_fsm_compile_json(p, n));
+  if (rc < 0) throw new Error(`ac_fsm_compile_json failed (rc=${rc}) ${fsmLastError()}`);
   activeConstraintSpec = s;
   const stats = readConstraintStats();
   const mask = readConstraintMask();
-  return { ok: true, stats, maskKind: mask.kind };
+  return { ok: true, stats, maskKind: mask.kind, fsmMeta };
 }
 
 function clearConstraintSpec() {
   activeConstraintSpec = null;
   if (hasConstraintExports()) {
-    try { e.ac_wasm_constraint_clear(); } catch { /* ignore */ }
+    try { fsmExports.ac_fsm_clear(); } catch { /* ignore */ }
   }
   return { ok: true, stats: { active: false } };
 }
@@ -358,8 +449,10 @@ function modelInfo() {
       typeof e.ac_wasm_kv_save_snapshot === 'function' &&
       typeof e.ac_wasm_kv_load_snapshot === 'function'
     ),
-    hasConstraints: hasConstraintExports(),
+    hasConstraints: true,
     constraintActive: Boolean(activeConstraintSpec),
+    fsmLoaded: Boolean(fsmExports),
+    fsmMeta,
   };
 }
 
@@ -483,9 +576,9 @@ async function loadGgufBytesAsync(u8, quantMode, backendPref, onProgress, maxSeq
       ggufTok = buildGgufTokenizer(webgpuEngine.header);
       activeBackend = 'webgpu';
       isSyntheticModel = false;
-      vocabSyncedToWasm = false;
+      vocabSyncedToFsm = false;
       try {
-        if (ggufTok?.tokens?.length) syncVocabToWasm(true);
+        if (ggufTok?.tokens?.length) await syncVocabToFsm(true);
       } catch {
         // Defer sync error until user activates a constraint.
       }
@@ -523,7 +616,7 @@ async function loadGgufBytesAsync(u8, quantMode, backendPref, onProgress, maxSeq
 
   activeBackend = 'wasm';
   isSyntheticModel = false;
-  vocabSyncedToWasm = false;
+  vocabSyncedToFsm = false;
   onProgress?.(95, `Streaming ${(u8.byteLength / 1e6).toFixed(1)} MB into WASM (qmode=${qm})…`);
   loadGgufIntoWasmChunked(u8, qm, (done, total) => {
     const pct = 90 + Math.round((done / Math.max(1, total)) * 9);
@@ -532,7 +625,7 @@ async function loadGgufBytesAsync(u8, quantMode, backendPref, onProgress, maxSeq
   const info = modelInfo();
   ggufTok = info.has_gguf_vocab ? buildGgufTokenizer(u8) : null;
   if (ggufTok?.tokens?.length) {
-    try { syncVocabToWasm(true); } catch { /* defer */ }
+    try { await syncVocabToFsm(true); } catch { /* defer */ }
   }
   if (activeConstraintSpec) {
     try { applyConstraintSpecJson(activeConstraintSpec); } catch { activeConstraintSpec = null; }
@@ -654,7 +747,7 @@ async function runGenerationLoop(id, {
       if (rcRst !== 0) throw new Error(`reset_kv rc=${rcRst}`);
     }
     if (applyMask) {
-      try { e.ac_wasm_constraint_reset(); } catch { /* ignore */ }
+      try { fsmExports.ac_fsm_reset(); } catch { /* ignore */ }
     }
   }
 
@@ -681,10 +774,18 @@ async function runGenerationLoop(id, {
     maskSteps++;
     return mask.kind ? mask : null;
   };
-  const advanceGpuMask = (tid) => {
+  const fetchRawMask = () => {
+    if (!applyMask) return null;
+    const tM0 = performance.now();
+    const raw = readConstraintMaskRaw();
+    totalMaskMs += performance.now() - tM0;
+    maskSteps++;
+    return raw;
+  };
+  const advanceActiveMask = (tid) => {
     if (!applyMask) return 0;
     const tM0 = performance.now();
-    const rc = e.ac_wasm_constraint_advance(tid | 0);
+    const rc = fsmExports.ac_fsm_advance(tid | 0);
     totalMaskMs += performance.now() - tM0;
     return rc;
   };
@@ -694,6 +795,11 @@ async function runGenerationLoop(id, {
   if (useGpu) {
     const allowedMask = fetchGpuMask();
     tok = await webgpuEngine.prefill(ids, allowedMask ? { ...samplerOpts, allowedMask } : samplerOpts);
+  } else if (applyMask && typeof e.ac_wasm_prefill_masked === 'function') {
+    const rawMask = fetchRawMask();
+    tok = withI32s(ids, (p, n) => withBytes(rawMask, (mp, mn) =>
+      e.ac_wasm_prefill_masked(p, n, mp, mn, tm, topK | 0, pm, mm, rm, seed | 0)));
+    if (tok < 0) throw new Error(`prefill_masked rc=${tok} ${lastError()}`);
   } else {
     tok = withI32s(ids, (p, n) => e.ac_wasm_prefill(p, n, tm, topK | 0, pm, mm, rm, seed | 0));
     if (tok < 0) throw new Error(`prefill rc=${tok} ${lastError()}`);
@@ -711,6 +817,11 @@ async function runGenerationLoop(id, {
       if (useGpu) {
         const allowedMask = fetchGpuMask();
         tok = await webgpuEngine.step(tok, allowedMask ? { ...samplerOpts, seed: -1, allowedMask } : { ...samplerOpts, seed: -1 });
+      } else if (applyMask && typeof e.ac_wasm_step_masked === 'function') {
+        const rawMask = fetchRawMask();
+        tok = withBytes(rawMask, (mp, mn) =>
+          e.ac_wasm_step_masked(tok, mp, mn, tm, topK | 0, pm, mm, rm, -1));
+        if (tok < 0) throw new Error(`step_masked rc=${tok} ${lastError()}`);
       } else {
         tok = e.ac_wasm_step(tok, tm, topK | 0, pm, mm, rm, -1);
         if (tok < 0) throw new Error(`step rc=${tok} ${lastError()}`);
@@ -720,8 +831,8 @@ async function runGenerationLoop(id, {
       stoppedBy = 'eos';
       break;
     }
-    if (useGpu && applyMask) {
-      advanceGpuMask(tok);
+    if (applyMask) {
+      advanceActiveMask(tok);
     }
     genIds.push(tok);
     const piece = decoder.push(tok);
@@ -1023,12 +1134,55 @@ function handleMessage(msg) {
     return;
   }
   if (cmd === 'setConstraint') {
-    try {
-      const res = applyConstraintSpecJson(msg.specJson ?? msg.spec);
-      postMessage({ id, ok: true, res });
-    } catch (err) {
-      postMessage({ id, ok: false, err: err.message || String(err) });
-    }
+    applyConstraintSpecJson(msg.specJson ?? msg.spec)
+      .then((res) => postMessage({ id, ok: true, res }))
+      .catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
+    return;
+  }
+  if (cmd === 'rollbackConstraint') {
+    ensureFsmWasm()
+      .then(() => {
+        const rc = fsmExports.ac_fsm_rollback((msg.steps ?? 1) | 0);
+        if (rc < 0) throw new Error(`ac_fsm_rollback rc=${rc} ${fsmLastError()}`);
+        postMessage({ id, ok: true, res: { undoDepth: rc, stats: readConstraintStats() } });
+      })
+      .catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
+    return;
+  }
+  if (cmd === 'injectSymbols') {
+    ensureFsmWasm()
+      .then(() => {
+        const payload = enc.encode(typeof msg.payload === 'string' ? msg.payload : JSON.stringify(msg.payload || {}));
+        const rc = fsmWithBytes(payload, (p, n) => fsmExports.ac_fsm_inject_symbols_json(p, n));
+        if (rc < 0) throw new Error(`ac_fsm_inject_symbols_json rc=${rc} ${fsmLastError()}`);
+        postMessage({ id, ok: true, res: { staleWarning: rc === 1, stats: readConstraintStats() } });
+      })
+      .catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
+    return;
+  }
+  if (cmd === 'verifyDraftTree') {
+    ensureFsmWasm()
+      .then(() => {
+        const toks = Int32Array.from(msg.tokens || []);
+        const pars = Int32Array.from(msg.parents || []);
+        if (toks.length === 0 || toks.length !== pars.length) throw new Error('Invalid draft tree');
+        const tb = fsmAlloc(toks.byteLength);
+        const pb = fsmAlloc(pars.byteLength);
+        const ob = fsmAlloc(toks.byteLength);
+        try {
+          new Uint8Array(fsmExports.memory.buffer, tb.p, toks.byteLength).set(new Uint8Array(toks.buffer));
+          new Uint8Array(fsmExports.memory.buffer, pb.p, pars.byteLength).set(new Uint8Array(pars.buffer));
+          const rc = fsmExports.ac_fsm_verify_draft_tree(tb.p, pb.p, toks.length, ob.p, toks.length);
+          if (rc < 0) throw new Error(`ac_fsm_verify_draft_tree rc=${rc}`);
+          const dv = new DataView(fsmExports.memory.buffer, ob.p, rc * 4);
+          const out = new Array(rc);
+          for (let i = 0; i < rc; i++) out[i] = dv.getInt32(i * 4, true) === 1;
+          postMessage({ id, ok: true, res: { accepted: out } });
+        } finally {
+          fsmFree(tb); fsmFree(pb); fsmFree(ob);
+        }
+      })
+      .catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
     return;
   }
   if (cmd === 'clearConstraint') {
@@ -1085,7 +1239,7 @@ function handleMessage(msg) {
       // 2. 3-Layer Constrained pass with fresh KV and identical prompt/sampler
       postMessage({ id, progress: true, phase: 'compare-constrained', pct: 65, label: 'Compiling & running 3-layer constrained pass…' });
       const compileT0 = performance.now();
-      applyConstraintSpecJson(specJson ?? spec);
+      await applyConstraintSpecJson(specJson ?? spec);
       const compileMs = Number((performance.now() - compileT0).toFixed(2));
       const conRes = await runGenerationLoop(id, {
         formattedPrompt,
@@ -1106,7 +1260,7 @@ function handleMessage(msg) {
 
       // Restore previous active constraint selection cleanly
       if (prevSpec && prevSpec !== (specJson ?? spec)) {
-        try { applyConstraintSpecJson(prevSpec); } catch { clearConstraintSpec(); }
+        try { await applyConstraintSpecJson(prevSpec); } catch { clearConstraintSpec(); }
       } else if (!prevSpec) {
         clearConstraintSpec();
       }
@@ -1140,7 +1294,7 @@ function handleMessage(msg) {
       });
     })().catch((err) => {
       if (prevSpec) {
-        try { applyConstraintSpecJson(prevSpec); } catch { clearConstraintSpec(); }
+        applyConstraintSpecJson(prevSpec).catch(() => clearConstraintSpec());
       } else {
         clearConstraintSpec();
       }
@@ -1170,7 +1324,7 @@ function handleMessage(msg) {
       }
       activeBackend = 'wasm';
       isSyntheticModel = true;
-      vocabSyncedToWasm = false;
+      vocabSyncedToFsm = false;
       const t0 = performance.now();
       const rc = e.ac_wasm_init_synthetic(vocab, hidden, inter, layers, heads, kvHeads, quantMode, seed);
       if (rc !== 0) throw new Error(`init_synthetic rc=${rc} ${lastError()}`);
@@ -1377,32 +1531,38 @@ function handleMessage(msg) {
       progress(92, 'Lossless Suffix N-gram SpecDecode...');
       const sp = runBenchJson(8, 4);
 
-      progress(95, 'Suite 9: Trie Mask (K=500)...');
-      const trie = runBenchJson(9, 500);
-
-      progress(97, 'Suite 10: TagDispatch + JSON Schema + Cache...');
-      const tag = runBenchJson(10, 50);
-
-      progress(99, 'Suite 11: gproj Tool/SQL No-Ghost (0/50)...');
-      const gproj = runBenchJson(11, 50);
-
-      progress(100, 'Done!');
-      postMessage({
-        id,
-        ok: true,
-        res: {
-          userAgent: navigator.userAgent,
-          synthetic_llama: syntheticLlama,
-          gguf_quants: ggufQuants,
-          pvec_kv_scaling: pvecKv,
-          sdpa_scaling: sdpa,
-          topk_scaling: topk,
-          spec_decode: { ...sp.json, total_ms: Number(sp.dtMs.toFixed(2)) },
-          trie_mask: { ...trie.json, total_ms: Number(trie.dtMs.toFixed(2)), us_per_lookup: Number(((trie.dtMs * 1000) / Math.max(1, trie.json.lookups || 1000)).toFixed(2)) },
-          tag_dispatch: { ...tag.json, total_ms: Number(tag.dtMs.toFixed(2)) },
-          gproj_noghost: { ...gproj.json, total_ms: Number(gproj.dtMs.toFixed(2)) },
-        },
-      });
+      progress(95, 'Lazy-loading AlienFSM side-module (Suites 9–12)...');
+      ensureFsmWasm().then(() => {
+        const runFsmBench = (sid, param) => {
+          const t0 = performance.now();
+          const json = JSON.parse(fsmReadUtf8((p, c) => fsmExports.ac_fsm_run_bench(sid, param, p, c), 4096));
+          return { json, dtMs: performance.now() - t0 };
+        };
+        const trie = runFsmBench(9, 500);
+        const tag = runFsmBench(10, 50);
+        const gproj = runFsmBench(11, 50);
+        const codeGram = runFsmBench(12, 0);
+        progress(100, 'Done!');
+        postMessage({
+          id,
+          ok: true,
+          res: {
+            userAgent: navigator.userAgent,
+            synthetic_llama: syntheticLlama,
+            gguf_quants: ggufQuants,
+            pvec_kv_scaling: pvecKv,
+            sdpa_scaling: sdpa,
+            topk_scaling: topk,
+            spec_decode: { ...sp.json, total_ms: Number(sp.dtMs.toFixed(2)) },
+            trie_mask: { ...trie.json, total_ms: Number(trie.dtMs.toFixed(2)), us_per_lookup: Number(((trie.dtMs * 1000) / Math.max(1, trie.json.lookups || 1000)).toFixed(2)) },
+            tag_dispatch: { ...tag.json, total_ms: Number(tag.dtMs.toFixed(2)) },
+            gproj_noghost: { ...gproj.json, total_ms: Number(gproj.dtMs.toFixed(2)) },
+            code_grammars: { ...codeGram.json, total_ms: Number(codeGram.dtMs.toFixed(2)) },
+            fsm_meta: fsmMeta,
+          },
+        });
+      }).catch((err) => postMessage({ id, ok: false, err: err.message || String(err) }));
+      return;
     } else if (cmd === 'modelInfo') {
       postMessage({ id, ok: true, res: modelInfo() });
     } else {

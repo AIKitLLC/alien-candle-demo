@@ -15,10 +15,14 @@ import { WebGpuLlamaEngine, isWebGpuAvailable } from '../webgpu_engine.js';
 import {
   buildGgufTokenizer,
   formatChat,
+  formatFim,
+  isBalancedSexp,
   getStopTokenIds,
 } from '../gguf_tokenizer.js';
+import { PrefixKvCache, computePrefixKey } from '../prefix_cache.js';
+import { checkIndexFreshness, buildSymbolInjectionPayload } from '../codegraph_bridge.js';
 
-export { formatChat };
+export { formatChat, formatFim, isBalancedSexp };
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -226,11 +230,16 @@ function nowMs() {
 }
 
 export class AlienCandle {
-  constructor({ exportsObj, backend, webgpuEngine = null, opfsCache = null }) {
+  constructor({ exportsObj, backend, webgpuEngine = null, opfsCache = null, fsmUrl = null, fsmBytes = null }) {
     this._e = exportsObj;
     this._backend = backend;
     this._webgpu = webgpuEngine;
     this._cache = opfsCache;
+    this._fsmUrl = fsmUrl;
+    this._fsmBytes = fsmBytes;
+    this._fsm = null;
+    this._fsmLoadPromise = null;
+    this._prefixCache = null;
     this._ggufVocab = null;
     this._modelLoadedOnWebGpu = false;
     this._vocabSyncedToWasm = false;
@@ -241,8 +250,10 @@ export class AlienCandle {
 
   /**
    * Creates and initializes an AlienCandle SDK instance.
+   * Lazy-loads alien_candle_fsm.wasm only when constraints / code grammars are requested
+   * (or eagerly when `preloadFsm: true`).
    */
-  static async create({ wasmUrl, wasmBytes, backend = 'auto', cache = true } = {}) {
+  static async create({ wasmUrl, wasmBytes, fsmUrl, fsmBytes, preloadFsm = false, backend = 'auto', cache = true } = {}) {
     const reqBackend = String(backend || 'auto').toLowerCase();
     if (!['auto', 'webgpu', 'wasm'].includes(reqBackend)) {
       throw new Error(`Invalid backend: "${backend}" (expected 'auto', 'webgpu', or 'wasm')`);
@@ -290,12 +301,101 @@ export class AlienCandle {
       throw new Error(`Unexpected WASM host imports: ${imports.length} (expected 0)`);
     }
     const inst = await WebAssembly.instantiate(mod, {});
-    return new AlienCandle({
+    const resolvedFsmUrl = fsmUrl || (wasmUrl
+      ? new URL('alien_candle_fsm.wasm', typeof wasmUrl === 'string' && !wasmUrl.startsWith('file://') && !wasmUrl.startsWith('http') ? new URL(wasmUrl, import.meta.url) : wasmUrl)
+      : new URL('../alien_candle_fsm.wasm', import.meta.url));
+    const sdk = new AlienCandle({
       exportsObj: inst.exports,
       backend: activeBackend,
       webgpuEngine,
       opfsCache,
+      fsmUrl: resolvedFsmUrl,
+      fsmBytes: fsmBytes || null,
     });
+    if (preloadFsm) await sdk.ensureFsm();
+    return sdk;
+  }
+
+  /**
+   * Lazily loads & instantiates zero-import alien_candle_fsm.wasm once.
+   */
+  async ensureFsm() {
+    this._assertAlive();
+    if (this._fsm) return this._fsm;
+    if (this._fsmLoadPromise) return this._fsmLoadPromise;
+    this._fsmLoadPromise = (async () => {
+      let bytes;
+      if (this._fsmBytes) {
+        bytes = this._fsmBytes instanceof Uint8Array ? this._fsmBytes : new Uint8Array(this._fsmBytes);
+      } else {
+        bytes = await loadSourceBytes(this._fsmUrl, { cache: this._cache });
+      }
+      const mod = await WebAssembly.compile(bytes);
+      const imports = WebAssembly.Module.imports(mod);
+      if (imports.length !== 0) {
+        throw new Error(`Unexpected FSM WASM host imports: ${imports.length} (expected 0)`);
+      }
+      const inst = await WebAssembly.instantiate(mod, {});
+      this._fsm = inst.exports;
+      this._vocabSyncedToWasm = false;
+      return this._fsm;
+    })();
+    try {
+      return await this._fsmLoadPromise;
+    } catch (err) {
+      this._fsmLoadPromise = null;
+      throw err;
+    }
+  }
+
+  _fsmAlloc(size) {
+    if (!this._fsm) throw new Error('AlienFSM side-module not loaded yet; call await ac.ensureFsm() first');
+    const n = Math.max(1, size | 0);
+    const p = this._fsm.alien_wasm_alloc(n) >>> 0;
+    if (p === 0) throw new Error(`FSM alien_wasm_alloc(${n}) failed`);
+    return { p, n };
+  }
+
+  _fsmFree(buf) {
+    this._fsm.alien_wasm_free(buf.p, buf.n);
+  }
+
+  _fsmWithBytes(u8, fn) {
+    const a = this._fsmAlloc(u8.length);
+    try {
+      new Uint8Array(this._fsm.memory.buffer, a.p, u8.length).set(u8);
+      return fn(a.p, u8.length);
+    } finally {
+      this._fsmFree(a);
+    }
+  }
+
+  _fsmReadBytes(fnCall, initCap = 1024) {
+    let cap = Math.max(1, initCap);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const a = this._fsmAlloc(cap);
+      try {
+        const rc = fnCall(a.p, cap);
+        if (rc === -6) {
+          cap = Math.max(cap + 1, this._fsm.ac_fsm_last_needed());
+          continue;
+        }
+        if (rc < 0) throw new Error(`FSM call failed (rc=${rc})`);
+        return new Uint8Array(this._fsm.memory.buffer, a.p, rc).slice();
+      } finally {
+        this._fsmFree(a);
+      }
+    }
+    throw new Error('FSM exceeded -6 buffer resize retries');
+  }
+
+  _fsmReadUtf8(fnCall, initCap = 1024) {
+    return dec.decode(this._fsmReadBytes(fnCall, initCap));
+  }
+
+  _fsmReadMaskRaw() {
+    if (!this._fsm || !this._constraintActive) return new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0]);
+    return this._fsmReadBytes((p, c) => this._fsm.ac_fsm_mask(p, c), 256);
   }
 
   _assertAlive() {
@@ -552,40 +652,32 @@ export class AlienCandle {
     return { vocab, info: this.getInfo() };
   }
 
-  // ---- Constrained Decoding (Trie / JSON Schema / TagDispatch / ToolCall / SQL / Vars) ----
+  // ---- Constrained Decoding (Lazy AlienFSM Side-Module: Trie / JSON Schema / TagDispatch / Code Grammars) ----
 
-  /**
-   * Uploads a string token vocabulary into the WASM constrained-decoding engine
-   * using the compact little-endian binary format (`encodeVocabBin`).
-   */
   setVocab(tokens) {
     this._assertAlive();
-    if (typeof this._e.ac_wasm_set_vocab_bin !== 'function') {
-      throw new Error('ac_wasm_set_vocab_bin is not available in this WASM build');
+    if (!this._fsm || typeof this._fsm.ac_fsm_set_vocab_bin !== 'function') {
+      throw new Error('AlienFSM not loaded yet; call await ac.ensureFsm() first');
     }
     const bin = tokens instanceof Uint8Array ? tokens : encodeVocabBin(tokens);
-    const rc = this._withBytes(bin, (p, n) => this._e.ac_wasm_set_vocab_bin(p, n));
-    if (rc < 0) throw new Error(`setVocab failed (rc=${rc}) ${this._lastError()}`);
+    const rc = this._fsmWithBytes(bin, (p, n) => this._fsm.ac_fsm_set_vocab_bin(p, n));
+    if (rc < 0) throw new Error(`setVocab failed (rc=${rc})`);
     this._vocabSyncedToWasm = true;
     return rc;
   }
 
-  /**
-   * Compiles and activates a constrained-decoding session from a JSON string or spec object.
-   * On WebGPU, auto-syncs `this._ggufVocab.tokens` to WASM if not already synced.
-   */
   setConstraint(spec) {
     this._assertAlive();
-    if (typeof this._e.ac_wasm_constraint_set_json !== 'function') {
-      throw new Error('ac_wasm_constraint_set_json is not available in this WASM build');
+    if (!this._fsm || typeof this._fsm.ac_fsm_compile_json !== 'function') {
+      throw new Error('AlienFSM not loaded yet; call await ac.ensureFsm() first');
     }
-    if (this._modelLoadedOnWebGpu && this._ggufVocab?.tokens && !this._vocabSyncedToWasm) {
+    if (this._ggufVocab?.tokens && !this._vocabSyncedToWasm) {
       this.setVocab(this._ggufVocab.tokens);
     }
     const json = typeof spec === 'string' ? spec : JSON.stringify(spec);
     const bytes = enc.encode(json);
-    const rc = this._withBytes(bytes, (p, n) => this._e.ac_wasm_constraint_set_json(p, n));
-    if (rc < 0) throw new Error(`setConstraint failed (rc=${rc}) ${this._lastError()}`);
+    const rc = this._fsmWithBytes(bytes, (p, n) => this._fsm.ac_fsm_compile_json(p, n));
+    if (rc < 0) throw new Error(`setConstraint failed (rc=${rc})`);
     this._constraintActive = true;
     this._activeConstraintSpec = json;
     return rc;
@@ -593,9 +685,13 @@ export class AlienCandle {
 
   clearConstraint() {
     this._assertAlive();
-    if (typeof this._e.ac_wasm_constraint_clear !== 'function') return 0;
-    const rc = this._e.ac_wasm_constraint_clear();
-    if (rc < 0) throw new Error(`clearConstraint failed (rc=${rc}) ${this._lastError()}`);
+    if (!this._fsm || typeof this._fsm.ac_fsm_clear !== 'function') {
+      this._constraintActive = false;
+      this._activeConstraintSpec = null;
+      return 0;
+    }
+    const rc = this._fsm.ac_fsm_clear();
+    if (rc < 0) throw new Error(`clearConstraint failed (rc=${rc})`);
     this._constraintActive = false;
     this._activeConstraintSpec = null;
     return rc;
@@ -603,59 +699,142 @@ export class AlienCandle {
 
   resetConstraint() {
     this._assertAlive();
-    if (typeof this._e.ac_wasm_constraint_reset !== 'function') {
-      throw new Error('ac_wasm_constraint_reset is not available in this WASM build');
+    if (!this._fsm || typeof this._fsm.ac_fsm_reset !== 'function') {
+      throw new Error('AlienFSM not loaded yet; call await ac.ensureFsm() first');
     }
-    const rc = this._e.ac_wasm_constraint_reset();
-    if (rc < 0) throw new Error(`resetConstraint failed (rc=${rc}) ${this._lastError()}`);
+    const rc = this._fsm.ac_fsm_reset();
+    if (rc < 0) throw new Error(`resetConstraint failed (rc=${rc})`);
     return rc;
   }
 
   getConstraintStats() {
     this._assertAlive();
-    if (typeof this._e.ac_wasm_constraint_stats !== 'function') {
-      return { active: false };
+    if (!this._fsm || typeof this._fsm.ac_fsm_stats !== 'function') {
+      return { active: false, fsmLoaded: false };
     }
-    return JSON.parse(this._readUtf8((p, c) => this._e.ac_wasm_constraint_stats(p, c), 256));
+    return JSON.parse(this._fsmReadUtf8((p, c) => this._fsm.ac_fsm_stats(p, c), 256));
   }
 
-  /**
-   * Reads the current token mask from WASM:
-   *   - `{ kind: 0 }` when unconstrained
-   *   - `{ kind: 1, ids: Uint32Array }` for sparse allowed token IDs
-   *   - `{ kind: 2, words: Uint32Array, validCount: number }` for dense bitset
-   */
   getConstraintMask() {
     this._assertAlive();
-    if (typeof this._e.ac_wasm_constraint_mask !== 'function') {
+    if (!this._fsm || typeof this._fsm.ac_fsm_mask !== 'function') {
       return { kind: 0 };
     }
-    const raw = this._readBytes((p, c) => this._e.ac_wasm_constraint_mask(p, c), 256);
+    const raw = this._fsmReadBytes((p, c) => this._fsm.ac_fsm_mask(p, c), 256);
     if (raw.byteLength < 8) return { kind: 0 };
     const words = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2);
     const kind = words[0];
     const count = words[1];
-    if (kind === 1) {
-      return { kind: 1, ids: words.slice(2, 2 + count) };
-    }
-    if (kind === 2) {
-      return { kind: 2, words: words.slice(2), validCount: count };
-    }
+    if (kind === 1) return { kind: 1, ids: words.slice(2, 2 + count) };
+    if (kind === 2) return { kind: 2, words: words.slice(2), validCount: count };
     return { kind: 0 };
   }
 
-  /**
-   * Advances the active constraint state by `tokenId`.
-   * Returns `0` (active), `1` (complete/free-text), or `-2` (no active constraint).
-   */
   advanceConstraint(tokenId) {
     this._assertAlive();
-    if (typeof this._e.ac_wasm_constraint_advance !== 'function') return -2;
-    const rc = this._e.ac_wasm_constraint_advance(tokenId | 0);
-    if (rc < 0 && rc !== -2) {
-      throw new Error(`advanceConstraint failed (rc=${rc}) ${this._lastError()}`);
-    }
+    if (!this._fsm || typeof this._fsm.ac_fsm_advance !== 'function') return -2;
+    const rc = this._fsm.ac_fsm_advance(tokenId | 0);
+    if (rc < 0 && rc !== -2) throw new Error(`advanceConstraint failed (rc=${rc})`);
     return rc;
+  }
+
+  async rollbackConstraint(steps = 1) {
+    this._assertAlive();
+    await this.ensureFsm();
+    const rc = this._fsm.ac_fsm_rollback(steps | 0);
+    if (rc < 0) throw new Error(`rollbackConstraint failed (rc=${rc})`);
+    return rc;
+  }
+
+  async verifyDraftTree(tokens, parents) {
+    this._assertAlive();
+    await this.ensureFsm();
+    const tArr = Int32Array.from(tokens || []);
+    const pArr = Int32Array.from(parents || []);
+    if (tArr.length === 0 || tArr.length !== pArr.length) {
+      throw new Error('verifyDraftTree expects equal non-empty tokens and parents arrays');
+    }
+    const tb = this._fsmAlloc(tArr.byteLength);
+    const pb = this._fsmAlloc(pArr.byteLength);
+    const ob = this._fsmAlloc(tArr.byteLength);
+    try {
+      new Uint8Array(this._fsm.memory.buffer, tb.p, tArr.byteLength).set(new Uint8Array(tArr.buffer));
+      new Uint8Array(this._fsm.memory.buffer, pb.p, pArr.byteLength).set(new Uint8Array(pArr.buffer));
+      const rc = this._fsm.ac_fsm_verify_draft_tree(tb.p, pb.p, tArr.length, ob.p, tArr.length);
+      if (rc < 0) throw new Error(`verifyDraftTree failed (rc=${rc})`);
+      const dv = new DataView(this._fsm.memory.buffer, ob.p, rc * 4);
+      const out = new Array(rc);
+      for (let i = 0; i < rc; i++) out[i] = dv.getInt32(i * 4, true) === 1;
+      return out;
+    } finally {
+      this._fsmFree(tb);
+      this._fsmFree(pb);
+      this._fsmFree(ob);
+    }
+  }
+
+  async injectSymbols({ symbols = [], indexMeta = {}, liveMeta = {} } = {}) {
+    this._assertAlive();
+    await this.ensureFsm();
+    const freshness = checkIndexFreshness(indexMeta, liveMeta);
+    const payload = buildSymbolInjectionPayload({ symbols, indexMeta, liveMeta });
+    const bytes = enc.encode(JSON.stringify(payload));
+    const rc = this._fsmWithBytes(bytes, (p, n) => this._fsm.ac_fsm_inject_symbols_json(p, n));
+    if (rc < 0) throw new Error(`injectSymbols failed (rc=${rc})`);
+    return {
+      staleWarning: rc === 1 || freshness.staleWarning,
+      warning: freshness.warning,
+      freshness,
+      symbolCount: payload.symbols.length,
+    };
+  }
+
+  // ---- P0 Code Mode: Prefix KV Cache, FIM & Fast-Apply Edit ----
+
+  enablePrefixCache(cfg = {}) {
+    this._assertAlive();
+    this._prefixCache = new PrefixKvCache(cfg);
+    return this._prefixCache.stats();
+  }
+
+  getPrefixCacheStats() {
+    if (!this._prefixCache) return null;
+    return this._prefixCache.stats();
+  }
+
+  async *fim({ prefix = '', suffix = '', template = 'qwen-fim', stopOnBalancedSexp = false, ...opts } = {}) {
+    this._assertAlive();
+    const prompt = formatFim(prefix, suffix, template);
+    let accum = '';
+    for await (const chunk of this.generate(prompt, opts)) {
+      accum += chunk.text;
+      yield chunk;
+      if (stopOnBalancedSexp && isBalancedSexp(prefix, accum).balanced) {
+        break;
+      }
+    }
+  }
+
+  async *edit({ source = '', instruction = '', editFormat = 'search-replace', predictedOutput, maxTokens = 128, draftK = 4, ...opts } = {}) {
+    this._assertAlive();
+    const prompt = `Format: ${editFormat}\nInstruction: ${instruction}\n\n${source}`;
+    if (predictedOutput && !this._modelLoadedOnWebGpu && typeof this._e.ac_wasm_spec_decode_predicted === 'function') {
+      const promptIds = this.encode(prompt);
+      const predIds = this.encode(String(predictedOutput));
+      const raw = this._readUtf8(
+        (op, oc) => this._withI32s(promptIds, (ip, il) =>
+          this._withI32s(predIds, (pp, pl) =>
+            this._e.ac_wasm_spec_decode_predicted(ip, il, pp, pl, maxTokens | 0, draftK | 0, op, oc))),
+        2048,
+      );
+      const parsed = JSON.parse(raw);
+      const text = this.decode(parsed.tokens || []);
+      yield { tokenId: parsed.tokens?.[0] ?? 0, text, tokPerSec: 0, specDecode: parsed };
+      return;
+    }
+    for await (const chunk of this.generate(prompt, { maxTokens, ...opts })) {
+      yield chunk;
+    }
   }
 
   resetKv() {
@@ -746,28 +925,52 @@ export class AlienCandle {
     const prevSpec = this._activeConstraintSpec;
     let installedTemp = false;
     if (tempSpec !== null) {
+      await this.ensureFsm();
       this.setConstraint(tempSpec);
       installedTemp = true;
     }
 
-    const useConstraintOnGpu = useWebGpu && this._constraintActive;
+    const useConstraint = Boolean(this._fsm && this._constraintActive);
     const t0 = nowMs();
+
+    // Optional .acstate LRU prefix cache restore on WASM when prefix matches
+    const prefixKey = (this._prefixCache && !useWebGpu && this.supportsKvSnapshot())
+      ? computePrefixKey(opts.modelDigest || 'ac-model', opts.tokenizerDigest || 'ac-tok', promptIds)
+      : null;
+    if (prefixKey) {
+      const cached = await this._prefixCache.get(prefixKey);
+      if (cached?.snapshot) {
+        try { this.loadKvSnapshot(cached.snapshot); } catch { /* ignore stale snap */ }
+      }
+    }
 
     try {
       let tok;
       if (useWebGpu) {
-        const allowedMask = useConstraintOnGpu ? this.getConstraintMask() : null;
+        const allowedMask = useConstraint ? this.getConstraintMask() : null;
         tok = await this._webgpu.prefill(
           promptIds,
           allowedMask ? { ...samplerOpts, allowedMask } : samplerOpts,
         );
+      } else if (useConstraint && typeof this._e.ac_wasm_prefill_masked === 'function') {
+        const rawMask = this._fsmReadMaskRaw();
+        tok = this._withI32s(promptIds, (p, n) => this._withBytes(rawMask, (mp, mn) =>
+          this._e.ac_wasm_prefill_masked(p, n, mp, mn, tm, topK | 0, pm, mm, rm, seed | 0),
+        ));
       } else {
         tok = this._withI32s(promptIds, (p, n) =>
           this._e.ac_wasm_prefill(p, n, tm, topK | 0, pm, mm, rm, seed | 0),
         );
       }
       if (tok < 0) throw new Error(`prefill failed (rc=${tok}) ${this._lastError()}`);
-      if (useConstraintOnGpu) this.advanceConstraint(tok);
+      if (useConstraint) this.advanceConstraint(tok);
+
+      if (prefixKey && this.supportsKvSnapshot()) {
+        try {
+          const snap = this.saveKvSnapshot();
+          await this._prefixCache.put(prefixKey, snap, { seqLen: promptIds.length, prefillMs: nowMs() - t0 });
+        } catch { /* ignore */ }
+      }
 
       const tDecStart = nowMs();
       const sd = (this._ggufVocab && (useWebGpu || !this.getInfo().has_tokenizer))
@@ -780,16 +983,21 @@ export class AlienCandle {
         if (signal?.aborted) break;
         if (i > 0) {
           if (useWebGpu) {
-            const allowedMask = useConstraintOnGpu ? this.getConstraintMask() : null;
+            const allowedMask = useConstraint ? this.getConstraintMask() : null;
             tok = await this._webgpu.step(
               tok,
               allowedMask ? { ...samplerOpts, seed: -1, allowedMask } : { ...samplerOpts, seed: -1 },
+            );
+          } else if (useConstraint && typeof this._e.ac_wasm_step_masked === 'function') {
+            const rawMask = this._fsmReadMaskRaw();
+            tok = this._withBytes(rawMask, (mp, mn) =>
+              this._e.ac_wasm_step_masked(tok, mp, mn, tm, topK | 0, pm, mm, rm, -1),
             );
           } else {
             tok = this._e.ac_wasm_step(tok, tm, topK | 0, pm, mm, rm, -1);
           }
           if (tok < 0) throw new Error(`step failed (rc=${tok}) ${this._lastError()}`);
-          if (useConstraintOnGpu) this.advanceConstraint(tok);
+          if (useConstraint) this.advanceConstraint(tok);
         }
         if (stopSet.has(tok)) break;
 

@@ -45,6 +45,16 @@ const KNOWN_SPECIAL_TOKENS = [
   '<|im_start|>',
   '<|im_end|>',
   '<|endoftext|>',
+  '<|fim_prefix|>',
+  '<|fim_suffix|>',
+  '<|fim_middle|>',
+  '<|fim_pad|>',
+  '<|file_sep|>',
+  '<fim_prefix>',
+  '<fim_suffix>',
+  '<fim_middle>',
+  '[PREFIX]',
+  '[SUFFIX]',
   '<s>',
   '</s>',
 ];
@@ -291,18 +301,89 @@ export function detectChatTemplate(headerOrTok) {
   return 'raw';
 }
 
+export const FIM_TEMPLATES = Object.freeze(['fim', 'qwen-fim', 'codestral-fim', 'starcoder-fim']);
+
 /**
- * Resolves exact stop token IDs for a given tokenizer and chat template.
+ * Formats a Fill-in-the-Middle (FIM) prompt across Qwen/Codestral/StarCoder token schemes.
+ */
+export function formatFim(prefix, suffix = '', template = 'qwen-fim') {
+  const p = String(prefix ?? '');
+  const s = String(suffix ?? '');
+  const tpl = String(template || 'qwen-fim').toLowerCase();
+  if (tpl === 'fim' || tpl === 'qwen-fim') {
+    return `<|fim_prefix|>${p}<|fim_suffix|>${s}<|fim_middle|>`;
+  }
+  if (tpl === 'codestral-fim') {
+    return `[SUFFIX]${s}[PREFIX]${p}`;
+  }
+  if (tpl === 'starcoder-fim') {
+    return `<fim_prefix>${p}<fim_suffix>${s}<fim_middle>`;
+  }
+  throw new Error(`Unsupported FIM template: "${template}" (expected one of ${FIM_TEMPLATES.join(', ')})`);
+}
+
+/**
+ * Checks whether (prefix + middle) has balanced (), [], and {} delimiters, ignoring
+ * double-quoted strings (with backslash escapes) and `;` line comments.
+ * Returns { balanced, depth, openCount, hasContent }.
+ */
+export function isBalancedSexp(prefix, middle) {
+  const full = `${String(prefix ?? '')}${String(middle ?? '')}`;
+  const mid = String(middle ?? '');
+  let stack = 0;
+  let parens = 0;
+  let brackets = 0;
+  let braces = 0;
+  let inStr = false;
+  let escaped = false;
+  let inComment = false;
+  let sawDelim = false;
+  for (let i = 0; i < full.length; i++) {
+    const ch = full[i];
+    if (inComment) {
+      if (ch === '\n') inComment = false;
+      continue;
+    }
+    if (inStr) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === ';') { inComment = true; continue; }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '(') { parens++; stack++; sawDelim = true; }
+    else if (ch === ')') { parens--; stack--; sawDelim = true; if (parens < 0) return { balanced: false, depth: stack, openCount: parens + brackets + braces, hasContent: mid.trim().length > 0, underflow: true }; }
+    else if (ch === '[') { brackets++; stack++; sawDelim = true; }
+    else if (ch === ']') { brackets--; stack--; sawDelim = true; if (brackets < 0) return { balanced: false, depth: stack, openCount: parens + brackets + braces, hasContent: mid.trim().length > 0, underflow: true }; }
+    else if (ch === '{') { braces++; stack++; sawDelim = true; }
+    else if (ch === '}') { braces--; stack--; sawDelim = true; if (braces < 0) return { balanced: false, depth: stack, openCount: parens + brackets + braces, hasContent: mid.trim().length > 0, underflow: true }; }
+  }
+  const hasContent = mid.trim().length > 0;
+  return {
+    balanced: hasContent && !inStr && stack === 0 && parens === 0 && brackets === 0 && braces === 0 && sawDelim,
+    depth: stack,
+    openCount: parens + brackets + braces,
+    hasContent,
+    inString: inStr,
+  };
+}
+
+/**
+ * Resolves exact stop token IDs for a given tokenizer and chat/FIM template.
  */
 export function getStopTokenIds(tok, template = 'raw') {
   const out = new Set();
   if (!tok) return [];
   if (Number.isInteger(tok.eosId) && tok.eosId >= 0) out.add(tok.eosId);
-  const candidates = template === 'llama3'
+  const tpl = String(template || 'raw').toLowerCase();
+  const candidates = tpl === 'llama3'
     ? ['<|eot_id|>', '<|end_of_text|>', '<|eom_id|>']
-    : (template === 'chatml'
+    : (tpl === 'chatml'
       ? ['<|im_end|>', '<|endoftext|>', '</s>']
-      : ['</s>', '<|endoftext|>', '<|end_of_text|>']);
+      : (FIM_TEMPLATES.includes(tpl)
+        ? ['<|endoftext|>', '<|file_sep|>', '<|fim_pad|>', '</s>', '<|end_of_text|>']
+        : ['</s>', '<|endoftext|>', '<|end_of_text|>']));
   for (const s of candidates) {
     const id = tok.tokenToId?.get(s);
     if (id !== undefined) out.add(id);

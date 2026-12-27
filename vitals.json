@@ -1,26 +1,26 @@
 {
   "schema_version": "1.0.0",
-  "evaluated_at": "2026-12-26T06:29:54.314Z",
+  "evaluated_at": "2026-12-27T00:27:16.303Z",
   "rubric_a": {
     "name": "Rubric A (7-Axis Engineering & Runtime Score)",
     "scale_max": 10,
     "weight_sum": 1,
-    "overall": 10,
+    "overall": 9.625,
     "axes": [
       {
         "id": "performance",
         "label": "Performance",
         "weight": 0.25,
         "max_points": 10,
-        "score": 10,
-        "weighted": 2.5,
+        "score": 8.5,
+        "weighted": 2.125,
         "sub_vitals": [
           {
             "probe": "wasm_synth_q8_ge_1000",
             "label": "WASM synthetic Q8_0 >= 1,000 tok/s",
             "max_points": 1.5,
-            "earned": 1.5,
-            "passed": true
+            "earned": 0,
+            "passed": false
           },
           {
             "probe": "wasm_window_sdpa_ge_10x",
@@ -860,32 +860,168 @@
       }
     ]
   },
+  "rubric_c": {
+    "name": "Rubric C (Code-First, Graph-Aware, Compiler-Verified Engine)",
+    "scale_max": 10,
+    "weight_sum": 1,
+    "overall": 10,
+    "axes": [
+      {
+        "id": "p0_core_code_mode",
+        "label": "P0 Core Code Mode",
+        "weight": 0.25,
+        "max_points": 10,
+        "score": 10,
+        "weighted": 2.5,
+        "sub_vitals": [
+          {
+            "probe": "fim_templates_4",
+            "label": "4 FIM templates + isBalancedSexp delimiter stop",
+            "max_points": 3.5,
+            "earned": 3.5,
+            "passed": true
+          },
+          {
+            "probe": "prefix_cache_lru",
+            "label": "Multi-entry .acstate LRU PrefixKvCache (+ OPFS)",
+            "max_points": 3.5,
+            "earned": 3.5,
+            "passed": true
+          },
+          {
+            "probe": "spec_decode_predicted",
+            "label": "Model-free SuffixDecoding + Predicted Outputs C-ABI",
+            "max_points": 3,
+            "earned": 3,
+            "passed": true
+          }
+        ]
+      },
+      {
+        "id": "p1_alien_fsm",
+        "label": "P1 Lazy AlienFSM Side-Module",
+        "weight": 0.3,
+        "max_points": 10,
+        "score": 10,
+        "weighted": 3,
+        "sub_vitals": [
+          {
+            "probe": "fsm_side_module_zero_imports",
+            "label": "Lazy alien_candle_fsm.wasm valid with 0 host imports",
+            "max_points": 3.5,
+            "earned": 3.5,
+            "passed": true
+          },
+          {
+            "probe": "core_wasm_decoupled_le_1mb",
+            "label": "Decoupled core alien_candle.wasm <= 1 MB raw & <= 350 KB gz",
+            "max_points": 3,
+            "earned": 3,
+            "passed": true
+          },
+          {
+            "probe": "code_grammars_4_and_undo",
+            "label": "4 code grammars + UndoJournal + CSR draft-tree verifier",
+            "max_points": 3.5,
+            "earned": 3.5,
+            "passed": true
+          }
+        ]
+      },
+      {
+        "id": "p2_codegraph_verify",
+        "label": "P2 Codegraph & Closed-Loop Verifier",
+        "weight": 0.25,
+        "max_points": 10,
+        "score": 10,
+        "weighted": 2.5,
+        "sub_vitals": [
+          {
+            "probe": "codegraph_context_packer",
+            "label": "Deterministic 1-2 hop context packer + freshness guard",
+            "max_points": 3.5,
+            "earned": 3.5,
+            "passed": true
+          },
+          {
+            "probe": "verify_loop_fail_closed",
+            "label": "Fail-closed --strict-types --caps none verifier loop",
+            "max_points": 3.5,
+            "earned": 3.5,
+            "passed": true
+          },
+          {
+            "probe": "rul_sqlite_quadratic_gate",
+            "label": "Companion rul-sqlite QuadraticAccumulator gate (PR #456)",
+            "max_points": 3,
+            "earned": 3,
+            "passed": true
+          }
+        ]
+      },
+      {
+        "id": "p3_types_rlvr_proofs",
+        "label": "P3 Types, RLVR & Lean 4 Proofs",
+        "weight": 0.2,
+        "max_points": 10,
+        "score": 10,
+        "weighted": 2,
+        "sub_vitals": [
+          {
+            "probe": "lean4_78_theorems_zero_sorry",
+            "label": "Lean 4 kernel-verified >= 78 theorems, 0 sorry",
+            "max_points": 4,
+            "earned": 4,
+            "passed": true
+          },
+          {
+            "probe": "type_constrain_prototype",
+            "label": "Type-constrained Alien-Core prototype + tests",
+            "max_points": 3,
+            "earned": 3,
+            "passed": true
+          },
+          {
+            "probe": "rlvr_trace_exporter",
+            "label": "JSONL RLVR trace exporter + reward scoring",
+            "max_points": 3,
+            "earned": 3,
+            "passed": true
+          }
+        ]
+      }
+    ]
+  },
   "probes": {
     "metrics": {
-      "wasm_raw_bytes": 1336336,
-      "wasm_gzip_bytes": 475867,
-      "wasm_raw_budget_bytes": 1572864,
-      "wasm_gzip_budget_bytes": 524288,
+      "wasm_raw_bytes": 895007,
+      "wasm_gzip_bytes": 326833,
+      "wasm_raw_budget_bytes": 1048576,
+      "wasm_gzip_budget_bytes": 350000,
+      "fsm_raw_bytes": 633456,
+      "fsm_gzip_bytes": 231250,
+      "fsm_host_imports": 0,
+      "fsm_export_count": 30,
       "wasm_pre_constrained_raw_bytes": 887769,
       "wasm_pre_constrained_gzip_bytes": 318151,
       "webgpu_wgsl_shader_count": 18,
-      "wasm_cold_init_ms": 0.258,
+      "wasm_cold_init_ms": 0.148,
       "wasm_host_imports": 0,
-      "wasm_export_count": 42,
-      "wasm_synth_q8_tok_s": 1177.82,
-      "wasm_window_sdpa_2048_x": 16.86,
+      "wasm_export_count": 38,
+      "wasm_synth_q8_tok_s": 928.37,
+      "wasm_window_sdpa_2048_x": 22.33,
       "cuda_t4_ladder_count": 4,
       "cpu_vs_rust_candle_x": 4.9,
       "gguf_quants_count": 6,
-      "formal_proof_count": 74,
+      "formal_proof_count": 78,
       "formal_proof_sorry_count": 0,
       "rulite_scc": 0,
       "rulite_hotspots": 0,
       "rulite_nested_loops": 0,
-      "test_files_count": 30,
+      "test_files_count": 37,
       "app_presets_total": 7,
       "app_presets_loadable": 7,
-      "ci_workflows_count": 1
+      "ci_workflows_count": 2
     },
     "bools": {
       "wasm_valid": true,
@@ -896,7 +1032,7 @@
       "wasm_raw_le_1mb": true,
       "wasm_compact_bundle": true,
       "zero_import_compact_wasm": true,
-      "wasm_synth_q8_ge_1000": true,
+      "wasm_synth_q8_ge_1000": false,
       "wasm_window_sdpa_ge_10x": true,
       "native_metal_splitk_and_sam": true,
       "metal_int8_kv_present": true,
@@ -946,7 +1082,19 @@
       "lean4_74_theorems_no_ghost": true,
       "constrained_3layer_modules": true,
       "wasm_42_exports_constrained": true,
-      "sdk_server_tools_response_format": true
+      "sdk_server_tools_response_format": true,
+      "fim_templates_4": true,
+      "prefix_cache_lru": true,
+      "spec_decode_predicted": true,
+      "fsm_side_module_zero_imports": true,
+      "core_wasm_decoupled_le_1mb": true,
+      "code_grammars_4_and_undo": true,
+      "codegraph_context_packer": true,
+      "verify_loop_fail_closed": true,
+      "rul_sqlite_quadratic_gate": true,
+      "lean4_78_theorems_zero_sorry": true,
+      "type_constrain_prototype": true,
+      "rlvr_trace_exporter": true
     }
   },
   "baseline": {
@@ -1893,27 +2041,27 @@
   },
   "current": {
     "schema_version": "1.0.0",
-    "evaluated_at": "2026-12-26T06:29:54.314Z",
+    "evaluated_at": "2026-12-27T00:27:16.303Z",
     "rubric_a": {
       "name": "Rubric A (7-Axis Engineering & Runtime Score)",
       "scale_max": 10,
       "weight_sum": 1,
-      "overall": 10,
+      "overall": 9.625,
       "axes": [
         {
           "id": "performance",
           "label": "Performance",
           "weight": 0.25,
           "max_points": 10,
-          "score": 10,
-          "weighted": 2.5,
+          "score": 8.5,
+          "weighted": 2.125,
           "sub_vitals": [
             {
               "probe": "wasm_synth_q8_ge_1000",
               "label": "WASM synthetic Q8_0 >= 1,000 tok/s",
               "max_points": 1.5,
-              "earned": 1.5,
-              "passed": true
+              "earned": 0,
+              "passed": false
             },
             {
               "probe": "wasm_window_sdpa_ge_10x",
@@ -2753,32 +2901,168 @@
         }
       ]
     },
+    "rubric_c": {
+      "name": "Rubric C (Code-First, Graph-Aware, Compiler-Verified Engine)",
+      "scale_max": 10,
+      "weight_sum": 1,
+      "overall": 10,
+      "axes": [
+        {
+          "id": "p0_core_code_mode",
+          "label": "P0 Core Code Mode",
+          "weight": 0.25,
+          "max_points": 10,
+          "score": 10,
+          "weighted": 2.5,
+          "sub_vitals": [
+            {
+              "probe": "fim_templates_4",
+              "label": "4 FIM templates + isBalancedSexp delimiter stop",
+              "max_points": 3.5,
+              "earned": 3.5,
+              "passed": true
+            },
+            {
+              "probe": "prefix_cache_lru",
+              "label": "Multi-entry .acstate LRU PrefixKvCache (+ OPFS)",
+              "max_points": 3.5,
+              "earned": 3.5,
+              "passed": true
+            },
+            {
+              "probe": "spec_decode_predicted",
+              "label": "Model-free SuffixDecoding + Predicted Outputs C-ABI",
+              "max_points": 3,
+              "earned": 3,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "p1_alien_fsm",
+          "label": "P1 Lazy AlienFSM Side-Module",
+          "weight": 0.3,
+          "max_points": 10,
+          "score": 10,
+          "weighted": 3,
+          "sub_vitals": [
+            {
+              "probe": "fsm_side_module_zero_imports",
+              "label": "Lazy alien_candle_fsm.wasm valid with 0 host imports",
+              "max_points": 3.5,
+              "earned": 3.5,
+              "passed": true
+            },
+            {
+              "probe": "core_wasm_decoupled_le_1mb",
+              "label": "Decoupled core alien_candle.wasm <= 1 MB raw & <= 350 KB gz",
+              "max_points": 3,
+              "earned": 3,
+              "passed": true
+            },
+            {
+              "probe": "code_grammars_4_and_undo",
+              "label": "4 code grammars + UndoJournal + CSR draft-tree verifier",
+              "max_points": 3.5,
+              "earned": 3.5,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "p2_codegraph_verify",
+          "label": "P2 Codegraph & Closed-Loop Verifier",
+          "weight": 0.25,
+          "max_points": 10,
+          "score": 10,
+          "weighted": 2.5,
+          "sub_vitals": [
+            {
+              "probe": "codegraph_context_packer",
+              "label": "Deterministic 1-2 hop context packer + freshness guard",
+              "max_points": 3.5,
+              "earned": 3.5,
+              "passed": true
+            },
+            {
+              "probe": "verify_loop_fail_closed",
+              "label": "Fail-closed --strict-types --caps none verifier loop",
+              "max_points": 3.5,
+              "earned": 3.5,
+              "passed": true
+            },
+            {
+              "probe": "rul_sqlite_quadratic_gate",
+              "label": "Companion rul-sqlite QuadraticAccumulator gate (PR #456)",
+              "max_points": 3,
+              "earned": 3,
+              "passed": true
+            }
+          ]
+        },
+        {
+          "id": "p3_types_rlvr_proofs",
+          "label": "P3 Types, RLVR & Lean 4 Proofs",
+          "weight": 0.2,
+          "max_points": 10,
+          "score": 10,
+          "weighted": 2,
+          "sub_vitals": [
+            {
+              "probe": "lean4_78_theorems_zero_sorry",
+              "label": "Lean 4 kernel-verified >= 78 theorems, 0 sorry",
+              "max_points": 4,
+              "earned": 4,
+              "passed": true
+            },
+            {
+              "probe": "type_constrain_prototype",
+              "label": "Type-constrained Alien-Core prototype + tests",
+              "max_points": 3,
+              "earned": 3,
+              "passed": true
+            },
+            {
+              "probe": "rlvr_trace_exporter",
+              "label": "JSONL RLVR trace exporter + reward scoring",
+              "max_points": 3,
+              "earned": 3,
+              "passed": true
+            }
+          ]
+        }
+      ]
+    },
     "probes": {
       "metrics": {
-        "wasm_raw_bytes": 1336336,
-        "wasm_gzip_bytes": 475867,
-        "wasm_raw_budget_bytes": 1572864,
-        "wasm_gzip_budget_bytes": 524288,
+        "wasm_raw_bytes": 895007,
+        "wasm_gzip_bytes": 326833,
+        "wasm_raw_budget_bytes": 1048576,
+        "wasm_gzip_budget_bytes": 350000,
+        "fsm_raw_bytes": 633456,
+        "fsm_gzip_bytes": 231250,
+        "fsm_host_imports": 0,
+        "fsm_export_count": 30,
         "wasm_pre_constrained_raw_bytes": 887769,
         "wasm_pre_constrained_gzip_bytes": 318151,
         "webgpu_wgsl_shader_count": 18,
-        "wasm_cold_init_ms": 0.258,
+        "wasm_cold_init_ms": 0.148,
         "wasm_host_imports": 0,
-        "wasm_export_count": 42,
-        "wasm_synth_q8_tok_s": 1177.82,
-        "wasm_window_sdpa_2048_x": 16.86,
+        "wasm_export_count": 38,
+        "wasm_synth_q8_tok_s": 928.37,
+        "wasm_window_sdpa_2048_x": 22.33,
         "cuda_t4_ladder_count": 4,
         "cpu_vs_rust_candle_x": 4.9,
         "gguf_quants_count": 6,
-        "formal_proof_count": 74,
+        "formal_proof_count": 78,
         "formal_proof_sorry_count": 0,
         "rulite_scc": 0,
         "rulite_hotspots": 0,
         "rulite_nested_loops": 0,
-        "test_files_count": 30,
+        "test_files_count": 37,
         "app_presets_total": 7,
         "app_presets_loadable": 7,
-        "ci_workflows_count": 1
+        "ci_workflows_count": 2
       },
       "bools": {
         "wasm_valid": true,
@@ -2789,7 +3073,7 @@
         "wasm_raw_le_1mb": true,
         "wasm_compact_bundle": true,
         "zero_import_compact_wasm": true,
-        "wasm_synth_q8_ge_1000": true,
+        "wasm_synth_q8_ge_1000": false,
         "wasm_window_sdpa_ge_10x": true,
         "native_metal_splitk_and_sam": true,
         "metal_int8_kv_present": true,
@@ -2839,7 +3123,19 @@
         "lean4_74_theorems_no_ghost": true,
         "constrained_3layer_modules": true,
         "wasm_42_exports_constrained": true,
-        "sdk_server_tools_response_format": true
+        "sdk_server_tools_response_format": true,
+        "fim_templates_4": true,
+        "prefix_cache_lru": true,
+        "spec_decode_predicted": true,
+        "fsm_side_module_zero_imports": true,
+        "core_wasm_decoupled_le_1mb": true,
+        "code_grammars_4_and_undo": true,
+        "codegraph_context_packer": true,
+        "verify_loop_fail_closed": true,
+        "rul_sqlite_quadratic_gate": true,
+        "lean4_78_theorems_zero_sorry": true,
+        "type_constrain_prototype": true,
+        "rlvr_trace_exporter": true
       }
     }
   }

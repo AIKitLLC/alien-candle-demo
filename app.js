@@ -29,7 +29,21 @@ let isGenerating = false;
 
 const CONSTRAINT_PRESETS = {
   tool_call: {
-    label: 'Tool-Call Agent (TagDispatch + gproj Γ-slots)',
+    label: 'Tool-Call Agent (Direct JSON · gproj Γ-slots)',
+    prompt: 'Return a JSON tool call for get_weather with city Paris and unit c.',
+    spec: {
+      mode: 'tool_call',
+      open: '',
+      close: '',
+      tools: [
+        { name: 'get_weather', args: { city: { type: 'string' }, unit: { enum: ['c', 'f'] } }, required: ['city'] },
+        { name: 'search_docs', args: { query: { type: 'string' }, limit: { type: 'number' } }, required: ['query'] },
+        { name: 'calc_tax', args: { amount: { type: 'number' }, region: { type: 'string' } }, required: ['amount', 'region'] },
+      ],
+    },
+  },
+  tag_dispatch_tool: {
+    label: 'TagDispatch (<tool_call> + gproj Γ-slots)',
     prompt: 'Call get_weather for Paris in Celsius inside <tool_call>...</tool_call>.',
     spec: {
       mode: 'tool_call',
@@ -80,6 +94,21 @@ const CONSTRAINT_PRESETS = {
       candidates: ['Paris', 'Tokyo', 'Hanoi', 'Berlin', 'London'],
       eos: true,
     },
+  },
+  search_replace: {
+    label: 'Search/Replace Edit (AlienFSM)',
+    prompt: 'Replace foo with bar using <<<SEARCH ... === ... >>>REPLACE.',
+    spec: { mode: 'search-replace' },
+  },
+  unified_diff: {
+    label: 'Unified Diff Edit (AlienFSM)',
+    prompt: 'Return a unified diff renaming foo to bar in a/file.aln.',
+    spec: { mode: 'unified-diff' },
+  },
+  alien_core: {
+    label: 'Alien-Core DPDA (--caps none)',
+    prompt: 'Write a pure Alien expression adding two i64 numbers.',
+    spec: { mode: 'alien-core' },
   },
 };
 
@@ -1396,12 +1425,13 @@ function validateConstrainedOutput(mode, spec, text) {
       return { valid: false, ghostCount: 1, ghosts: ['invalid_json'], detail: 'invalid JSON syntax' };
     }
   }
-  if (mode === 'tool_call') {
-    const open = spec?.open || '<tool_call>';
-    const close = spec?.close || '</tool_call>';
-    const i0 = s.indexOf(open);
-    const i1 = s.indexOf(close, i0 >= 0 ? i0 + open.length : 0);
-    const inner = (i0 >= 0 && i1 > i0) ? s.slice(i0 + open.length, i1).trim() : s;
+  if (mode === 'tool_call' || mode === 'tag_dispatch_tool') {
+    const open = spec?.open ?? '';
+    const close = spec?.close ?? '';
+    const hasWrap = open.length > 0 && close.length > 0;
+    const i0 = hasWrap ? s.indexOf(open) : 0;
+    const i1 = hasWrap ? s.indexOf(close, i0 >= 0 ? i0 + open.length : 0) : s.length;
+    const inner = (hasWrap && i0 >= 0 && i1 > i0) ? s.slice(i0 + open.length, i1).trim() : s;
     try {
       const call = JSON.parse(inner);
       const tools = Array.isArray(spec?.tools) ? spec.tools : [];
@@ -1421,11 +1451,25 @@ function validateConstrainedOutput(mode, spec, text) {
           }
         }
       }
-      const wrapped = i0 >= 0 && i1 > i0;
+      const wrapped = hasWrap ? (i0 >= 0 && i1 > i0) : true;
       return { valid: wrapped && ghosts.length === 0, ghostCount: ghosts.length, ghosts, detail: ghosts.length === 0 ? (wrapped ? 'valid tool_call' : 'missing wrapper tags') : ghosts.join(', ') };
     } catch {
       return { valid: false, ghostCount: 1, ghosts: ['invalid_tool_json'], detail: 'invalid tool JSON' };
     }
+  }
+  if (mode === 'search_replace') {
+    const ok = s.includes('<<<SEARCH') && s.includes('===') && s.includes('>>>REPLACE');
+    return { valid: ok, ghostCount: ok ? 0 : 1, ghosts: ok ? [] : ['bad_search_replace'], detail: ok ? 'valid search-replace' : 'missing delimiters' };
+  }
+  if (mode === 'unified_diff') {
+    const ok = s.includes('--- ') && s.includes('+++ ') && s.includes('@@ ');
+    return { valid: ok, ghostCount: ok ? 0 : 1, ghosts: ok ? [] : ['bad_unified_diff'], detail: ok ? 'valid unified-diff' : 'missing hunk header' };
+  }
+  if (mode === 'alien_core') {
+    const badCap = /\bffi-|\bsyscall\b|!ffi|--caps\s+all/.test(s);
+    const bal = (() => { let d = 0; for (const ch of s) { if (ch === '(') d++; else if (ch === ')') d--; if (d < 0) return false; } return d === 0 && s.includes('('); })();
+    const ghosts = badCap ? ['forbidden_cap'] : (bal ? [] : ['unbalanced_sexp']);
+    return { valid: !badCap && bal, ghostCount: ghosts.length, ghosts, detail: ghosts.length === 0 ? 'valid alien-core' : ghosts.join(', ') };
   }
   if (mode === 'sql') {
     const tables = spec?.tables || {};
@@ -1580,13 +1624,13 @@ if ($('btnCompareConstrained')) {
       $('cmpConMeta').textContent = `${res.constrained.tokS} tok/s · ${res.constrained.genIds.length} tok · ${res.compileMs} ms compile`;
       $('cmpConBadges').innerHTML = `
         <span class="cmp-badge ${conV.valid ? 'ok' : 'err'}">Valid Structure ${conV.valid ? '✓' : '✗'}</span>
-        <span class="cmp-badge ok">Ghost Symbols: 0</span>
+        <span class="cmp-badge ${conV.ghostCount === 0 ? 'ok' : 'err'}">Ghost Symbols: ${conV.ghostCount}</span>
         <span class="cmp-badge">${maskUs} µs/tok mask</span>
         <span class="cmp-badge">${cacheHits} cache hits</span>
         <span class="cmp-badge lean">Lean 4 No-Ghost Verified</span>`;
 
       updateModelCards(res.info);
-      setStatus('ready', `Comparison complete (${res.backend.toUpperCase()}): Free ghosts=${freeV.ghostCount}, Constrained ghosts=0, mask=${maskUs} µs/tok`);
+      setStatus('ready', `Comparison complete (${res.backend.toUpperCase()}): Free ghosts=${freeV.ghostCount}, Constrained ghosts=${conV.ghostCount}, mask=${maskUs} µs/tok`);
     } catch (err) {
       $('cmpConOut').textContent = `Error: ${err.message}`;
       setStatus('err', `Constrained compare error: ${err.message}`);
@@ -1928,7 +1972,12 @@ function wireDropzone(zoneId, inputId, onFile) {
   const z = $(zoneId);
   const inp = $(inputId);
   z.addEventListener('click', () => inp.click());
-  inp.addEventListener('change', () => { if (inp.files[0]) onFile(inp.files[0]); });
+  inp.addEventListener('change', () => {
+    const file = inp.files[0];
+    // Allow reloading the same GGUF after switching backends.
+    inp.value = '';
+    if (file) onFile(file);
+  });
   z.addEventListener('dragover', (ev) => { ev.preventDefault(); z.classList.add('drag'); });
   z.addEventListener('dragleave', () => z.classList.remove('drag'));
   z.addEventListener('drop', (ev) => {
@@ -2085,7 +2134,14 @@ function renderLiveBench(res) {
         <td class="num">tool=${gp.ghost_tool}/${gp.trials} · sql=${gp.ghost_sql}/${gp.trials}</td>
         <td class="num">${gp.total_ms} ms · ${gp.cache_hits} cache hits</td>
         <td class="${noGhostOk ? 'win' : ''}">${noGhostOk ? 'PASS · 0/50 Ghost' : 'FAIL'}</td>
-      </tr>`;
+      </tr>${res.code_grammars ? `
+      <tr>
+        <td class="accent">Suite 12</td>
+        <td>AlienFSM Code Grammars + UndoJournal + TypeEnv</td>
+        <td class="num">sr=${res.code_grammars.search_replace_ok} · ud=${res.code_grammars.unified_diff_ok} · ac=${res.code_grammars.alien_core_ok}</td>
+        <td class="num">${res.code_grammars.total_ms} ms · undo=${res.code_grammars.undo_rollback_ok}</td>
+        <td class="win">${(res.code_grammars.search_replace_ok && res.code_grammars.unified_diff_ok && res.code_grammars.alien_core_ok && res.code_grammars.undo_rollback_ok) ? 'PASS · Lazy FSM' : 'FAIL'}</td>
+      </tr>` : ''}`;
   }
 }
 
@@ -2094,7 +2150,8 @@ function renderReferenceBench(data) {
   refBench = data;
   const w = data.wasm;
   const n = data.native;
-  $('badgeWasmSize').textContent = `WASM ${fmtBytes(w.environment.raw_bytes)} (${fmtBytes(w.environment.gzip_bytes)} gz)`;
+  const fsmBytes = w.fsm?.raw_bytes ? ` · FSM ${fmtBytes(w.fsm.raw_bytes)} lazy` : '';
+  $('badgeWasmSize').textContent = `Core ${fmtBytes(w.environment.raw_bytes)} (${fmtBytes(w.environment.gzip_bytes)} gz)${fsmBytes}`;
 
   // Mount Hero Speed Ball Race immediately
   heroRace = new SpeedRaceWidget($('heroRaceMount'), {
@@ -2281,10 +2338,14 @@ function renderVitalsScorecard(payload) {
 
   hero.innerHTML =
     makeCard('rubric-a', curr.rubric_a.name || 'Rubric A (0–10)', 'Reviewer Rubric A · Weighted', base.rubric_a.overall, curr.rubric_a.overall, curr.rubric_a.scale_max || 10, '') +
-    makeCard('rubric-b', curr.rubric_b.name || 'Rubric B (L0–L5)', 'Reviewer Rubric B · Maturity', base.rubric_b.overall, curr.rubric_b.overall, curr.rubric_b.scale_max || 5, 'L');
+    makeCard('rubric-b', curr.rubric_b.name || 'Rubric B (L0–L5)', 'Reviewer Rubric B · Maturity', base.rubric_b.overall, curr.rubric_b.overall, curr.rubric_b.scale_max || 5, 'L') +
+    (curr.rubric_c ? makeCard('rubric-c', curr.rubric_c.name || 'Rubric C (0–10)', 'Code-First · RFC #1–#4', (base.rubric_c || curr.rubric_c).overall, curr.rubric_c.overall, curr.rubric_c.scale_max || 10, '') : '');
 
   renderAxisList('vitalsRubricA', curr.rubric_a, base.rubric_a);
   renderAxisList('vitalsRubricB', curr.rubric_b, base.rubric_b);
+  if (curr.rubric_c && $('vitalsRubricC')) {
+    renderAxisList('vitalsRubricC', curr.rubric_c, base.rubric_c || curr.rubric_c);
+  }
 
   const issues = deriveIssuesFromVitals(curr, payload.issues);
   const closedCnt = issues.filter((x) => x.status === 'closed').length;

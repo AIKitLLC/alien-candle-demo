@@ -6,6 +6,9 @@ export type ChatTemplate = 'raw' | 'chatml' | 'llama3';
 export interface AlienCandleCreateOptions {
   wasmUrl?: string | URL;
   wasmBytes?: Uint8Array | ArrayBuffer;
+  fsmUrl?: string | URL;
+  fsmBytes?: Uint8Array | ArrayBuffer;
+  preloadFsm?: boolean;
   backend?: BackendPreference;
   cache?: boolean;
 }
@@ -38,7 +41,17 @@ export interface ChatMessage {
   content: string;
 }
 
-export type ConstraintMode = 'trie' | 'json_schema' | 'tag_dispatch' | 'tool_call' | 'sql' | 'vars';
+export type ConstraintMode =
+  | 'trie'
+  | 'json_schema'
+  | 'tag_dispatch'
+  | 'tool_call'
+  | 'sql'
+  | 'vars'
+  | 'search-replace'
+  | 'unified-diff'
+  | 'alien-core'
+  | 'alien-h';
 
 export interface ConstraintSpec {
   mode: ConstraintMode;
@@ -138,7 +151,26 @@ export interface ModelInfo {
   [key: string]: unknown;
 }
 
+export type FimTemplate = 'fim' | 'qwen-fim' | 'codestral-fim' | 'starcoder-fim';
+
+export interface FimOptions extends GenerateOptions {
+  prefix: string;
+  suffix?: string;
+  template?: FimTemplate;
+  stopOnBalancedSexp?: boolean;
+}
+
+export interface EditOptions extends GenerateOptions {
+  source: string;
+  instruction?: string;
+  editFormat?: 'search-replace' | 'unified-diff' | 'full-file';
+  predictedOutput?: string;
+  draftK?: number;
+}
+
 export function formatChat(messages: ChatMessage[], template?: ChatTemplate): string;
+export function formatFim(prefix: string, suffix?: string, template?: FimTemplate): string;
+export function isBalancedSexp(prefix: string, middle: string): { balanced: boolean; depth: number; openCount: number; hasContent: boolean; inString: boolean };
 export function encodeVocabBin(tokens: string[]): Uint8Array;
 export function buildConstraintSpecFromOpts(opts?: {
   tools?: ToolDefinition[];
@@ -157,10 +189,18 @@ export class AlienCandle {
   initSynthetic(cfg?: SyntheticConfig): Promise<ModelInfo>;
   loadGGUF(source: Uint8Array | ArrayBuffer | URL | string, options?: LoadGgufOptions): Promise<ModelInfo>;
   loadTokenizer(source: Uint8Array | ArrayBuffer | URL | string): Promise<{ vocab: number; info: ModelInfo }>;
+  ensureFsm(): Promise<unknown>;
   setVocab(tokens: string[] | Uint8Array): number;
   setConstraint(spec: string | ConstraintSpec): number;
   clearConstraint(): number;
   resetConstraint(): number;
+  rollbackConstraint(steps?: number): Promise<number>;
+  verifyDraftTree(tokens: number[], parents: number[]): Promise<boolean[]>;
+  injectSymbols(opts: { symbols?: string[]; indexMeta?: Record<string, unknown>; liveMeta?: Record<string, unknown> }): Promise<{ staleWarning: boolean; warning: string; symbolCount: number }>;
+  enablePrefixCache(cfg?: Record<string, unknown>): Record<string, unknown>;
+  getPrefixCacheStats(): Record<string, unknown> | null;
+  fim(opts: FimOptions): AsyncGenerator<TokenChunk, void, unknown>;
+  edit(opts: EditOptions): AsyncGenerator<TokenChunk, void, unknown>;
   getConstraintStats(): ConstraintStats;
   getConstraintMask(): ConstraintMask;
   advanceConstraint(tokenId: number): number;

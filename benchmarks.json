@@ -3,20 +3,27 @@
     "environment": {
       "runtime": "Node.js v24.19.0 (V8 WASM v128 SIMD)",
       "target": "wasm32-unknown-unknown",
-      "raw_bytes": 1336336,
-      "gzip_bytes": 475206,
-      "cold_init_ms": 1.82,
+      "raw_bytes": 895007,
+      "gzip_bytes": 326390,
+      "cold_init_ms": 4.56,
       "host_imports": 0,
-      "measured_at": "2026-12-26T06:29:21.661Z"
+      "measured_at": "2026-12-27T00:27:15.782Z"
+    },
+    "fsm": {
+      "raw_bytes": 633456,
+      "gzip_bytes": 230856,
+      "cold_init_ms": 2.32,
+      "host_imports": 0,
+      "export_count": 30
     },
     "synthetic_llama": [
       {
         "mode": "F32",
         "quant_mode": 0,
         "tokens": 16,
-        "total_ms": 28.11,
-        "ms_per_tok": 1.76,
-        "tok_s": 569.12,
+        "total_ms": 40.74,
+        "ms_per_tok": 2.55,
+        "tok_s": 392.74,
         "weight_bytes": 2228224,
         "total_bytes": 2228224,
         "compression_x": 1,
@@ -26,9 +33,9 @@
         "mode": "Q8_0",
         "quant_mode": 1,
         "tokens": 16,
-        "total_ms": 13.58,
-        "ms_per_tok": 0.85,
-        "tok_s": 1177.82,
+        "total_ms": 17.23,
+        "ms_per_tok": 1.08,
+        "tok_s": 928.37,
         "weight_bytes": 557056,
         "total_bytes": 626688,
         "compression_x": 4,
@@ -38,9 +45,9 @@
         "mode": "Q4_LUT",
         "quant_mode": 2,
         "tokens": 16,
-        "total_ms": 16.41,
-        "ms_per_tok": 1.03,
-        "tok_s": 974.79,
+        "total_ms": 20.78,
+        "ms_per_tok": 1.3,
+        "tok_s": 770.05,
         "weight_bytes": 278528,
         "total_bytes": 294912,
         "compression_x": 8,
@@ -50,9 +57,9 @@
         "mode": "Q4_LUT+FWHT64",
         "quant_mode": 3,
         "tokens": 16,
-        "total_ms": 19.36,
-        "ms_per_tok": 1.21,
-        "tok_s": 826.46,
+        "total_ms": 34.65,
+        "ms_per_tok": 2.17,
+        "tok_s": 461.8,
         "weight_bytes": 278528,
         "total_bytes": 294912,
         "compression_x": 8,
@@ -62,9 +69,9 @@
         "mode": "Ternary-1.58b",
         "quant_mode": 4,
         "tokens": 16,
-        "total_ms": 17.11,
-        "ms_per_tok": 1.07,
-        "tok_s": 935.01,
+        "total_ms": 24.82,
+        "ms_per_tok": 1.55,
+        "tok_s": 644.65,
         "weight_bytes": 139264,
         "total_bytes": 155648,
         "compression_x": 16,
@@ -79,7 +86,7 @@
         "compression_x": 1,
         "rmse": 0,
         "matmul_max_diff": 2.98e-8,
-        "roundtrip_us": 79.1
+        "roundtrip_us": 78.1
       },
       {
         "name": "F16",
@@ -88,7 +95,7 @@
         "compression_x": 2,
         "rmse": 0.00002023,
         "matmul_max_diff": 2.98e-8,
-        "roundtrip_us": 195.5
+        "roundtrip_us": 193.4
       },
       {
         "name": "Q8_0",
@@ -97,7 +104,7 @@
         "compression_x": 3.76,
         "rmse": 0.0004742,
         "matmul_max_diff": 2.98e-8,
-        "roundtrip_us": 119.1
+        "roundtrip_us": 124.1
       },
       {
         "name": "Q6_K",
@@ -106,7 +113,7 @@
         "compression_x": 4.88,
         "rmse": 0.001726,
         "matmul_max_diff": 2.98e-8,
-        "roundtrip_us": 170
+        "roundtrip_us": 158.7
       },
       {
         "name": "Q4_K",
@@ -115,7 +122,7 @@
         "compression_x": 7.11,
         "rmse": 0.007337,
         "matmul_max_diff": 3.353e-8,
-        "roundtrip_us": 159.2
+        "roundtrip_us": 164.7
       },
       {
         "name": "Q4_0",
@@ -124,91 +131,91 @@
         "compression_x": 7.11,
         "rmse": 0.007733,
         "matmul_max_diff": 2.98e-8,
-        "roundtrip_us": 94.1
+        "roundtrip_us": 117.8
       }
     ],
     "pvec_kv_scaling": [
       {
         "seq_len": 64,
-        "total_ms": 0.114,
-        "us_per_tok": 1.78
+        "total_ms": 0.108,
+        "us_per_tok": 1.69
       },
       {
         "seq_len": 256,
-        "total_ms": 0.426,
-        "us_per_tok": 1.66
+        "total_ms": 0.409,
+        "us_per_tok": 1.6
       },
       {
         "seq_len": 1024,
-        "total_ms": 1.037,
-        "us_per_tok": 1.01
+        "total_ms": 1.531,
+        "us_per_tok": 1.5
       },
       {
         "seq_len": 4096,
-        "total_ms": 3.668,
-        "us_per_tok": 0.9
+        "total_ms": 3.623,
+        "us_per_tok": 0.88
       }
     ],
     "sdpa_scaling": [
       {
         "seq_len": 64,
-        "exact_ms": 0.296,
-        "window_ms": 0.174,
-        "speedup_x": 1.7
+        "exact_ms": 0.472,
+        "window_ms": 0.214,
+        "speedup_x": 2.21
       },
       {
         "seq_len": 256,
-        "exact_ms": 1.152,
-        "window_ms": 0.211,
-        "speedup_x": 5.46
+        "exact_ms": 1.267,
+        "window_ms": 0.223,
+        "speedup_x": 5.68
       },
       {
         "seq_len": 1024,
-        "exact_ms": 4.632,
-        "window_ms": 0.37,
-        "speedup_x": 12.51
+        "exact_ms": 6.696,
+        "window_ms": 0.379,
+        "speedup_x": 17.67
       },
       {
         "seq_len": 2048,
-        "exact_ms": 9.401,
-        "window_ms": 0.558,
-        "speedup_x": 16.86
+        "exact_ms": 13.224,
+        "window_ms": 0.592,
+        "speedup_x": 22.33
       }
     ],
     "topk_scaling": [
       {
         "k": 16,
-        "hist256_ms": 0.81,
-        "partial_select_ms": 0.21,
+        "hist256_ms": 0.9,
+        "partial_select_ms": 0.22,
         "winner": "partial-select",
-        "ratio_ps_over_hist": 0.26
+        "ratio_ps_over_hist": 0.25
       },
       {
         "k": 64,
-        "hist256_ms": 0.43,
-        "partial_select_ms": 0.22,
+        "hist256_ms": 0.46,
+        "partial_select_ms": 0.24,
         "winner": "partial-select",
-        "ratio_ps_over_hist": 0.52
+        "ratio_ps_over_hist": 0.53
       },
       {
         "k": 200,
-        "hist256_ms": 0.45,
-        "partial_select_ms": 0.27,
+        "hist256_ms": 0.47,
+        "partial_select_ms": 0.29,
         "winner": "partial-select",
-        "ratio_ps_over_hist": 0.61
+        "ratio_ps_over_hist": 0.62
       },
       {
         "k": 1000,
-        "hist256_ms": 0.6,
-        "partial_select_ms": 0.54,
+        "hist256_ms": 0.67,
+        "partial_select_ms": 0.56,
         "winner": "partial-select",
-        "ratio_ps_over_hist": 0.89
+        "ratio_ps_over_hist": 0.84
       }
     ],
     "spec_decode": {
       "draft_k": 4,
       "tokens": 32,
-      "total_ms": 90.82,
+      "total_ms": 107.17,
       "drafted": 8,
       "accepted": 5,
       "steps": 27,
@@ -219,11 +226,11 @@
       "vocab": 49152,
       "input_bytes": 10900,
       "tokens": 2801,
-      "load_ms": 94.96,
-      "encode_ms": 0.935,
-      "encode_mb_s": 11.66,
-      "decode_ms": 0.098,
-      "decode_mtok_s": 28.47,
+      "load_ms": 351.08,
+      "encode_ms": 2.022,
+      "encode_mb_s": 5.39,
+      "decode_ms": 0.094,
+      "decode_mtok_s": 29.82,
       "roundtrip_ok": true
     },
     "constrained_decoding": {
@@ -233,7 +240,7 @@
         "valid_count": 4,
         "mask_kind": 1,
         "lookups": 1000,
-        "total_ms": 2.27
+        "total_ms": 4.66
       },
       "tag_dispatch": {
         "iters": 50,
@@ -242,7 +249,7 @@
         "cache_hits": 2,
         "cache_misses": 2,
         "captured_count": 50,
-        "total_ms": 2.3
+        "total_ms": 4.39
       },
       "gproj_noghost": {
         "trials": 50,
@@ -250,48 +257,33 @@
         "ghost_sql": 0,
         "cache_hits": 2,
         "cache_misses": 6,
-        "total_ms": 3.95
+        "total_ms": 4.81
+      },
+      "code_grammars": {
+        "search_replace_ok": true,
+        "unified_diff_ok": true,
+        "alien_core_ok": true,
+        "undo_rollback_ok": true,
+        "type_heads_i64": 4,
+        "total_ms": 0.22
       },
       "synthetic_llama_16tok": {
         "tokens": 16,
-        "unconstrained_ms": 18.96,
-        "constrained_ms": 20.47,
-        "overhead_x": 1.079
+        "unconstrained_ms": 27.96,
+        "constrained_ms": 39.63,
+        "overhead_x": 1.418
       }
-    },
-    "real_model_direct_q4_0": {
-      "model": "SmolLM2-135M-Instruct-Q4_0.gguf",
-      "weight_bytes": 89966592,
-      "load_ms": 82.4,
-      "wasm_mem_mib": 317.56,
-      "decode_tok_s": 9.76,
-      "raw_decode_tok_s": 8.43,
-      "browser_wasm_decode_tok_s": 9.04,
-      "browser_wasm_prefill_ms": 2335.8,
-      "qmode": 5,
-      "chunked_ingest": true,
-      "wasm_max_mib": 2048
-    },
-    "webgpu_browser_chat": {
-      "model": "SmolLM2-135M-Instruct-Q4_0.gguf",
-      "turn1_decode_tok_s": 100.17,
-      "turn1_prefill_ms": 171.5,
-      "turn2_decode_tok_s": 99.69,
-      "turn2_prefill_ms": 112.2,
-      "opfs_switch_ms": 541.4,
-      "console_errors": 0,
-      "wgsl_shaders": 16
     }
   },
   "native": {
     "verification": {
-      "test_suites": 27,
+      "test_suites": 28,
       "format_clean": true,
-      "lean_theorems": 74,
+      "lean_theorems": 78,
       "lean_sorry": 0,
       "hf_tokenizer_diff": "279/279 EXACT",
-      "rulite_nodes": 2421,
-      "rulite_edges": 9195,
+      "rulite_nodes": 2247,
+      "rulite_edges": 8493,
       "rulite_scc": 0,
       "rulite_hotspots": 0,
       "rulite_nested_loops": 0,
