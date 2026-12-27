@@ -208,7 +208,15 @@ Full-stack optimization verified across Apple M1 Max, Google Colab Tesla T4 (`sm
 
 - **Pure-Alien WebAssembly (`wasm32-unknown-unknown`, `v128` SIMD, 0 imports)**: `808.1 KB` raw / **`289.8 KB` gzip** at Wave 4; **`1,336,336 B` (`1.27 MiB`) raw / `475,206 B` (`464.1 KiB`) gzip** with the full 3-layer constrained decoding engine (up from `887,769 B` / `318,151 B`), **`42` exports**, **`1.82 ms`** cold init, `SyntheticLlama` `Q8_0` **`1,177.82 tok/s`**, `O(1)` Window-SDPA **`16.86×`** at `L=2048`, `SmolLM2-135M` HF `tokenizer.json` load **`94.96 ms`** / encode **`11.66 MB/s`** / decode **`28.47 Mtok/s`**, Suites `9/10/11` `2.27 / 2.30 / 3.95 ms` (`ghost_tool=0, ghost_sql=0`, `1.079×` 16-tok overhead), `make test-wasm`: **`19/19 PASS`**.
 
-> See **[docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)** for full tables (Sections 1–12).
+> See **[docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)** for full tables (Sections 1–15).
+
+## Wave 7: Large Models (8B / 14.7B) & P0 128K/256K Long-Context (Google Colab Tesla T4 `sm_75`)
+
+| Model | **`alien-candle` CUDA** (`Q4_0` / `+FWHT-1024`) | `llama.cpp b13731` (`Q4_0` / `Q4_K_M`) | `PyTorch bnb NF4` | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **`Meta-Llama-3.1-8B`** (`H=4096`) | **`49.80`** / **`52.23 tok/s`** (**`263.4 GB/s`**) | `32.32` / `25.81 tok/s` | `13.55 tok/s` | **`1.62×` vs `Q4_0`**, **`2.02×` vs `Q4_K_M`**, **`3.85×` vs NF4** (`FWHT diff=0.0`) |
+| **`Qwen2.5-14B`** (`H=5120`, 8 shards) | **`26.44`** / **`27.97 tok/s`** (`Q4_0_ALL` **`28.30`**) | `21.24` / `14.07 tok/s` | `8.97 tok/s` | **`1.33×` vs `Q4_0`**, **`2.01×` vs `Q4_K_M`**, **`3.15×` vs NF4** (`FWHT diff=0.0`) |
+| **`Qwen2.5-7B-1M` P0 Long-Ctx** | **`256K` alloc `11.4 GiB`** · **`128K` `1,255.8 s` (`104.4 tok/s`)** | `128K`: `459.8 s` (`285.0 tok/s`) | — | **`8K` prefill `5.70×`**, **`16K` `9.1×`**, **NIAH `8K`/`32K` HIT (`ORCHID-7429`)** |
 
 ## Quickstart
 

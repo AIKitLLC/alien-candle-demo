@@ -85,7 +85,7 @@
         "bytes": 16384,
         "compression_x": 1,
         "rmse": 0,
-        "matmul_max_diff": 2.98e-8,
+        "matmul_max_diff": 2.98e-08,
         "roundtrip_us": 78.1
       },
       {
@@ -93,8 +93,8 @@
         "ggml_type": 1,
         "bytes": 8192,
         "compression_x": 2,
-        "rmse": 0.00002023,
-        "matmul_max_diff": 2.98e-8,
+        "rmse": 2.023e-05,
+        "matmul_max_diff": 2.98e-08,
         "roundtrip_us": 193.4
       },
       {
@@ -103,7 +103,7 @@
         "bytes": 4352,
         "compression_x": 3.76,
         "rmse": 0.0004742,
-        "matmul_max_diff": 2.98e-8,
+        "matmul_max_diff": 2.98e-08,
         "roundtrip_us": 124.1
       },
       {
@@ -112,7 +112,7 @@
         "bytes": 3360,
         "compression_x": 4.88,
         "rmse": 0.001726,
-        "matmul_max_diff": 2.98e-8,
+        "matmul_max_diff": 2.98e-08,
         "roundtrip_us": 158.7
       },
       {
@@ -121,7 +121,7 @@
         "bytes": 2304,
         "compression_x": 7.11,
         "rmse": 0.007337,
-        "matmul_max_diff": 3.353e-8,
+        "matmul_max_diff": 3.353e-08,
         "roundtrip_us": 164.7
       },
       {
@@ -130,7 +130,7 @@
         "bytes": 2304,
         "compression_x": 7.11,
         "rmse": 0.007733,
-        "matmul_max_diff": 2.98e-8,
+        "matmul_max_diff": 2.98e-08,
         "roundtrip_us": 117.8
       }
     ],
@@ -296,14 +296,14 @@
         "tok_s": 456.7,
         "before_tok_s": 465.1,
         "speedup": "0.98x",
-        "quality": "KL=3.6e-7, ΔPPL=+0.0057%, NIAH 5/5"
+        "quality": "KL=3.6e-7, \u0394PPL=+0.0057%, NIAH 5/5"
       },
       {
         "mode": "FP16 Split-K (kv=1024)",
         "tok_s": 409.8,
         "before_tok_s": 184.8,
         "speedup": "2.22x (2.52x @n=64)",
-        "quality": "KL=2.6e-7, ΔPPL=+0.0169%, 192/192 greedy, NIAH 5/5"
+        "quality": "KL=2.6e-7, \u0394PPL=+0.0169%, 192/192 greedy, NIAH 5/5"
       },
       {
         "mode": "FP16 Split-K (kv=2048)",
@@ -317,13 +317,13 @@
         "tok_s": 538.8,
         "before_tok_s": null,
         "speedup": "1.88x smaller",
-        "quality": "KL=0.001744, ΔPPL=-0.8078%, NIAH 5/5"
+        "quality": "KL=0.001744, \u0394PPL=-0.8078%, NIAH 5/5"
       },
       {
         "mode": "Q8_0 (qm=3, 136.4 MB, kv=1024)",
         "tok_s": 456.1,
         "before_tok_s": null,
-        "speedup": "—",
+        "speedup": "\u2014",
         "quality": "97.27% top-1, 100% top-5"
       },
       {
@@ -331,7 +331,7 @@
         "tok_s": 401.8,
         "before_tok_s": null,
         "speedup": "2x smaller KV",
-        "quality": "KL=0.000624, ΔPPL=+0.0926%, 100% top-1, NIAH 5/5"
+        "quality": "KL=0.000624, \u0394PPL=+0.0926%, 100% top-1, NIAH 5/5"
       },
       {
         "mode": "Q4_0 (85.8 MB, decode_n)",
@@ -540,7 +540,7 @@
           "fp16_prefill_vs_step": 0,
           "fp16_vs_cpu_max_diff": 0.000467,
           "q4_0_prefill_vs_step": 0,
-          "q4_0_all_prefill_vs_step": 0.000001,
+          "q4_0_all_prefill_vs_step": 1e-06,
           "q8_0_prefill_vs_step": 0,
           "nobias_fp16_vs_cpu": 0.000823,
           "cpu_bias_vs_nobias_max_diff": 1.691739,
@@ -555,6 +555,66 @@
           "nobias_fp16_vs_cpu": 0.000823,
           "status": "PASS"
         }
+      },
+      "colab_large_models": {
+        "device": "Tesla T4 (sm_75, 14,913 MiB usable, CUDA 13.0)",
+        "d2d_peak_gbs": 240.4,
+        "llama_cpp_build": "b13731 (3c13a6e30, CUDA 12.8)",
+        "bitsandbytes_version": "0.51.0",
+        "llama_3_1_8b": {
+          "model": "unsloth/Meta-Llama-3.1-8B-Instruct",
+          "params": "8.03B",
+          "hidden_size": 4096,
+          "ac_q4_0_tok_s": 49.8,
+          "ac_q4_0_bw_gbs": 251.17,
+          "ac_q4_0_fwht_tok_s": 52.23,
+          "ac_q4_0_fwht_bw_gbs": 263.4,
+          "ac_q4_0_all_tok_s": 50.01,
+          "ac_q8_0_tok_s": 29.95,
+          "ac_q8_0_bw_gbs": 255.52,
+          "llamacpp_q4_0_tok_s": 32.32,
+          "llamacpp_q4_k_m_tok_s": 25.81,
+          "llamacpp_q8_0_tok_s": 20.98,
+          "pytorch_bnb_nf4_tok_s": 13.55,
+          "fwht_parity_max_diff": 0.0
+        },
+        "qwen2_5_14b": {
+          "model": "Qwen/Qwen2.5-14B-Instruct",
+          "params": "14.77B",
+          "hidden_size": 5120,
+          "ac_q4_0_tok_s": 26.44,
+          "ac_q4_0_bw_gbs": 240.35,
+          "ac_q4_0_fwht_tok_s": 27.97,
+          "ac_q4_0_fwht_bw_gbs": 254.23,
+          "ac_q4_0_all_tok_s": 28.3,
+          "ac_q4_0_all_bw_gbs": 235.16,
+          "llamacpp_q4_0_tok_s": 21.24,
+          "llamacpp_q4_k_m_tok_s": 14.07,
+          "pytorch_bnb_nf4_tok_s": 8.97,
+          "fwht_parity_max_diff": 0.0
+        }
+      },
+      "t4_long_context_p0": {
+        "model": "Qwen/Qwen2.5-7B-Instruct-1M",
+        "quant_mode": "Q4_0_ALL",
+        "kv_quant": "INT8_prealloc_exclusive",
+        "max_ctx_allocated": 262144,
+        "vram_256k_load_used_mib": 11664.0,
+        "vram_256k_load_free_mib": 3143.8,
+        "p8k_wmma_prefill_s": 10.765,
+        "p8k_scalar_prefill_s": 61.338,
+        "p8k_prefill_speedup_x": 5.7,
+        "p16k_cum_prefill_s": 33.88,
+        "p128k_prefill_s": 1241.14,
+        "p128k_decode_63_s": 14.64,
+        "p128k_combined_tps": 104.4,
+        "p128k_peak_vram_mib": 11924.9,
+        "niah_8k_hit": true,
+        "niah_8k_s": 13.82,
+        "niah_32k_hit": true,
+        "niah_32k_s": 105.12,
+        "llamacpp_128k_bench_s": 459.8,
+        "llamacpp_128k_tps": 285.0
       }
     }
   }
