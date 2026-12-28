@@ -889,7 +889,10 @@ export class AlienCandle {
 
   resetKv() {
     this._assertAlive();
-    if (this._webgpu && this._modelLoadedOnWebGpu) this._webgpu.resetKv();
+    if (this._webgpu && this._modelLoadedOnWebGpu) {
+      this._webgpu.resetKv();
+      return;
+    }
     const rc = this._e.ac_wasm_reset_kv();
     if (rc !== 0) throw new Error(`resetKv failed (rc=${rc}) ${this._lastError()}`);
   }

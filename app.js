@@ -180,7 +180,7 @@ const MODEL_PRESETS = [
   {
     id: 'llama32-1b-q4_0',
     name: 'Llama-3.2-1B-Instruct-Q4_0.gguf',
-    desc: 'Meta 1B flagship instruct model (16L / H=2048 / 128kV). WebGPU fast / WASM 2 GiB.',
+    desc: 'Meta 1B flagship instruct model (16L / H=2048 / 128kV). WebGPU fast / WASM 1.5 GiB.',
     url: 'https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_0.gguf',
     size: '773.0 MB',
     speedBadge: '1B Flagship · WebGPU Fast',
@@ -2418,7 +2418,7 @@ async function boot() {
     updateModelCards(tokRes.info, 'SyntheticLlama (2L/128H)');
     clearChatUi();
     runTokenize();
-    setStatus('ready', `WASM ready in ${wasmMeta.coldMs} ms · 0 imports${wasmMeta.chunkedIngest ? ' · 2 GiB chunked GGUF' : ''}${workerWebGpuReady ? ' · WebGPU Ready' : ''} · SyntheticLlama Q8_0 (${synth.loadMs} ms)`);
+    setStatus('ready', `WASM ready in ${wasmMeta.coldMs} ms · 0 imports${wasmMeta.chunkedIngest ? ' · 1.5 GiB chunked GGUF' : ''}${workerWebGpuReady ? ' · WebGPU Ready' : ''} · SyntheticLlama Q8_0 (${synth.loadMs} ms)`);
   } catch (err) {
     setStatus('err', `Boot error: ${err.message}`);
   }

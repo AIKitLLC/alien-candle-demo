@@ -397,12 +397,20 @@ export function parseGgufHeader(input) {
     ensure(4);
     const nDims = dv.getUint32(off, true);
     off += 4;
-    if (nDims > 8) throw new Error(`Invalid tensor nDims=${nDims} for ${name}`);
+    if (nDims === 0 || nDims > 4) throw new Error(`Invalid tensor nDims=${nDims} for ${name}`);
     const dims = new Array(nDims);
     for (let d = 0; d < nDims; d++) {
       ensure(8);
       dims[d] = Number(dv.getBigUint64(off, true));
       off += 8;
+      if (!Number.isSafeInteger(dims[d]) || dims[d] <= 0) {
+        throw new Error(`Invalid tensor dim[${d}]=${dims[d]} for "${name}"`);
+      }
+    }
+    for (let d = 2; d < nDims; d++) {
+      if (dims[d] !== 1) {
+        throw new Error(`Invalid non-unit trailing tensor dim[${d}]=${dims[d]} for "${name}"`);
+      }
     }
     ensure(12);
     const ggmlType = dv.getUint32(off, true);
@@ -413,10 +421,14 @@ export function parseGgufHeader(input) {
       throw new Error(`Unsupported GGML tensor type ${ggmlType} for tensor "${name}"`);
     }
     quantSet.add(typeName);
-    const cols = dims.length > 0 ? dims[0] : 0;
-    const rows = dims.length > 1 ? dims.slice(1).reduce((a, b) => a * b, 1) : 1;
-    const byteLength = cols === 0 ? 0 : ggmlRowBytes(ggmlType, cols) * rows;
     const isBias = name.endsWith('.bias');
+    const isNorm = name.endsWith('_norm.weight');
+    if ((isBias || isNorm) && nDims > 1 && dims[1] !== 1) {
+      throw new Error(`Invalid non-unit dim[1]=${dims[1]} for 1D tensor "${name}"`);
+    }
+    const cols = dims[0];
+    const rows = nDims > 1 ? dims[1] : 1;
+    const byteLength = ggmlRowBytes(ggmlType, cols) * rows;
     if (name.endsWith('attn_q.bias') || name.endsWith('attn_k.bias') || name.endsWith('attn_v.bias')) {
       hasQkvBias = true;
     }
