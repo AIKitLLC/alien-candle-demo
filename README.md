@@ -1,5 +1,7 @@
 # alien-candle
 
+[![Change Atlas](https://github-atlas.com/badge/AIKitLLC/alien-candle-demo.svg)](https://github-atlas.com/AIKitLLC/alien-candle-demo?utm_source=github) [Rankings](https://github-atlas.com/rankings.html?utm_source=github) · [Benchmarks](https://github-atlas.com/benchmarks.html?utm_source=github)
+
 > **Live WebAssembly Demo (0 Host Imports, WASM `v128` SIMD, Opt-in WebGPU WGSL, 100% Client-Side):** **[https://aikitllc.github.io/alien-candle-demo/](https://aikitllc.github.io/alien-candle-demo/)** — **Direct-Quant Zero-F32-Peak GGUF (`qmode=5`)** running real `SmolLM2-135M-Instruct-Q4_0.gguf` (`63.4 ms` load, `313 MiB` peak) & `stories15M`, OPFS cache, `.acstate` KV snapshots, ChatML/Llama-3 templates, zero-dep JS/TS SDK (`web/sdk/`), **Vitals Scorecard** (`Rubric A: 6.71 → 10.00/10`, `Rubric B: L2.33 → L4.97/5`), and interactive **Speed Ball Race** vs `llama.cpp`, `MLX`, and PyTorch (`845.2 KB` raw / `304.2 KB` gzipped).
 
 - **Apple Silicon** runs Qwen2.5 affine 4-bit prefill with a compiled Alien loop, Metal, FP32 accumulation and FP16 KV. Intermediate blocks skip the last layer’s work after the KV append. The [8K, 16K and 32K comparison](docs/BENCHMARK_REPORT.md#13-qwen25-05b-instruct-4-bit-on-apple-silicon) uses [Alien `main-fe61d227`](https://github.com/alienlang/alien/commit/fe61d2271b1840395b27437e41136c27adeb1b94) and its matching standard library.
