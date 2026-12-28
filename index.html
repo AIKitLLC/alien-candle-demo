@@ -13,7 +13,6 @@
       <div class="brand">
         <div class="eyebrow">Pure-Alien Systems Inference · Zero Host Imports</div>
         <h1>alien-candle <span class="tag">WASM v128 SIMD</span></h1>
-        <p>Built from scratch in Alien to outpace PyTorch, <code>torch.compile</code>, and Rust <code>candle-core</code> with zero Python or runtime bloat. Watch the real measured speed races below, then load real Hugging Face GGUF models directly in your browser.</p>
       </div>
       <div class="badges">
         <span class="badge ok">0 Host Imports</span>
@@ -28,33 +27,6 @@
       <div class="muted">100% client-side in your browser memory — zero server uploads.</div>
     </div>
 
-    <!-- Headline Breakthrough KPI Strip -->
-    <section class="kpi-strip" aria-label="Framework speedup highlights">
-      <div class="kpi-card green">
-        <div class="kpi-label">vs PyTorch Eager (T4 135M)</div>
-        <div class="kpi-value">23.1×</div>
-        <div class="kpi-sub">3.56× vs torch.compile · 777.8 tok/s · 0s warmup</div>
-      </div>
-      <div class="kpi-card cyan">
-        <div class="kpi-label">Qwen2.5-7B &amp; Llama-3.2-3B (T4)</div>
-        <div class="kpi-value">1.57×</div>
-        <div class="kpi-sub">54.5 vs 34.7 tok/s llama.cpp · 263 GB/s dp4a</div>
-      </div>
-      <div class="kpi-card amber">
-        <div class="kpi-label">vs Rust candle-core (CPU)</div>
-        <div class="kpi-value">4.90×</div>
-        <div class="kpi-sub">11,891 tok/s NEON · 3.70× Split-K kv=2048</div>
-      </div>
-      <div class="kpi-card purple">
-        <div class="kpi-label">Browser WASM v128 SIMD</div>
-        <div class="kpi-value">928 tok/s</div>
-        <div class="kpi-sub">319 KB gz · Core 895 KB · Alien e65856c8</div>
-      </div>
-    </section>
-
-    <!-- Hero Left-to-Right Speed Ball Race Showcase -->
-    <div id="heroRaceMount"></div>
-
     <nav class="tabs" role="tablist">
       <button class="active" data-tab="playground" role="tab">1. Playground &amp; Sample Models</button>
       <button data-tab="livebench" role="tab">2. Live WASM Benchmarks</button>
@@ -63,46 +35,11 @@
       <button data-tab="vitals" role="tab">5. Measurable Vitals Scorecard</button>
     </nav>
 
-    <!-- TAB 1: PLAYGROUND -->
+    <!-- TAB 1: PLAYGROUND (CHAT FIRST) -->
     <section id="tab-playground" class="panel active">
-      <!-- Backend Switcher, Max KV & OPFS Cache Strip -->
-      <div class="runtime-strip">
-        <div class="backend-group">
-          <span class="strip-label">Backend</span>
-          <div class="seg-pills" id="backendSwitcher" role="group" aria-label="Inference backend">
-            <button type="button" class="seg-pill active" data-backend="auto">Auto (WebGPU → WASM)</button>
-            <button type="button" class="seg-pill" data-backend="wasm">Pure WASM 0-Import</button>
-            <button type="button" class="seg-pill" data-backend="webgpu">WebGPU WGSL</button>
-          </div>
-          <span class="detect-badge" id="webgpuStatusBadge">Probing WebGPU…</span>
-        </div>
-        <div class="maxkv-group">
-          <span class="strip-label">Max KV</span>
-          <select id="selMaxKv" class="kv-select" aria-label="Maximum KV cache context length">
-            <option value="2048">2K</option>
-            <option value="4096">4K</option>
-            <option value="8192" selected>8K (default)</option>
-            <option value="16384">16K</option>
-            <option value="32768">32K</option>
-          </select>
-        </div>
-        <div class="cache-group">
-          <span class="strip-label">OPFS Cache</span>
-          <span class="detect-badge" id="opfsStatusBadge">Checking…</span>
-          <button type="button" class="btn sm danger" id="btnClearCache" disabled>Clear Cached Models</button>
-        </div>
-      </div>
-
-      <div class="grid-4" style="margin-bottom:16px">
-        <div class="stat"><div class="label">Active Model</div><div class="value" id="statModel">Loading…</div><div class="sub" id="statModelSub">—</div></div>
-        <div class="stat"><div class="label">Weight Payload</div><div class="value" id="statWeights">—</div><div class="sub" id="statWeightsSub">—</div></div>
-        <div class="stat"><div class="label">Throughput</div><div class="value" id="statSpeed">—</div><div class="sub" id="statSpeedSub">run Generate or SpecDecode</div></div>
-        <div class="stat"><div class="label">KV Cache / Tokenizer</div><div class="value" id="statKv">0</div><div class="sub" id="statTok">loading…</div></div>
-      </div>
-
-      <div class="grid-2">
-        <div>
-          <div class="card">
+      <div class="playground-grid">
+        <div class="playground-main">
+          <div class="card chat-card">
             <h2 class="chat-card-head">
               <span id="playgroundCardTitle">Direct Chat &amp; Completion</span>
               <div class="seg-pills" id="modeSwitcher" role="group" aria-label="Playground mode">
@@ -137,6 +74,34 @@
                 <button type="button" class="pchip" data-chat="Explain WebAssembly SIMD in two short sentences.">WebAssembly SIMD?</button>
                 <button type="button" class="pchip" data-chat="Thủ đô của Việt Nam là gì? Trả lời ngắn gọn.">Tiếng Việt: Thủ đô?</button>
               </div>
+            </div>
+
+            <!-- Composer (shared #inPrompt across Chat and Raw modes) -->
+            <div class="prompt-chips" id="rawPromptChips" style="display:none" aria-label="Quick sample prompts">
+              <button class="pchip" data-prompt="Once upon a time, there was a little">Story: Once upon a time…</button>
+              <button class="pchip" data-prompt="Once upon a time, there was a big bear">Story: big bear</button>
+              <button class="pchip" data-prompt="The capital of France is Paris">France / Paris</button>
+              <button class="pchip" data-prompt="Once upon a time Alien WASM">Mini-GGUF</button>
+            </div>
+            <label class="field composer-field">
+              <span id="promptLabel">Message (Enter to send · Shift+Enter for newline)</span>
+              <textarea id="inPrompt" rows="2">What is the capital of France? Answer in one sentence.</textarea>
+            </label>
+            <label class="field" id="fallbackIdsWrap" style="margin-top:8px; display:none">Fallback Token IDs (only if no tokenizer/vocab is loaded)
+              <input type="text" id="inFallbackIds" value="1, 2, 3, 4, 5, 12, 33, 77, 5, 12, 33, 77" />
+            </label>
+            <div class="row composer-actions">
+              <button class="btn primary" id="btnSendChat">Send</button>
+              <button class="btn danger" id="btnStop" style="display:none">■ Stop</button>
+              <button class="btn" id="btnNewChat">New Chat (Reset KV)</button>
+              <button class="btn primary" id="btnGenerate" style="display:none">Generate (Stream)</button>
+              <button class="btn accent" id="btnSpec" style="display:none">SpecDecode (N-gram k=4)</button>
+            </div>
+
+            <div id="rawOutPane" style="display:none">
+              <h3>Generated Output</h3>
+              <div class="output" id="genOut">Click "Generate (Stream)" or load a real Hugging Face GGUF model on the right (e.g. SmolLM2-135M or stories15M) to run pure-Alien inference directly in WebAssembly or WebGPU…</div>
+              <div class="muted" id="genIds" style="margin-top:8px; font-family: var(--mono); word-break: break-all;"></div>
             </div>
 
             <!-- Phase 3: 3-Layer Constrained Decoding Strip -->
@@ -189,27 +154,6 @@
               </div>
             </div>
 
-            <!-- Composer (shared #inPrompt across Chat and Raw modes) -->
-            <div class="prompt-chips" id="rawPromptChips" style="display:none" aria-label="Quick sample prompts">
-              <button class="pchip" data-prompt="Once upon a time, there was a little">Story: Once upon a time…</button>
-              <button class="pchip" data-prompt="Once upon a time, there was a big bear">Story: big bear</button>
-              <button class="pchip" data-prompt="The capital of France is Paris">France / Paris</button>
-              <button class="pchip" data-prompt="Once upon a time Alien WASM">Mini-GGUF</button>
-            </div>
-            <label class="field" style="margin-top:8px">
-              <span id="promptLabel">Message (Enter to send · Shift+Enter for newline)</span>
-              <textarea id="inPrompt" rows="2">What is the capital of France? Answer in one sentence.</textarea>
-            </label>
-            <label class="field" id="fallbackIdsWrap" style="margin-top:8px; display:none">Fallback Token IDs (only if no tokenizer/vocab is loaded)
-              <input type="text" id="inFallbackIds" value="1, 2, 3, 4, 5, 12, 33, 77, 5, 12, 33, 77" />
-            </label>
-            <div class="row" style="margin-top:10px">
-              <button class="btn primary" id="btnSendChat">Send</button>
-              <button class="btn danger" id="btnStop" style="display:none">■ Stop</button>
-              <button class="btn" id="btnNewChat">New Chat (Reset KV)</button>
-              <button class="btn primary" id="btnGenerate" style="display:none">Generate (Stream)</button>
-              <button class="btn accent" id="btnSpec" style="display:none">SpecDecode (N-gram k=4)</button>
-            </div>
             <div class="kv-snap-row">
               <span class="strip-label">KV Snapshot</span>
               <button type="button" class="btn sm" id="btnKvSave">💾 Save (.acstate)</button>
@@ -217,45 +161,11 @@
               <input type="file" id="fileKvSnap" accept=".acstate,application/octet-stream" hidden />
               <span class="muted" id="kvSnapStatus" style="font-family:var(--mono); font-size:0.72rem;">ACST v1 binary state</span>
             </div>
-
-            <div id="rawOutPane" style="display:none">
-              <h3>Generated Output</h3>
-              <div class="output" id="genOut">Click "Generate (Stream)" or load a real Hugging Face GGUF model on the right (e.g. SmolLM2-135M or stories15M) to run pure-Alien inference directly in WebAssembly or WebGPU…</div>
-              <div class="muted" id="genIds" style="margin-top:8px; font-family: var(--mono); word-break: break-all;"></div>
-            </div>
-          </div>
-
-          <div class="card">
-            <h2>Sampling Controls (O(V) Pure Alien / WebGPU)</h2>
-            <div class="row">
-              <label class="field">Max Tokens: <strong id="vMaxTok">128</strong>
-                <input type="range" id="slMaxTok" min="4" max="256" step="4" value="128" />
-              </label>
-              <label class="field">Temperature: <strong id="vTemp">0.00</strong>
-                <input type="range" id="slTemp" min="0" max="2" step="0.05" value="0" />
-              </label>
-            </div>
-            <div class="row" style="margin-top:8px">
-              <label class="field">Top-K (0=off): <strong id="vTopK">40</strong>
-                <input type="range" id="slTopK" min="0" max="128" step="4" value="40" />
-              </label>
-              <label class="field">Top-P (0=off): <strong id="vTopP">0.90</strong>
-                <input type="range" id="slTopP" min="0" max="1" step="0.05" value="0.9" />
-              </label>
-            </div>
-            <div class="row" style="margin-top:8px">
-              <label class="field">Min-P (0=off): <strong id="vMinP">0.00</strong>
-                <input type="range" id="slMinP" min="0" max="0.5" step="0.01" value="0" />
-              </label>
-              <label class="field">Repeat Penalty: <strong id="vRepPen">1.05</strong>
-                <input type="range" id="slRepPen" min="1.0" max="1.6" step="0.05" value="1.05" />
-              </label>
-            </div>
           </div>
         </div>
 
-        <div>
-          <div class="card">
+        <div class="playground-side">
+          <div class="card models-card">
             <h2>Sample Models &amp; Tokenizers <span class="race-pill cyan">1-Click Load</span></h2>
             <p class="muted" style="margin:0 0 10px">Verified CORS-enabled Hugging Face GGUF models + a bundled offline sample. Click <strong>Load in WASM</strong> to stream straight into browser memory, or <strong>Download</strong> for local testing.</p>
             <div class="preset-list" id="presetModelList"></div>
@@ -274,40 +184,134 @@
               <div class="progress" style="margin-top:6px"><div id="modelLoadBar"></div></div>
             </div>
           </div>
+        </div>
+      </div>
 
-          <div class="card">
-            <h2>Quantization &amp; Local Drop</h2>
-            <div class="row">
-              <label class="field">Quant Mode
-                <select id="selQuant">
-                  <option value="0">F32 (1.0× exact)</option>
-                  <option value="1" selected>Q8_0 (4.0× symmetric)</option>
-                  <option value="2">Q4_LUT (8.0× T-MAC)</option>
-                  <option value="3">Q4_LUT + FWHT-64 (8.0×)</option>
-                  <option value="4">Ternary 1.58-bit (16.0×)</option>
-                  <option value="5">Direct-GGUF (0 F32 peak, Q4/Q8/K)</option>
-                </select>
-              </label>
-              <label class="field" style="max-width:110px">Seed
-                <input type="number" id="inSeed" value="42" />
-              </label>
-            </div>
-            <div class="row" style="margin-top:10px">
-              <button class="btn" id="btnLoadSynth">Reload SyntheticLlama (2L/128H)</button>
-            </div>
+      <!-- Backend Switcher, Max KV & OPFS Cache Strip -->
+      <div class="runtime-strip">
+        <div class="backend-group">
+          <span class="strip-label">Backend</span>
+          <div class="seg-pills" id="backendSwitcher" role="group" aria-label="Inference backend">
+            <button type="button" class="seg-pill active" data-backend="auto">Auto (WebGPU → WASM)</button>
+            <button type="button" class="seg-pill" data-backend="wasm">Pure WASM 0-Import</button>
+            <button type="button" class="seg-pill" data-backend="webgpu">WebGPU WGSL</button>
+          </div>
+          <span class="detect-badge" id="webgpuStatusBadge">Probing WebGPU…</span>
+        </div>
+        <div class="maxkv-group">
+          <span class="strip-label">Max KV</span>
+          <select id="selMaxKv" class="kv-select" aria-label="Maximum KV cache context length">
+            <option value="2048">2K</option>
+            <option value="4096">4K</option>
+            <option value="8192" selected>8K (default)</option>
+            <option value="16384">16K</option>
+            <option value="32768">32K</option>
+          </select>
+        </div>
+        <div class="cache-group">
+          <span class="strip-label">OPFS Cache</span>
+          <span class="detect-badge" id="opfsStatusBadge">Checking…</span>
+          <button type="button" class="btn sm danger" id="btnClearCache" disabled>Clear Cached Models</button>
+        </div>
+      </div>
 
-            <h3>Or Drop Local Files (100% Offline)</h3>
-            <div class="dropzone" id="dzGguf">
-              Drop a local <strong>.gguf</strong> file (Llama arch, F32/F16/Q4_0/Q8_0/Q4_K/Q6_K) or click to browse
-              <input type="file" id="fileGguf" accept=".gguf" hidden />
-            </div>
-            <div class="dropzone" id="dzTok" style="margin-top:8px">
-              Drop a Hugging Face <strong>tokenizer.json</strong> or click to browse
-              <input type="file" id="fileTok" accept=".json" hidden />
-            </div>
+      <div class="grid-4" style="margin-bottom:16px">
+        <div class="stat"><div class="label">Active Model</div><div class="value" id="statModel">Loading…</div><div class="sub" id="statModelSub">—</div></div>
+        <div class="stat"><div class="label">Weight Payload</div><div class="value" id="statWeights">—</div><div class="sub" id="statWeightsSub">—</div></div>
+        <div class="stat"><div class="label">Throughput</div><div class="value" id="statSpeed">—</div><div class="sub" id="statSpeedSub">run Generate or SpecDecode</div></div>
+        <div class="stat"><div class="label">KV Cache / Tokenizer</div><div class="value" id="statKv">0</div><div class="sub" id="statTok">loading…</div></div>
+      </div>
+
+      <div class="grid-2 playground-secondary-grid">
+        <div class="card">
+          <h2>Sampling Controls (O(V) Pure Alien / WebGPU)</h2>
+          <div class="row">
+            <label class="field">Max Tokens: <strong id="vMaxTok">128</strong>
+              <input type="range" id="slMaxTok" min="4" max="256" step="4" value="128" />
+            </label>
+            <label class="field">Temperature: <strong id="vTemp">0.00</strong>
+              <input type="range" id="slTemp" min="0" max="2" step="0.05" value="0" />
+            </label>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <label class="field">Top-K (0=off): <strong id="vTopK">40</strong>
+              <input type="range" id="slTopK" min="0" max="128" step="4" value="40" />
+            </label>
+            <label class="field">Top-P (0=off): <strong id="vTopP">0.90</strong>
+              <input type="range" id="slTopP" min="0" max="1" step="0.05" value="0.9" />
+            </label>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <label class="field">Min-P (0=off): <strong id="vMinP">0.00</strong>
+              <input type="range" id="slMinP" min="0" max="0.5" step="0.01" value="0" />
+            </label>
+            <label class="field">Repeat Penalty: <strong id="vRepPen">1.05</strong>
+              <input type="range" id="slRepPen" min="1.0" max="1.6" step="0.05" value="1.05" />
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Quantization &amp; Local Drop</h2>
+          <div class="row">
+            <label class="field">Quant Mode
+              <select id="selQuant">
+                <option value="0">F32 (1.0× exact)</option>
+                <option value="1" selected>Q8_0 (4.0× symmetric)</option>
+                <option value="2">Q4_LUT (8.0× T-MAC)</option>
+                <option value="3">Q4_LUT + FWHT-64 (8.0×)</option>
+                <option value="4">Ternary 1.58-bit (16.0×)</option>
+                <option value="5">Direct-GGUF (0 F32 peak, Q4/Q8/K)</option>
+              </select>
+            </label>
+            <label class="field" style="max-width:110px">Seed
+              <input type="number" id="inSeed" value="42" />
+            </label>
+          </div>
+          <div class="row" style="margin-top:10px">
+            <button class="btn" id="btnLoadSynth">Reload SyntheticLlama (2L/128H)</button>
+          </div>
+
+          <h3>Or Drop Local Files (100% Offline)</h3>
+          <div class="dropzone" id="dzGguf">
+            Drop a local <strong>.gguf</strong> file (Llama arch, F32/F16/Q4_0/Q8_0/Q4_K/Q6_K) or click to browse
+            <input type="file" id="fileGguf" accept=".gguf" hidden />
+          </div>
+          <div class="dropzone" id="dzTok" style="margin-top:8px">
+            Drop a Hugging Face <strong>tokenizer.json</strong> or click to browse
+            <input type="file" id="fileTok" accept=".json" hidden />
           </div>
         </div>
       </div>
+
+      <p class="hero-intro">Built from scratch in Alien to outpace PyTorch, <code>torch.compile</code>, and Rust <code>candle-core</code> with zero Python or runtime bloat. Watch the real measured speed races below, then load real Hugging Face GGUF models directly in your browser.</p>
+
+      <!-- Headline Breakthrough KPI Strip -->
+      <section class="kpi-strip" aria-label="Framework speedup highlights">
+        <div class="kpi-card green">
+          <div class="kpi-label">vs PyTorch Eager (T4 135M)</div>
+          <div class="kpi-value">23.1×</div>
+          <div class="kpi-sub">3.56× vs torch.compile · 777.8 tok/s · 0s warmup</div>
+        </div>
+        <div class="kpi-card cyan">
+          <div class="kpi-label">Qwen2.5-7B &amp; Llama-3.2-3B (T4)</div>
+          <div class="kpi-value">1.57×</div>
+          <div class="kpi-sub">54.5 vs 34.7 tok/s llama.cpp · 263 GB/s dp4a</div>
+        </div>
+        <div class="kpi-card amber">
+          <div class="kpi-label">vs Rust candle-core (CPU)</div>
+          <div class="kpi-value">4.90×</div>
+          <div class="kpi-sub">11,891 tok/s NEON · 3.70× Split-K kv=2048</div>
+        </div>
+        <div class="kpi-card purple">
+          <div class="kpi-label">Browser WASM v128 SIMD</div>
+          <div class="kpi-value">928 tok/s</div>
+          <div class="kpi-sub">319 KB gz · Core 895 KB · Alien e65856c8</div>
+        </div>
+      </section>
+
+      <!-- Hero Left-to-Right Speed Ball Race Showcase -->
+      <div id="heroRaceMount"></div>
     </section>
 
     <!-- TAB 2: LIVE WASM BENCHMARKS -->

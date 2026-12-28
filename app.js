@@ -694,7 +694,7 @@ function buildHeroScenarios(bench) {
   const m3b = t4[3];
   const m7b = bench?.native?.h2h?.t4_cuda_7b;
   const h2h = resolveH2hData(bench);
-  const scenarios = [
+  return [
     buildH2hScenario(h2h, 'M1 Max vs llama.cpp'),
     {
       label: 'T4 · Qwen2.5-7B dp4a',
