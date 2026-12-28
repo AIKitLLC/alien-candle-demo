@@ -264,3 +264,13 @@ make demo               # Run F32 + Q8_0 SyntheticLlama demo
 - **Agentic-First DX:** Zero-dep **MCP v2 stdio gateway** (12 tools, `ac_execute_batch` + post-redaction `fields` projection + 64-bit Snowflake memory), **1-command CLI** (`alien-candle serve|mcp|verify|fim|doctor|bench-30axis`), **SGLang `RadixKvRouter` + Jump-Forward FSM**, and **multi-protocol server** (OpenAI `/v1/responses`, `/v1/completions` FIM, **Anthropic `/v1/messages`**, Prometheus `/metrics`).
 - **13 GGML Formats & Closed Wave 9 Failure:** `bartowski/Qwen2.5-14B-Instruct-Q4_0.gguf` **`29.00 tok/s` (`263.55 GB/s`, `1.37×` vs `llama.cpp b13731`, `26.72 s` load)**; `Llama-3.1-8B Q5_K_M` **`54.13 tok/s` (`273.00 GB/s`)**; `Q3_K_M` **`50.42 tok/s`**. Core WASM: **`911,100 B` raw / `332,914 B` gzip9 (`0` imports)**.
 - **Upstream `alienlang/alien` Issues Filed:** [#62](https://github.com/alienlang/alien/issues/62), [#63](https://github.com/alienlang/alien/issues/63), [#64](https://github.com/alienlang/alien/issues/64), [#65](https://github.com/alienlang/alien/issues/65).
+
+### Wave 11 Operation Top #1 + Upstream Replies (2026-12-28)
+- **30-Axis × 10-Competitor Honest Rescore (`100` pts/axis, `A29=14` & `A30=18` unchanged):** **`#1` Balanced Overall (`85.54/100` vs `#2 llama.cpp b13731 84.08`, `13/30` #1 axes)**, **`#1` Single-GPU Long-Ctx (`90.59`)**, **`#1` Edge / Browser / Safety (`91.35`)**, **`#5` Datacenter Serving (`81.36`)**.
+- **Tesla T4 Live (`0` warnings, `0 B` stack/spill, `0` leaks):**
+  - **`Qwen3-4B Q4_K_M` (per-head QK-norm):** load `1.06 s`, **`p64 = 1,337.97 tok/s`**, **`n128 = 82.52 tok/s`**.
+  - **`15` GGML formats:** `Qwen3-4B IQ4_XS` **`82.44 tok/s`** (`0.89 s` load), `IQ4_NL` **`82.30 tok/s`**.
+  - **`OLMoE-1B-7B Q4_K_M` (`E=64, K=8` Sparse MoE):** load `1.31 s`, **`n128 = 214.89 tok/s`**.
+  - **`Llama-3.1-8B Q4_0 p=64` MMQ `BK=64`:** **`725.76 tok/s`** (`+58.1%`, beats `llama.cpp b13731` `720.4`).
+- **Batching / Pool / Hardening / Release Gate:** `ContinuousSlotScheduler`, `PipelineNodePool` (INT8 hidden-state codec `~4×`), atomic `RadixKvRouter`, `--api-key`/`--rate-limit-rpm`/`pull`, hardened MCP redaction, `v1.0-rc1` contract, `ac_release_check.mjs` `7/7`.
+- **Upstream `alienlang/alien` Replies:** [#62](https://github.com/alienlang/alien/issues/62#issuecomment-8140640389), [#63](https://github.com/alienlang/alien/issues/63#issuecomment-8140640788), [#64](https://github.com/alienlang/alien/issues/64#issuecomment-8140641221), [#65](https://github.com/alienlang/alien/issues/65#issuecomment-8140641591).

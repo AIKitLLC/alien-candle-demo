@@ -4,7 +4,10 @@
 // Features:
 //   - Compressed radix trie with edge splitting
 //   - Longest snapshot-bearing prefix match (defensive snapshot copies prevent caller mutation)
-//   - Bounded maxEntries & maxBytes with terminal-only LRU eviction (never evicting pinned entries)
+//   - Bounded maxEntries & maxBytes with atomic two-tier LRU eviction (prefers terminals,
+//     falls back to unpinned internal snapshots under pinned/excluded children, never evicts
+//     pinned entries, and aborts with zero mutations if evictable space is insufficient)
+//   - Empty-leaf pruning and single-child edge coalescing after eviction
 //   - Live telemetry via getStats()
 
 function normalizeTokens(tokens) {
@@ -125,22 +128,56 @@ export class RadixKvRouter {
     return { matchedLen: 0, snapshotBytes: null, nodeId: null };
   }
 
-  _findLruEvictableTerminal(excludeNode) {
-    let victim = null;
+  _planEvictions(extraEntries, extraBytes, excludeNode) {
+    let needEntries = this._entries + extraEntries - this.maxEntries;
+    let needBytes = this._bytesUsed + extraBytes - this.maxBytes;
+    if (needEntries <= 0 && needBytes <= 0) return [];
+
+    const nodes = [];
+    const remChildren = new Map();
+    const hasSnap = new Map();
     const stack = [this._root];
     while (stack.length > 0) {
       const node = stack.pop();
-      if (node.children.size > 0) {
-        for (const child of node.children.values()) stack.push(child);
-        continue;
+      nodes.push(node);
+      remChildren.set(node, node.children.size);
+      hasSnap.set(node, node.snapshot !== null);
+      for (const child of node.children.values()) stack.push(child);
+    }
+
+    const victims = [];
+    while (needEntries > 0 || needBytes > 0) {
+      let tier1 = null;
+      let tier2 = null;
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        if (node === this._root || node === excludeNode) continue;
+        if (!hasSnap.get(node) || node.pinned) continue;
+        if (remChildren.get(node) === 0) {
+          if (tier1 === null || node.lastAccess < tier1.lastAccess) tier1 = node;
+        } else if (tier2 === null || node.lastAccess < tier2.lastAccess) {
+          tier2 = node;
+        }
       }
-      if (node === this._root || node === excludeNode) continue;
-      if (node.snapshot === null || node.pinned) continue;
-      if (victim === null || node.lastAccess < victim.lastAccess) {
-        victim = node;
+
+      const victim = tier1 || tier2;
+      if (!victim) return null;
+
+      victims.push(victim);
+      hasSnap.set(victim, false);
+      needEntries -= 1;
+      needBytes -= victim.snapshot.byteLength;
+
+      let curr = victim;
+      while (curr && curr !== this._root && !hasSnap.get(curr) && remChildren.get(curr) === 0) {
+        const parent = curr.parent;
+        if (!parent) break;
+        remChildren.set(parent, remChildren.get(parent) - 1);
+        curr = parent;
       }
     }
-    return victim;
+
+    return victims;
   }
 
   _pruneEmptyAncestors(node) {
@@ -152,15 +189,25 @@ export class RadixKvRouter {
       curr.parent = null;
       curr = parent;
     }
+
+    if (curr && curr !== this._root && curr.snapshot === null && curr.children.size === 1) {
+      const onlyChild = curr.children.values().next().value;
+      const merged = new Uint32Array(curr.edge.length + onlyChild.edge.length);
+      merged.set(curr.edge, 0);
+      merged.set(onlyChild.edge, curr.edge.length);
+      onlyChild.edge = merged;
+      onlyChild.parent = curr.parent;
+      curr.parent.children.set(merged[0], onlyChild);
+      curr.parent = null;
+      curr.children.clear();
+    }
   }
 
   _evictFor(extraEntries, extraBytes, excludeNode) {
-    while (
-      this._entries + extraEntries > this.maxEntries ||
-      this._bytesUsed + extraBytes > this.maxBytes
-    ) {
-      const victim = this._findLruEvictableTerminal(excludeNode);
-      if (!victim) return false;
+    const victims = this._planEvictions(extraEntries, extraBytes, excludeNode);
+    if (!victims) return false;
+    for (let i = 0; i < victims.length; i++) {
+      const victim = victims[i];
       this._bytesUsed -= victim.snapshot.byteLength;
       victim.snapshot = null;
       this._entries--;

@@ -1168,6 +1168,217 @@
             }
           }
         }
+      },
+      "t4_wave11_top1_hybrid_moe_iq4": {
+        "date_utc": "2026-12-28T06:04:00Z",
+        "device": "Tesla T4 (sm_75, 15,360 MiB)",
+        "supported_ggml_types_count": 15,
+        "qwen3_4b_q4_k_m": {
+          "load_ms": 1063.41,
+          "prefill_tps": 1337.97,
+          "decode_tps": 82.52
+        },
+        "qwen3_4b_iq4_xs": {
+          "load_ms": 887.48,
+          "prefill_tps": 1336.74,
+          "decode_tps": 82.44
+        },
+        "qwen3_4b_iq4_nl": {
+          "load_ms": 901.57,
+          "prefill_tps": 1333.58,
+          "decode_tps": 82.3
+        },
+        "olmoe_1b_7b_q4_k_m": {
+          "load_ms": 1305.65,
+          "prefill_tps": 541.73,
+          "decode_tps": 214.89,
+          "experts": 64,
+          "active_k": 8
+        },
+        "llama31_8b_q4_0_prefill_ab": {
+          "mma_tps": 459.04,
+          "mmq_new_default_tps": 725.76,
+          "tc_tps": 387.14,
+          "cos": 0.999874,
+          "tok_match": true
+        },
+        "competitor_30axis": {
+          "balanced_rank": 1,
+          "balanced_score": 85.54,
+          "num1_axes": 13,
+          "total_axes": 30,
+          "leaderboard": [
+            {
+              "id": "alien-candle",
+              "name": "alien-candle (Wave 11)",
+              "overall": 85.54,
+              "domains": {
+                "D1": 92,
+                "D2": 95.44,
+                "D3": 92.06,
+                "D4": 91.75,
+                "D5": 93.25,
+                "D6": 52
+              }
+            },
+            {
+              "id": "llama-cpp",
+              "name": "llama.cpp (b13731)",
+              "overall": 84.08,
+              "domains": {
+                "D1": 81.9,
+                "D2": 89.44,
+                "D3": 91.25,
+                "D4": 73.63,
+                "D5": 80.83,
+                "D6": 86.22
+              }
+            },
+            {
+              "id": "ollama",
+              "name": "Ollama",
+              "overall": 78.92,
+              "domains": {
+                "D1": 77.8,
+                "D2": 83.33,
+                "D3": 85.06,
+                "D4": 63.88,
+                "D5": 81.17,
+                "D6": 82.17
+              }
+            },
+            {
+              "id": "vllm",
+              "name": "vLLM",
+              "overall": 76.04,
+              "domains": {
+                "D1": 78.25,
+                "D2": 67.67,
+                "D3": 91.44,
+                "D4": 40.75,
+                "D5": 82,
+                "D6": 95.67
+              }
+            },
+            {
+              "id": "sglang",
+              "name": "SGLang",
+              "overall": 75.68,
+              "domains": {
+                "D1": 77.65,
+                "D2": 69.72,
+                "D3": 91.5,
+                "D4": 40,
+                "D5": 83.25,
+                "D6": 92.06
+              }
+            },
+            {
+              "id": "tensorrt-llm",
+              "name": "TensorRT-LLM",
+              "overall": 73.17,
+              "domains": {
+                "D1": 75.9,
+                "D2": 66.56,
+                "D3": 94.19,
+                "D4": 36.56,
+                "D5": 73.33,
+                "D6": 90.5
+              }
+            },
+            {
+              "id": "onnx-genai",
+              "name": "ONNX Runtime GenAI",
+              "overall": 68.08,
+              "domains": {
+                "D1": 65,
+                "D2": 67.33,
+                "D3": 73.25,
+                "D4": 68.5,
+                "D5": 61.5,
+                "D6": 71.67
+              }
+            },
+            {
+              "id": "mlx-lm",
+              "name": "MLX (mlx-lm)",
+              "overall": 67.83,
+              "domains": {
+                "D1": 62.45,
+                "D2": 78.89,
+                "D3": 82.25,
+                "D4": 43.13,
+                "D5": 65.5,
+                "D6": 73.44
+              }
+            },
+            {
+              "id": "candle-rs",
+              "name": "Candle (Rust)",
+              "overall": 62.54,
+              "domains": {
+                "D1": 52.5,
+                "D2": 67.22,
+                "D3": 63.88,
+                "D4": 76.38,
+                "D5": 53.67,
+                "D6": 61.44
+              }
+            },
+            {
+              "id": "webllm",
+              "name": "WebLLM (MLC)",
+              "overall": 61.32,
+              "domains": {
+                "D1": 47.1,
+                "D2": 67.89,
+                "D3": 67.38,
+                "D4": 66.63,
+                "D5": 70,
+                "D6": 54.67
+              }
+            },
+            {
+              "id": "pytorch-bnb",
+              "name": "PyTorch + bnb",
+              "overall": 56.2,
+              "domains": {
+                "D1": 41.4,
+                "D2": 38.11,
+                "D3": 75.81,
+                "D4": 36.94,
+                "D5": 66.67,
+                "D6": 83.44
+              }
+            }
+          ],
+          "scenario_ranks": {
+            "balanced": {
+              "rank": 1,
+              "id": "alien-candle",
+              "name": "alien-candle (Wave 11)",
+              "score": 85.54
+            },
+            "single_gpu_local_longctx": {
+              "rank": 1,
+              "id": "alien-candle",
+              "name": "alien-candle (Wave 11)",
+              "score": 90.59
+            },
+            "edge_browser_safety": {
+              "rank": 1,
+              "id": "alien-candle",
+              "name": "alien-candle (Wave 11)",
+              "score": 91.35
+            },
+            "datacenter_serving": {
+              "rank": 5,
+              "id": "alien-candle",
+              "name": "alien-candle (Wave 11)",
+              "score": 81.36
+            }
+          }
+        }
       }
     }
   }
