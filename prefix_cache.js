@@ -6,46 +6,41 @@
 import { OpfsModelCache } from './opfs_cache.js';
 
 const enc = new TextEncoder();
-const FNV_OFFSET = 14695981039346656037n;
-const FNV_PRIME = 1099511628211n;
-const FNV_MASK = (1n << 64n) - 1n;
-
-export function fnv1a64Hex(input) {
-  let h = FNV_OFFSET;
-  if (typeof input === 'string') {
-    const u8 = enc.encode(input);
-    for (let i = 0; i < u8.length; i++) {
-      h ^= BigInt(u8[i]);
-      h = (h * FNV_PRIME) & FNV_MASK;
-    }
-  } else if (input instanceof Uint8Array) {
-    for (let i = 0; i < input.length; i++) {
-      h ^= BigInt(input[i]);
-      h = (h * FNV_PRIME) & FNV_MASK;
-    }
-  } else if (Array.isArray(input) || ArrayBuffer.isView(input)) {
-    for (let i = 0; i < input.length; i++) {
-      const v = BigInt((Number(input[i]) >>> 0) & 0xffffffff);
-      h ^= v & 0xffn;
-      h = (h * FNV_PRIME) & FNV_MASK;
-      h ^= (v >> 8n) & 0xffn;
-      h = (h * FNV_PRIME) & FNV_MASK;
-      h ^= (v >> 16n) & 0xffn;
-      h = (h * FNV_PRIME) & FNV_MASK;
-      h ^= (v >> 24n) & 0xffn;
-      h = (h * FNV_PRIME) & FNV_MASK;
+// FNV-1a 64 for the existing cache format. Each token contributes
+// four little-endian bytes. Strings and Uint8Array contribute raw bytes.
+function hashPrefix(input, count) {
+  if (typeof input === 'string') input = enc.encode(input);
+  const bytes = input instanceof Uint8Array;
+  const n = Array.isArray(input) || ArrayBuffer.isView(input)
+    ? Math.min(count, input.length) : 0;
+  let hi = 0xcbf29ce4;
+  let lo = 0x84222325;
+  const width = bytes ? 1 : 4;
+  for (let i = 0; i < n; i++) {
+    let value = Number(input[i]) >>> 0;
+    for (let j = 0; j < width; j++) {
+      const x = (lo ^ (value & 255)) >>> 0;
+      // Prime = 2^40 + 435. Get the carry from two 16-bit halves.
+      const carry = ((x >>> 16) * 435 + (((x & 65535) * 435) >>> 16)) >>> 16;
+      hi = (Math.imul(hi, 435) + (x << 8) + carry) >>> 0;
+      lo = Math.imul(x, 435) >>> 0;
+      value >>>= 8;
     }
   }
-  return h.toString(16).padStart(16, '0');
+  return hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0');
+}
+
+export function fnv1a64Hex(input) {
+  return hashPrefix(input, Infinity);
 }
 
 /**
  * Computes a deterministic cache key from (modelDigest, tokenizerDigest, prefix).
  */
-export function computePrefixKey(modelDigest, tokenizerDigest, prefix) {
+export function computePrefixKey(modelDigest, tokenizerDigest, prefix, count = Infinity) {
   const m = fnv1a64Hex(String(modelDigest || 'default-model'));
   const t = fnv1a64Hex(String(tokenizerDigest || 'default-tok'));
-  const p = fnv1a64Hex(prefix);
+  const p = hashPrefix(prefix, count);
   return `acstate:${m}:${t}:${p}`;
 }
 
@@ -81,7 +76,7 @@ export class PrefixKvCache {
     if (this._totalBytes < 0) this._totalBytes = 0;
   }
 
-  async get(key) {
+  async get(key, persist = true) {
     const entry = this._entries.get(key);
     if (entry) {
       this._touch(key, entry);
@@ -89,7 +84,7 @@ export class PrefixKvCache {
       if (entry.prefillMs > 0) this.savedPrefillMs += entry.prefillMs;
       return entry;
     }
-    if (this.opfsPersist && this._opfs?.isSupported?.()) {
+    if (persist && this.opfsPersist && this._opfs?.isSupported?.()) {
       const persisted = await this._opfs.get(key);
       if (persisted && persisted.byteLength > 0) {
         const loaded = {
@@ -119,13 +114,20 @@ export class PrefixKvCache {
     const bytes = u8.byteLength;
     if (bytes === 0 || bytes > this.maxBytes) return false;
 
+    return this._putOwned(key, new Uint8Array(u8), meta);
+  }
+
+  // Only for a fresh, unshared snapshot. Public put always copies
+  // caller storage, including Node Buffers whose slice() aliases it.
+  async _putOwned(key, copy, meta, persist = true) {
+    const bytes = copy.byteLength;
+    if (bytes === 0 || bytes > this.maxBytes) return false;
     const existing = this._entries.get(key);
     if (existing) {
       this._totalBytes -= existing.bytes;
       this._entries.delete(key);
     }
 
-    const copy = u8.slice();
     const entry = {
       snapshot: copy,
       bytes,
@@ -139,7 +141,7 @@ export class PrefixKvCache {
     this._totalBytes += bytes;
     this._evictIfNeeded();
 
-    if (this.opfsPersist && this._opfs?.isSupported?.()) {
+    if (persist && this.opfsPersist && this._opfs?.isSupported?.()) {
       try { await this._opfs.put(key, copy); } catch { /* ignore quota error */ }
     }
     return true;

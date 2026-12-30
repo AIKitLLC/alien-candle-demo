@@ -14,7 +14,7 @@ const dec = new TextDecoder();
 
 // ---- Exact GPT-2 Byte <-> Unicode Bijection (256 entries) ----
 const BYTE_TO_UNI = new Array(256);
-const UNI_TO_BYTE = new Map();
+const UNI_TO_BYTE = new Int16Array(324).fill(-1);
 (() => {
   const bs = [];
   for (let b = 33; b <= 126; b++) bs.push(b);
@@ -31,7 +31,7 @@ const UNI_TO_BYTE = new Map();
   for (let i = 0; i < 256; i++) {
     const ch = String.fromCharCode(cs[i]);
     BYTE_TO_UNI[bs[i]] = ch;
-    UNI_TO_BYTE.set(ch, bs[i]);
+    UNI_TO_BYTE[cs[i]] = bs[i];
   }
 })();
 
@@ -59,24 +59,20 @@ const KNOWN_SPECIAL_TOKENS = [
   '</s>',
 ];
 
-function bytesToGpt2Str(bytes) {
-  let out = '';
-  for (let i = 0; i < bytes.length; i++) out += BYTE_TO_UNI[bytes[i]];
-  return out;
-}
-
-function gpt2StrToBytes(str) {
-  const out = [];
-  for (const ch of str) {
-    const b = UNI_TO_BYTE.get(ch);
-    if (b !== undefined) {
-      out.push(b);
-    } else {
-      const u = enc.encode(ch);
-      for (let i = 0; i < u.length; i++) out.push(u[i]);
+function gpt2Chunk(chunk, scratch) {
+  // Printable ASCII maps to itself except the optional leading space.
+  const start = chunk.charCodeAt(0) === 32 ? 1 : 0;
+  for (let i = start; i < chunk.length; i++) {
+    const c = chunk.charCodeAt(i);
+    if (c < 33 || c > 126) {
+      const bytes = scratch && chunk.length <= 64 ? scratch : enc.encode(chunk);
+      const n = bytes === scratch ? enc.encodeInto(chunk, bytes).written : bytes.length;
+      let out = '';
+      for (let j = 0; j < n; j++) out += BYTE_TO_UNI[bytes[j]];
+      return out;
     }
   }
-  return new Uint8Array(out);
+  return start ? '\u0120' + chunk.slice(1) : chunk;
 }
 
 function escapeRegExp(s) {
@@ -220,61 +216,149 @@ function extractVocabSpec(headerOrU8) {
 // GPT-2 / Llama-3 style pre-tokenizer splitter (handles Unicode letters, numbers, contractions, whitespace).
 const GPT2_PRETOK_RE = /'(?:[sStTdDmM]|re|ve|ll|RE|VE|LL)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+/gu;
 
-function bpeMergePieces(pieces, mergeRanks) {
-  if (pieces.length <= 1 || mergeRanks.size === 0) return pieces;
-  let word = pieces.slice();
+// Maintain the minimum pair rank over live positions. A merge changes
+// only the two incident pairs and the pair immediately before them.
+function indexedBpe(word, ranks) {
+  const n = word.length;
+  const none = 0xffffffff;
+  let base = 1;
+  while (base < n) base *= 2;
+  const tree = new Uint32Array(2 * base);
+  // Both sentinels (-1 and n) must fit the link type.
+  const Links = n <= 32767 ? Int16Array : Int32Array;
+  const next = new Links(n);
+  const prev = new Links(n);
+  function rankAt(i) {
+    const j = next[i];
+    return j < n ? ranks.get(word[i] + ' ' + word[j]) ?? none : none;
+  }
+  function update(i, rank) {
+    let p = base + i;
+    tree[p] = rank;
+    while (p > 1) {
+      p >>>= 1;
+      const value = Math.min(tree[2 * p], tree[2 * p + 1]);
+      if (tree[p] === value) break;
+      tree[p] = value;
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    next[i] = i + 1;
+    prev[i] = i - 1;
+    tree[base + i] = rankAt(i);
+  }
+  tree.fill(none, base + n);
+  for (let i = base - 1; i; i--) tree[i] = Math.min(tree[2 * i], tree[2 * i + 1]);
+
+  const changed = [];
+  while (tree[1] !== none) {
+    const rank = tree[1];
+    // Finish all non-overlapping occurrences left to right before
+    // admitting newly formed pairs, even for non-monotone merge tables.
+    changed.length = 0;
+    while (tree[1] === rank) {
+      let p = 1;
+      while (p < base) p = tree[2 * p] === rank ? 2 * p : 2 * p + 1;
+      const i = p - base;
+      const j = next[i];
+      const k = next[j];
+      update(i, none);
+      update(j, none);
+      if (prev[i] >= 0) update(prev[i], none);
+      word[i] += word[j];
+      word[j] = '';
+      next[i] = k;
+      if (k < n) prev[k] = i;
+      changed.push(i);
+    }
+    for (const i of changed) {
+      update(i, rankAt(i));
+      if (prev[i] >= 0) update(prev[i], rankAt(prev[i]));
+    }
+  }
+  let size = 0;
+  for (let i = 0; i < n; i = next[i]) word[size++] = word[i];
+  word.length = size;
+  return word;
+}
+
+function bpeMergePieces(word, mergeRanks) {
+  // The caller owns a fresh symbol array. Compact dense rounds in place.
+  if (!mergeRanks.size) return word;
   while (word.length > 1) {
     let bestRank = Infinity;
-    let bestPair = null;
+    let first, second, count = 0;
     for (let i = 0; i < word.length - 1; i++) {
-      const pair = `${word[i]} ${word[i + 1]}`;
-      const r = mergeRanks.get(pair);
-      if (r !== undefined && r < bestRank) {
-        bestRank = r;
-        bestPair = [word[i], word[i + 1]];
+      const rank = mergeRanks.get(word[i] + ' ' + word[i + 1]);
+      if (rank === undefined) continue;
+      if (rank < bestRank) {
+        bestRank = rank;
+        first = word[i];
+        second = word[i + 1];
+        count = 1;
+      } else if (rank === bestRank) {
+        count++;
       }
     }
-    if (!bestPair) break;
-    const [first, second] = bestPair;
-    const next = [];
-    let i = 0;
-    while (i < word.length) {
-      if (i < word.length - 1 && word[i] === first && word[i + 1] === second) {
-        next.push(first + second);
-        i += 2;
+    if (!count) break;
+    if (word.length >= 32 && count * 16 < word.length) return indexedBpe(word, mergeRanks);
+    let size = 0;
+    const joined = first + second;
+    for (let i = 0; i < word.length; i++) {
+      if (word[i] === first && word[i + 1] === second) {
+        word[size++] = joined;
+        i++;
       } else {
-        next.push(word[i]);
-        i += 1;
+        word[size++] = word[i];
       }
     }
-    word = next;
+    word.length = size;
   }
   return word;
 }
 
-function greedyLongestMatch(str, tokenToId, maxLen) {
-  const ids = [];
-  let i = 0;
-  while (i < str.length) {
-    const cap = Math.min(maxLen, str.length - i);
-    let hit = -1;
-    let hitLen = 0;
-    for (let l = cap; l >= 1; l--) {
-      const id = tokenToId.get(str.slice(i, i + l));
-      if (id !== undefined) {
-        hit = id;
-        hitLen = l;
-        break;
+// Store possible token lengths (2..48) per hashed UTF-16 prefix.
+// Collisions only add candidates. The vocabulary verifies each match.
+function prefixSlot(text, i, mask) {
+  return ((text.charCodeAt(i) * 257 ^ text.charCodeAt(i + 1)) & mask) * 2;
+}
+
+function lengthIndex(tokens) {
+  const slots = tokens.length <= 4096 ? 1024 : 16384;
+  const bits = new Uint32Array(slots * 2);
+  for (const token of tokens) {
+    if (token.length < 2 || token.length > 48) continue;
+    const offset = token.length - 2;
+    bits[prefixSlot(token, 0, slots - 1) + (offset >>> 5)] |= 1 << (offset & 31);
+  }
+  return bits;
+}
+
+function appendLongest(str, i, cap, tokenToId, index, ids) {
+  if (!index) {
+    for (let len = cap; len > 1; len--) {
+      const id = tokenToId.get(str.slice(i, i + len));
+      if (id !== undefined) { ids.push(id); return len; }
+    }
+  } else if (cap > 1) {
+    const slot = prefixSlot(str, i, (index.length >>> 1) - 1);
+    for (let block = (cap - 2) >>> 5; block >= 0; block--) {
+      let mask = index[slot + block];
+      while (mask) {
+        const bit = 31 - Math.clz32(mask);
+        const len = 2 + block * 32 + bit;
+        if (len <= cap) {
+          const id = tokenToId.get(str.slice(i, i + len));
+          if (id !== undefined) { ids.push(id); return len; }
+        }
+        mask ^= 1 << bit;
       }
     }
-    if (hit >= 0) {
-      ids.push(hit);
-      i += hitLen;
-    } else {
-      i += 1;
-    }
   }
-  return ids;
+  const id = tokenToId.get(str[i]);
+  if (id === undefined) return 0;
+  ids.push(id);
+  return 1;
 }
 
 /**
@@ -328,44 +412,59 @@ export function formatFim(prefix, suffix = '', template = 'qwen-fim') {
  * Returns { balanced, depth, openCount, hasContent }.
  */
 export function isBalancedSexp(prefix, middle) {
-  const full = `${String(prefix ?? '')}${String(middle ?? '')}`;
-  const mid = String(middle ?? '');
-  let stack = 0;
-  let parens = 0;
-  let brackets = 0;
-  let braces = 0;
-  let inStr = false;
-  let escaped = false;
-  let inComment = false;
-  let sawDelim = false;
-  for (let i = 0; i < full.length; i++) {
-    const ch = full[i];
-    if (inComment) {
-      if (ch === '\n') inComment = false;
-      continue;
+  const scanner = createSexpScanner(prefix);
+  scanner.push(String(middle ?? ''));
+  return scanner.result();
+}
+
+// Retain lexical state across generated chunks. The prefix contributes
+// delimiters and quoting state, but only the middle counts as content.
+export function createSexpScanner(prefix) {
+  let parens = 0, brackets = 0, braces = 0;
+  let inString = false, escaped = false, comment = false;
+  let sawDelim = false, underflow = false, hasContent = false;
+
+  function scan(text) {
+    for (let i = 0; i < text.length && !underflow; i++) {
+      const ch = text[i];
+      if (comment) {
+        if (ch === '\n') comment = false;
+      } else if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+      } else {
+        switch (ch) {
+          case ';': comment = true; continue;
+          case '"': inString = true; continue;
+          case '(': parens++; break;
+          case '[': brackets++; break;
+          case '{': braces++; break;
+          case ')': underflow = --parens < 0; break;
+          case ']': underflow = --brackets < 0; break;
+          case '}': underflow = --braces < 0; break;
+          default: continue;
+        }
+        sawDelim = true;
+      }
     }
-    if (inStr) {
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === ';') { inComment = true; continue; }
-    if (ch === '"') { inStr = true; continue; }
-    if (ch === '(') { parens++; stack++; sawDelim = true; }
-    else if (ch === ')') { parens--; stack--; sawDelim = true; if (parens < 0) return { balanced: false, depth: stack, openCount: parens + brackets + braces, hasContent: mid.trim().length > 0, underflow: true }; }
-    else if (ch === '[') { brackets++; stack++; sawDelim = true; }
-    else if (ch === ']') { brackets--; stack--; sawDelim = true; if (brackets < 0) return { balanced: false, depth: stack, openCount: parens + brackets + braces, hasContent: mid.trim().length > 0, underflow: true }; }
-    else if (ch === '{') { braces++; stack++; sawDelim = true; }
-    else if (ch === '}') { braces--; stack--; sawDelim = true; if (braces < 0) return { balanced: false, depth: stack, openCount: parens + brackets + braces, hasContent: mid.trim().length > 0, underflow: true }; }
   }
-  const hasContent = mid.trim().length > 0;
+
+  function balanced() {
+    return hasContent && sawDelim && !inString && !parens && !brackets && !braces;
+  }
+  scan(String(prefix ?? ''));
   return {
-    balanced: hasContent && !inStr && stack === 0 && parens === 0 && brackets === 0 && braces === 0 && sawDelim,
-    depth: stack,
-    openCount: parens + brackets + braces,
-    hasContent,
-    inString: inStr,
+    push(text) {
+      hasContent ||= text.trim().length > 0;
+      scan(text);
+      return balanced();
+    },
+    result() {
+      const depth = parens + brackets + braces;
+      const state = { balanced: balanced(), depth, openCount: depth, hasContent };
+      return underflow ? { ...state, underflow } : { ...state, inString };
+    },
   };
 }
 
@@ -524,73 +623,66 @@ export function buildGgufTokenizer(headerOrU8) {
     if (id !== undefined) specialIdSet.add(id);
   }
 
-  const encodeSegmentGpt2 = (seg) => {
-    if (!seg) return [];
-    const ids = [];
-    const chunks = seg.match(GPT2_PRETOK_RE) || [seg];
-    for (const chunk of chunks) {
-      const gStr = bytesToGpt2Str(enc.encode(chunk));
-      const directId = tokenToId.get(gStr);
-      if (directId !== undefined) {
-        ids.push(directId);
-        continue;
-      }
-      if (mergeRanks.size > 0) {
-        const syms = Array.from(gStr);
-        const merged = bpeMergePieces(syms, mergeRanks);
-        for (const p of merged) {
-          const pid = tokenToId.get(p);
-          if (pid !== undefined) {
-            ids.push(pid);
-          } else {
-            const fb = greedyLongestMatch(p, tokenToId, maxTokenLen);
-            for (let k = 0; k < fb.length; k++) ids.push(fb[k]);
+  // Avoid building an index for direct vocabulary hits and short fallbacks.
+  // A single UTF-16 code unit emits at most three bytes, even a lone surrogate.
+  const scratch = enc.encodeInto && (isGpt2 || byteToId.size) ? new Uint8Array(192) : null;
+  let index = null;
+  let remaining = Math.max(64, tokens.length >>> 6);
+  function appendGreedy(str, ids, useBytes) {
+    if (!index && maxTokenLen >= 4 && str.length > 1) {
+      remaining -= str.length;
+      if (remaining <= 0) index = lengthIndex(tokens);
+    }
+    for (let i = 0; i < str.length;) {
+      const cap = Math.min(maxTokenLen, str.length - i);
+      const length = appendLongest(str, i, cap, tokenToId, index, ids);
+      if (length) {
+        i += length;
+      } else {
+        if (useBytes && byteToId.size) {
+          const ch = str[i];
+          const bytes = scratch || enc.encode(ch);
+          const n = scratch ? enc.encodeInto(ch, scratch).written : bytes.length;
+          for (let j = 0; j < n; j++) {
+            const bid = byteToId.get(bytes[j]);
+            if (bid !== undefined) ids.push(bid);
           }
         }
-      } else {
-        const fb = greedyLongestMatch(gStr, tokenToId, maxTokenLen);
-        for (let k = 0; k < fb.length; k++) ids.push(fb[k]);
+        i++;
       }
     }
-    return ids;
-  };
+  }
 
-  const encodeSegmentLlama = (seg) => {
-    if (!seg) return [];
-    const ids = [];
+  function appendGpt2(seg, ids) {
+    GPT2_PRETOK_RE.lastIndex = 0;
+    let match;
+    while ((match = GPT2_PRETOK_RE.exec(seg)) !== null) {
+      const str = gpt2Chunk(match[0], scratch);
+      const directId = tokenToId.get(str);
+      if (directId !== undefined) {
+        ids.push(directId);
+      } else if (!mergeRanks.size) {
+        appendGreedy(str, ids, false);
+      } else {
+        for (const piece of bpeMergePieces(Array.from(str), mergeRanks)) {
+          const id = tokenToId.get(piece);
+          if (id !== undefined) ids.push(id);
+          else appendGreedy(piece, ids, false);
+        }
+      }
+    }
+  }
+
+  function appendLlama(seg, ids) {
     const norm = hasSp
       ? (seg.startsWith(' ') || seg.startsWith('\u2581') ? seg : ` ${seg}`)
           .replace(/ /g, '\u2581')
           .replace(/\n/g, '<0x0A>')
       : seg;
-    let i = 0;
-    while (i < norm.length) {
-      const cap = Math.min(maxTokenLen, norm.length - i);
-      let matchedId = -1;
-      let matchedLen = 0;
-      for (let l = cap; l >= 1; l--) {
-        const id = tokenToId.get(norm.slice(i, i + l));
-        if (id !== undefined) {
-          matchedId = id;
-          matchedLen = l;
-          break;
-        }
-      }
-      if (matchedId >= 0) {
-        ids.push(matchedId);
-        i += matchedLen;
-      } else {
-        const bs = enc.encode(norm[i]);
-        for (let k = 0; k < bs.length; k++) {
-          const bid = byteToId.get(bs[k]);
-          if (bid !== undefined) ids.push(bid);
-        }
-        i += 1;
-      }
-    }
-    return ids;
-  };
+    appendGreedy(norm, ids, true);
+  }
 
+  const appendSegment = isGpt2 ? appendGpt2 : appendLlama;
   const encode = (text, opts = {}) => {
     const str = String(text ?? '');
     const ids = [];
@@ -601,66 +693,109 @@ export function buildGgufTokenizer(headerOrU8) {
     }
     if (str.length === 0) return ids.length > 0 ? ids : [bosId >= 0 ? bosId : 1];
 
+    let lastIdx = 0;
     if (specialRe) {
-      let lastIdx = 0;
       specialRe.lastIndex = 0;
       let m;
       while ((m = specialRe.exec(str)) !== null) {
-        if (m.index > lastIdx) {
-          const part = str.slice(lastIdx, m.index);
-          const sub = mode === 'gpt2' ? encodeSegmentGpt2(part) : encodeSegmentLlama(part);
-          for (let k = 0; k < sub.length; k++) ids.push(sub[k]);
-        }
+        if (m.index > lastIdx) appendSegment(str.slice(lastIdx, m.index), ids);
         const sid = tokenToId.get(m[0]);
         if (sid !== undefined) ids.push(sid);
         lastIdx = m.index + m[0].length;
       }
-      if (lastIdx < str.length) {
-        const part = str.slice(lastIdx);
-        const sub = mode === 'gpt2' ? encodeSegmentGpt2(part) : encodeSegmentLlama(part);
-        for (let k = 0; k < sub.length; k++) ids.push(sub[k]);
-      }
-    } else {
-      const sub = mode === 'gpt2' ? encodeSegmentGpt2(str) : encodeSegmentLlama(str);
-      for (let k = 0; k < sub.length; k++) ids.push(sub[k]);
     }
+    if (lastIdx < str.length) appendSegment(str.slice(lastIdx), ids);
     return ids.length > 0 ? ids : [bosId >= 0 ? bosId : 1];
   };
 
-  const decodeSingleLlamaPiece = (piece) => {
-    if (piece === '<s>' || piece === '</s>') return '';
-    if (piece.length === 6 && piece.startsWith('<0x') && piece.endsWith('>')) {
-      const bv = parseInt(piece.slice(3, 5), 16);
-      if (Number.isFinite(bv)) return new Uint8Array([bv]);
-    }
-    return piece.replaceAll('\u2581', ' ').replaceAll('<0x0A>', '\n');
-  };
+  function makeDecoder(skipSpecial, count) {
+    // Streaming must expose each complete character immediately. Bulk
+    // decode can amortize TextDecoder calls until a semantic boundary.
+    const batch = count >= 64;
+    const capacity = batch ? (count >= 1024 ? 8192 : 512) : (isGpt2 ? 128 : 1);
+    const utf8 = new TextDecoder();
+    const streaming = { stream: true };
+    let buf;
+    let used = 0;
+    let active = false;
+    let asciiReady = false;
 
-  const createStreamDecoder = (opts = {}) => {
-    const skipSpecial = Boolean(opts.skipSpecial);
-    const utf8 = new TextDecoder('utf-8', { fatal: false });
+    function drain(final) {
+      if (!used && !active) return '';
+      const data = !used ? undefined : used === capacity ? buf : buf.subarray(0, used);
+      // After an ASCII byte, UTF-8 has no pending continuation and
+      // the initial BOM check has already run. Never bypass it on reset.
+      asciiReady = !final && used > 0 && buf[used - 1] < 128;
+      const text = utf8.decode(data, final ? undefined : streaming);
+      active = !final;
+      used = 0;
+      return text;
+    }
+
+    function gpt2(piece) {
+      if (asciiReady && !batch && /^\u0120?[!-~]*$/.test(piece)) {
+        return piece.charCodeAt(0) === 0x120 ? ' ' + piece.slice(1) : piece;
+      }
+      buf ??= new Uint8Array(capacity);
+      let out = '';
+      for (let i = 0; i < piece.length; i++) {
+        const c = piece.charCodeAt(i);
+        const b = UNI_TO_BYTE[c];
+        if (b >= 0) {
+          buf[used++] = b;
+          if (used === capacity) out += drain(false);
+        } else {
+          // Raw Unicode outside the byte alphabet, including lone surrogates.
+          const cp = piece.codePointAt(i);
+          const bytes = enc.encode(String.fromCodePoint(cp));
+          if (cp > 0xffff) i++;
+          if (used + bytes.length > capacity) out += drain(false);
+          buf.set(bytes, used);
+          used += bytes.length;
+          if (used === capacity) out += drain(false);
+        }
+      }
+      return batch || !used ? out : out + drain(false);
+    }
+
+    function llama(piece) {
+      if (piece.length === 6 && piece.startsWith('<0x') && piece.endsWith('>')) {
+        const b = parseInt(piece.slice(3, 5), 16);
+        if (Number.isFinite(b)) {
+          buf ??= new Uint8Array(capacity);
+          buf[used++] = b;
+          return batch && used < capacity ? '' : drain(false);
+        }
+      }
+      const tail = drain(true);
+      if (piece === '<s>' || piece === '</s>') return tail;
+      if (piece.charCodeAt(0) === 0x2581 && !piece.includes('\u2581', 1)) {
+        piece = ' ' + piece.slice(1);
+      } else if (piece.includes('\u2581')) {
+        piece = piece.replaceAll('\u2581', ' ');
+      }
+      if (piece.includes('<0x0A>')) piece = piece.replaceAll('<0x0A>', '\n');
+      return tail + piece;
+    }
+
     return {
       push(tokenId) {
         if (tokenId < 0 || tokenId >= tokens.length) return '';
-        if (skipSpecial && specialIdSet.has(tokenId)) return '';
+        const special = specialIdSet.has(tokenId);
+        if (skipSpecial && special) return '';
         const piece = tokens[tokenId];
-        if (mode === 'gpt2') {
-          if (specialIdSet.has(tokenId)) return utf8.decode() + (skipSpecial ? '' : piece);
-          return utf8.decode(gpt2StrToBytes(piece), { stream: true });
-        }
-        const out = decodeSingleLlamaPiece(piece);
-        if (out instanceof Uint8Array) return utf8.decode(out, { stream: true });
-        return utf8.decode() + out;
+        if (!isGpt2) return llama(piece);
+        return special ? drain(true) + piece : gpt2(piece);
       },
-      flush() {
-        return utf8.decode();
-      },
+      flush() { return drain(true); },
     };
-  };
+  }
+
+  const createStreamDecoder = (opts = {}) => makeDecoder(Boolean(opts.skipSpecial), 0);
 
   const decode = (ids, opts = {}) => {
     if (!Array.isArray(ids) || ids.length === 0) return '';
-    const sd = createStreamDecoder(opts);
+    const sd = makeDecoder(Boolean(opts.skipSpecial), ids.length);
     let out = '';
     for (let i = 0; i < ids.length; i++) out += sd.push(ids[i]);
     return out + sd.flush();

@@ -12,11 +12,7 @@
 
 function normalizeTokens(tokens) {
   if (tokens instanceof Uint32Array) return tokens;
-  if (tokens instanceof Int32Array) {
-    const out = new Uint32Array(tokens.length);
-    for (let i = 0; i < tokens.length; i++) out[i] = tokens[i] >>> 0;
-    return out;
-  }
+  if (tokens instanceof Int32Array) return new Uint32Array(tokens);
   if (Array.isArray(tokens)) {
     const out = new Uint32Array(tokens.length);
     for (let i = 0; i < tokens.length; i++) out[i] = Number(tokens[i]) >>> 0;
@@ -25,20 +21,214 @@ function normalizeTokens(tokens) {
   throw new TypeError('tokens must be a Uint32Array, Int32Array, or number[]');
 }
 
-function copyBytes(bytes) {
-  if (bytes instanceof Uint8Array) return bytes.slice();
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes).slice();
+function snapshotView(bytes) {
+  if (bytes instanceof Uint8Array) return bytes;
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
   if (ArrayBuffer.isView(bytes)) {
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice();
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
   throw new TypeError('snapshotBytes must be a Uint8Array, ArrayBuffer, or ArrayBufferView');
 }
 
-function commonPrefixLen(a, aOff, b, bOff) {
-  const maxLen = Math.min(a.length - aOff, b.length - bOff);
+// The SDK can request a copy directly into linear memory. Never pass
+// the private source to a caller-provided setter.
+function copySnapshot(source, destination) {
+  if (!destination) return source.slice();
+  const bytes = destination(source.byteLength);
+  Uint8Array.prototype.set.call(bytes, source);
+  return bytes;
+}
+
+// A slot can retain a checkpoint after eviction without retaining the trie.
+// The handle exposes only copies. Neither the engine nor the caller owns
+// the array shared by the slot and the router.
+const checkpoints = new WeakMap();
+
+export function createKvCheckpoint(bytes) {
+  const owned = new Uint8Array(snapshotView(bytes));
+  const handle = Object.freeze({ copy: () => owned.slice() });
+  checkpoints.set(handle, owned);
+  return handle;
+}
+
+export function isKvCheckpoint(value) {
+  return checkpoints.has(value);
+}
+
+// Heap storage is local to a multi-victim plan. Access stamps are unique.
+function siftDown(heap, index, node) {
+  for (let child = 2 * index + 1; child < heap.length; child = 2 * index + 1) {
+    if (child + 1 < heap.length && heap[child + 1].lastAccess < heap[child].lastAccess) child++;
+    if (heap[child].lastAccess >= node.lastAccess) break;
+    heap[index] = heap[child];
+    index = child;
+  }
+  heap[index] = node;
+}
+
+function heapify(heap) {
+  for (let i = Math.floor(heap.length / 2) - 1; i >= 0; i--) siftDown(heap, i, heap[i]);
+}
+
+function takeOldest(heap) {
+  const oldest = heap[0];
+  const tail = heap.pop();
+  if (heap.length) siftDown(heap, 0, tail);
+  return oldest;
+}
+
+function promote(heap, node) {
+  let i = heap.length;
+  while (i > 0) {
+    const parent = Math.floor((i - 1) / 2);
+    if (heap[parent].lastAccess <= node.lastAccess) break;
+    heap[i] = heap[parent];
+    i = parent;
+  }
+  heap[i] = node;
+}
+
+// The persistent heap orders unpinned snapshots by tier, then access.
+// A node can change tier when its first child appears or its last disappears.
+function evictsBefore(a, b) {
+  const leaf = !a.children.size;
+  const otherLeaf = !b.children.size;
+  return leaf === otherLeaf ? a.lastAccess < b.lastAccess : leaf;
+}
+
+function placeVictim(heap, i, node, downOnly = false) {
+  while (!downOnly && i > 0) {
+    const parent = (i - 1) >>> 1;
+    if (!evictsBefore(node, heap[parent])) break;
+    heap[i] = heap[parent];
+    heap[i].evictIndex = i;
+    i = parent;
+  }
+  for (let child = 2 * i + 1; child < heap.length; child = 2 * i + 1) {
+    if (child + 1 < heap.length && evictsBefore(heap[child + 1], heap[child])) child++;
+    if (!evictsBefore(heap[child], node)) break;
+    heap[i] = heap[child];
+    heap[i].evictIndex = i;
+    i = child;
+  }
+  heap[i] = node;
+  node.evictIndex = i;
+}
+
+function removeVictim(heap, node) {
+  const i = node.evictIndex;
+  if (i < 0) return;
+  node.evictIndex = -1;
+  const last = heap.pop();
+  if (i < heap.length) placeVictim(heap, i, last);
+}
+
+function firstVictim(heap, exclude) {
+  if (heap[0] !== exclude) return heap[0];
+  // When replacing the oldest snapshot, the runner-up is a root child.
+  return heap.length > 2 && evictsBefore(heap[2], heap[1]) ? heap[2] : heap[1];
+}
+
+// The persistent heap is a read-only search tree during planning. A leaf
+// in the radix trie can have both kinds of children in that heap. Defer
+// internal candidates until no more trie leaves can be removed.
+function expandVictim(heap, node, leaves, deferred) {
+  const left = 2 * node.evictIndex + 1;
+  const end = Math.min(left + 2, heap.length);
+  for (let i = left; i < end; i++) {
+    const child = heap[i];
+    if (child.children.size) deferred.push(child);
+    else promote(leaves, child);
+  }
+}
+
+// Node can compare contiguous words in native code through two byte views.
+// Equality is endian independent. Browsers use the scalar path.
+const compareBytes = globalThis.process?.versions?.node ? globalThis.Buffer?.compare : null;
+
+function equalWords(a, aOff, b, bOff, count) {
+  const bytes = count * 4;
+  return compareBytes(
+    new Uint8Array(a.buffer, a.byteOffset + aOff * 4, bytes),
+    new Uint8Array(b.buffer, b.byteOffset + bOff * 4, bytes),
+  ) === 0;
+}
+
+// Both inputs are normalized Uint32Array views. Check the first words
+// directly so early differences do not allocate views.
+export function commonTokenPrefix(a, aOff, b, bOff) {
+  const n = Math.min(a.length - aOff, b.length - bOff);
   let k = 0;
-  while (k < maxLen && a[aOff + k] === b[bOff + k]) k++;
+  if (compareBytes && n >= 1024) {
+    while (k < 8 && a[aOff + k] === b[bOff + k]) k++;
+    if (k < 8) return k;
+    if (equalWords(a, aOff, b, bOff, n)) return n;
+    // The range ending at hi contains a mismatch. Narrow it to a small
+    // scalar tail without rescanning a verified prefix.
+    let hi = n;
+    while (hi - k > 256) {
+      const mid = k + Math.floor((hi - k) / 2);
+      if (equalWords(a, aOff + k, b, bOff + k, mid - k)) k = mid;
+      else hi = mid;
+    }
+  }
+  while (k < n && a[aOff + k] === b[bOff + k]) k++;
   return k;
+}
+
+// The child map already matched token zero. Lookups require the entire
+// edge, unlike insertion where the exact split position matters.
+function matchesEdge(edge, tokens, pos) {
+  const n = edge.length;
+  if (n >= 64 && edge[n - 1] !== (Number(tokens[pos + n - 1]) >>> 0)) return false;
+  if (compareBytes && n >= 256 && ArrayBuffer.isView(tokens)) {
+    for (let i = 1; i < 8; i++) {
+      if (edge[i] !== (Number(tokens[pos + i]) >>> 0)) return false;
+    }
+    return equalWords(edge, 0, tokens, pos, n);
+  }
+  for (let i = 1; i < n; i++) {
+    if (edge[i] !== (Number(tokens[pos + i]) >>> 0)) return false;
+  }
+  return true;
+}
+
+// Only split private, immutable trie storage. Copy short pieces so a
+// surviving edge cannot keep more than four times its own token data.
+function edgePart(edge, start, end) {
+  const bytes = (end - start) * Uint32Array.BYTES_PER_ELEMENT;
+  return bytes >= 256 && bytes * 4 >= edge.buffer.byteLength
+    ? edge.subarray(start, end) : edge.slice(start, end);
+}
+
+function adjacentEdgeView(prefix, suffix, length) {
+  const after = prefix.byteOffset + prefix.byteLength;
+  if (prefix.buffer === suffix.buffer && after === suffix.byteOffset) {
+    return new Uint32Array(prefix.buffer, prefix.byteOffset, length);
+  }
+  // One side may have been copied to avoid retaining a long buffer. Extend
+  // the larger view only when the adjacent tokens still match the other
+  // edge. A different surviving sibling may have the same length.
+  if (prefix.length >= suffix.length && after + suffix.byteLength <= prefix.buffer.byteLength) {
+    const view = new Uint32Array(prefix.buffer, prefix.byteOffset, length);
+    if (commonTokenPrefix(view, prefix.length, suffix, 0) === suffix.length) return view;
+  } else if (suffix.length > prefix.length && suffix.byteOffset >= prefix.byteLength) {
+    const view = new Uint32Array(suffix.buffer, suffix.byteOffset - prefix.byteLength, length);
+    if (commonTokenPrefix(view, 0, prefix, 0) === prefix.length) return view;
+  }
+  return null;
+}
+
+function joinEdges(prefix, suffix) {
+  const length = prefix.length + suffix.length;
+  if (length > 64) {
+    const view = adjacentEdgeView(prefix, suffix, length);
+    if (view) return view;
+  }
+  const merged = new Uint32Array(length);
+  merged.set(prefix);
+  merged.set(suffix, prefix.length);
+  return merged;
 }
 
 export class RadixKvRouter {
@@ -58,8 +248,10 @@ export class RadixKvRouter {
       snapshot: null,
       pinned: false,
       lastAccess: 0,
-      depth: 0,
+      evictIndex: -1,
     };
+    this._evictHeap = null;
+    this._touches = 0;
     this._entries = 0;
     this._bytesUsed = 0;
     this._pinnedEntries = 0;
@@ -78,7 +270,7 @@ export class RadixKvRouter {
       snapshot: null,
       pinned: false,
       lastAccess: ++this._clock,
-      depth: parent ? parent.depth + edge.length : 0,
+      evictIndex: -1,
     };
   }
 
@@ -91,20 +283,34 @@ export class RadixKvRouter {
    * @returns {{ matchedLen: number, snapshotBytes: Uint8Array | null, nodeId: number | null }}
    */
   matchLongestPrefix(tokens, { recordStats = true } = {}) {
-    const toks = normalizeTokens(tokens);
+    const toks = tokens instanceof Int32Array
+      ? new Uint32Array(tokens.buffer, tokens.byteOffset, tokens.length)
+      : Array.isArray(tokens) ? tokens : normalizeTokens(tokens);
+    return this._match(toks, toks.length, recordStats);
+  }
+
+  // The scheduler stops before the last prompt token for first logits.
+  // Convert plain array values only along edges actually visited.
+  _match(toks, limit, recordStats, destination = null) {
     let curr = this._root;
     let pos = 0;
     let bestNode = null;
     let bestLen = 0;
 
-    while (pos < toks.length) {
-      const child = curr.children.get(toks[pos]);
-      if (!child) break;
-      const k = commonPrefixLen(child.edge, 0, toks, pos);
-      if (k < child.edge.length) break;
-      pos += k;
+    while (pos < limit) {
+      // Holes in a plain token array normalize to zero.
+      const child = curr.children.get(Number(toks[pos]) >>> 0);
+      if (!child || child.edge.length > limit - pos) break;
+      if (!matchesEdge(child.edge, toks, pos)) break;
+      pos += child.edge.length;
       curr = child;
       curr.lastAccess = ++this._clock;
+      if (this._evictHeap && curr.evictIndex >= 0) {
+        // A long read-only phase should not keep paying for heap repairs.
+        // The next admission scan reconstructs indices for all eligible nodes.
+        if (--this._touches <= 0) this._evictHeap = null;
+        else placeVictim(this._evictHeap, curr.evictIndex, curr, true);
+      }
       if (curr.snapshot !== null) {
         bestNode = curr;
         bestLen = pos;
@@ -112,6 +318,7 @@ export class RadixKvRouter {
     }
 
     if (bestNode !== null) {
+      // No later snapshot was reached, so the final stamp preserves heap order.
       bestNode.lastAccess = ++this._clock;
       if (recordStats) {
         this._hits++;
@@ -119,7 +326,7 @@ export class RadixKvRouter {
       }
       return {
         matchedLen: bestLen,
-        snapshotBytes: bestNode.snapshot.slice(),
+        snapshotBytes: copySnapshot(bestNode.snapshot, destination),
         nodeId: bestNode.id,
       };
     }
@@ -129,55 +336,128 @@ export class RadixKvRouter {
   }
 
   _planEvictions(extraEntries, extraBytes, excludeNode) {
-    let needEntries = this._entries + extraEntries - this.maxEntries;
-    let needBytes = this._bytesUsed + extraBytes - this.maxBytes;
+    const needEntries = this._entries + extraEntries - this.maxEntries;
+    const needBytes = this._bytesUsed + extraBytes - this.maxBytes;
     if (needEntries <= 0 && needBytes <= 0) return [];
 
-    const nodes = [];
-    const remChildren = new Map();
-    const hasSnap = new Map();
+    const heap = this._evictHeap;
+    if (heap) {
+      const first = firstVictim(heap, excludeNode);
+      if (!first || needEntries > heap.length) return null;
+      if (needEntries <= 1 && first.snapshot.byteLength >= needBytes) return [first];
+      return this._planMany(heap, needEntries, needBytes, excludeNode);
+    }
+
+    return this._scanEvictions(needEntries, needBytes, excludeNode);
+  }
+
+  // Small caches and cold indexes require a scan.
+  _scanEvictions(needEntries, needBytes, excludeNode) {
+    const candidates = [];
+    let oldest = null;
+    let fallback = null;
     const stack = [this._root];
-    while (stack.length > 0) {
+    while (stack.length) {
       const node = stack.pop();
-      nodes.push(node);
-      remChildren.set(node, node.children.size);
-      hasSnap.set(node, node.snapshot !== null);
       for (const child of node.children.values()) stack.push(child);
-    }
-
-    const victims = [];
-    while (needEntries > 0 || needBytes > 0) {
-      let tier1 = null;
-      let tier2 = null;
-      for (let i = 0; i < nodes.length; i++) {
-        const node = nodes[i];
-        if (node === this._root || node === excludeNode) continue;
-        if (!hasSnap.get(node) || node.pinned) continue;
-        if (remChildren.get(node) === 0) {
-          if (tier1 === null || node.lastAccess < tier1.lastAccess) tier1 = node;
-        } else if (tier2 === null || node.lastAccess < tier2.lastAccess) {
-          tier2 = node;
-        }
-      }
-
-      const victim = tier1 || tier2;
-      if (!victim) return null;
-
-      victims.push(victim);
-      hasSnap.set(victim, false);
-      needEntries -= 1;
-      needBytes -= victim.snapshot.byteLength;
-
-      let curr = victim;
-      while (curr && curr !== this._root && !hasSnap.get(curr) && remChildren.get(curr) === 0) {
-        const parent = curr.parent;
-        if (!parent) break;
-        remChildren.set(parent, remChildren.get(parent) - 1);
-        curr = parent;
+      if (node === excludeNode || node.pinned || !node.snapshot) continue;
+      candidates.push(node);
+      if (!node.children.size) {
+        if (!oldest || node.lastAccess < oldest.lastAccess) oldest = node;
+      } else if (!fallback || node.lastAccess < fallback.lastAccess) {
+        fallback = node;
       }
     }
-
+    const first = oldest || fallback;
+    if (!first || candidates.length < needEntries) return null;
+    const victims = needEntries <= 1 && first.snapshot.byteLength >= needBytes
+      ? [first] : this._planMany(candidates, needEntries, needBytes, excludeNode);
+    // Index only complete scans after successful, non-bulk plans.
+    const height = 32 - Math.clz32(this._entries);
+    if (!victims || excludeNode || victims.length * height >= this._entries) return victims;
+    // A cold multi-victim plan already built a temporary heap. Amortizing
+    // a second heap takes a larger cache than in the single-victim case.
+    if (this._entries >= (victims.length === 1 ? 32 : 64)) {
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        placeVictim(candidates, i, candidates[i], true);
+      }
+      this._evictHeap = candidates;
+      this._touches = Math.ceil(this._entries / height);
+    }
     return victims;
+  }
+
+  _planMany(candidates, count, bytes, excludeNode) {
+    // For small plans enumerate only a frontier of the persistent heap.
+    // Use bottom-up heapification beyond one eighth of either budget.
+    const lazy = candidates === this._evictHeap &&
+      count * 8 <= candidates.length && bytes * 8 <= this._bytesUsed;
+    const leaves = [];
+    const deferred = [];
+    if (lazy) {
+      const root = candidates[0];
+      (root.children.size ? deferred : leaves).push(root);
+    } else {
+      for (const n of candidates) {
+        if (!n.children.size && n !== excludeNode) leaves.push(n);
+      }
+      heapify(leaves);
+    }
+    const remaining = new Map();
+    const victims = [];
+    while (leaves.length) {
+      const node = takeOldest(leaves);
+      // A promoted parent still has children in the unmodified trie. Its
+      // heap descendants belong to the deferred tier, even after promotion.
+      if (lazy && !node.children.size) {
+        expandVictim(candidates, node, leaves, deferred);
+        if (node === excludeNode) continue;
+      }
+      victims.push(node);
+      bytes -= node.snapshot.byteLength;
+      if (victims.length >= count && bytes <= 0) return victims;
+
+      this._promoteParent(node, remaining, leaves, excludeNode);
+    }
+
+    return this._planInternal(candidates, lazy ? deferred : null, remaining,
+      victims, count, bytes, excludeNode);
+  }
+
+  _planInternal(candidates, deferred, remaining, victims, count, bytes, excludeNode) {
+    // Surviving branches end at protected snapshots. Removing their
+    // internal snapshots cannot expose another leaf.
+    const internal = deferred ??
+      candidates.filter(n => n.children.size && n !== excludeNode && remaining.get(n) !== 0);
+    heapify(internal);
+    while (internal.length) {
+      const node = takeOldest(internal);
+      if (deferred) {
+        // All descendants of an internal heap candidate are internal too.
+        const left = 2 * node.evictIndex + 1;
+        if (left < candidates.length) promote(internal, candidates[left]);
+        if (left + 1 < candidates.length) promote(internal, candidates[left + 1]);
+        if (node === excludeNode || remaining.get(node) === 0) continue;
+      }
+      victims.push(node);
+      bytes -= node.snapshot.byteLength;
+      if (victims.length >= count && bytes <= 0) return victims;
+    }
+    return null;
+  }
+
+  // Simulate pruning only along affected paths. A snapshot becomes
+  // eligible exactly once, when its last live child disappears.
+  _promoteParent(node, remaining, leaves, excludeNode) {
+    for (let p = node.parent; p !== this._root; p = p.parent) {
+      const left = (remaining.get(p) ?? p.children.size) - 1;
+      remaining.set(p, left);
+      if (left) break;
+      if (p.snapshot) {
+        if (!p.pinned && p !== excludeNode) promote(leaves, p);
+        break;
+      }
+    }
   }
 
   _pruneEmptyAncestors(node) {
@@ -190,11 +470,12 @@ export class RadixKvRouter {
       curr = parent;
     }
 
+    if (this._evictHeap && curr && curr.evictIndex >= 0 && !curr.children.size) {
+      placeVictim(this._evictHeap, curr.evictIndex, curr);
+    }
     if (curr && curr !== this._root && curr.snapshot === null && curr.children.size === 1) {
       const onlyChild = curr.children.values().next().value;
-      const merged = new Uint32Array(curr.edge.length + onlyChild.edge.length);
-      merged.set(curr.edge, 0);
-      merged.set(onlyChild.edge, curr.edge.length);
+      const merged = joinEdges(curr.edge, onlyChild.edge);
       onlyChild.edge = merged;
       onlyChild.parent = curr.parent;
       curr.parent.children.set(merged[0], onlyChild);
@@ -203,11 +484,19 @@ export class RadixKvRouter {
     }
   }
 
-  _evictFor(extraEntries, extraBytes, excludeNode) {
-    const victims = this._planEvictions(extraEntries, extraBytes, excludeNode);
-    if (!victims) return false;
+  _commitEvictions(victims) {
+    // Bound heap repairs between evictions by the cost of one full scan.
+    const height = 32 - Math.clz32(this._entries);
+    if (this._evictHeap) this._touches = Math.ceil(this._entries / height);
+    // A bulk plan already walked the cache. Drop the index instead of
+    // maintaining it for k removals when k log n exceeds a linear rebuild.
+    if (this._evictHeap && victims.length * height >= this._entries) {
+      this._evictHeap = null;
+    }
     for (let i = 0; i < victims.length; i++) {
       const victim = victims[i];
+      if (this._evictHeap) removeVictim(this._evictHeap, victim);
+      else victim.evictIndex = -1;
       this._bytesUsed -= victim.snapshot.byteLength;
       victim.snapshot = null;
       this._entries--;
@@ -215,7 +504,6 @@ export class RadixKvRouter {
       this._pruneEmptyAncestors(victim);
     }
     if (this._bytesUsed < 0) this._bytesUsed = 0;
-    return true;
   }
 
   _locateOrSplit(toks) {
@@ -227,12 +515,15 @@ export class RadixKvRouter {
       if (!child) {
         const leaf = this._newNode(toks.slice(pos), curr);
         curr.children.set(leaf.edge[0], leaf);
-        return { node: leaf, createdSplit: null };
+        if (this._evictHeap && curr.evictIndex >= 0 && curr.children.size === 1) {
+          placeVictim(this._evictHeap, curr.evictIndex, curr, true);
+        }
+        return leaf;
       }
-      const k = commonPrefixLen(child.edge, 0, toks, pos);
+      const k = commonTokenPrefix(child.edge, 0, toks, pos);
       if (k < child.edge.length) {
-        const splitNode = this._newNode(child.edge.slice(0, k), curr);
-        const oldSuffix = child.edge.slice(k);
+        const splitNode = this._newNode(edgePart(child.edge, 0, k), curr);
+        const oldSuffix = edgePart(child.edge, k, child.edge.length);
         child.edge = oldSuffix;
         child.parent = splitNode;
         splitNode.children.set(oldSuffix[0], child);
@@ -240,16 +531,16 @@ export class RadixKvRouter {
 
         pos += k;
         if (pos === toks.length) {
-          return { node: splitNode, createdSplit: splitNode };
+          return splitNode;
         }
         const leaf = this._newNode(toks.slice(pos), splitNode);
         splitNode.children.set(leaf.edge[0], leaf);
-        return { node: leaf, createdSplit: splitNode };
+        return leaf;
       }
       pos += k;
       curr = child;
     }
-    return { node: curr, createdSplit: null };
+    return curr;
   }
 
   _findExactNode(toks) {
@@ -257,10 +548,9 @@ export class RadixKvRouter {
     let pos = 0;
     while (pos < toks.length) {
       const child = curr.children.get(toks[pos]);
-      if (!child) return null;
-      const k = commonPrefixLen(child.edge, 0, toks, pos);
-      if (k < child.edge.length) return null;
-      pos += k;
+      if (!child || child.edge.length > toks.length - pos) return null;
+      if (!matchesEdge(child.edge, toks, pos)) return null;
+      pos += child.edge.length;
       curr = child;
     }
     return curr;
@@ -271,30 +561,37 @@ export class RadixKvRouter {
    * Respects maxEntries and maxBytes via terminal-only LRU eviction; never evicts pinned entries.
    *
    * @param {Uint32Array | Int32Array | number[]} tokens
-   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} snapshotBytes
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView | ReturnType<typeof createKvCheckpoint>} snapshotBytes
    * @param {{ pinned?: boolean }} [opts]
    * @returns {{ nodeId: number | null, inserted: boolean }}
    */
   insertPrefix(tokens, snapshotBytes, { pinned = false } = {}) {
     const toks = normalizeTokens(tokens);
-    const snap = copyBytes(snapshotBytes);
+    const shared = checkpoints.get(snapshotBytes);
+    const snap = shared ?? snapshotView(snapshotBytes);
     if (toks.length === 0 || snap.byteLength === 0 || snap.byteLength > this.maxBytes) {
       return { nodeId: null, inserted: false };
     }
 
-    const existing = this._findExactNode(toks);
+    // When even a new key fits, insertion itself is the only walk needed.
+    const pressure = this._entries + 1 > this.maxEntries ||
+      this._bytesUsed + snap.byteLength > this.maxBytes;
+    const existing = pressure ? this._findExactNode(toks) : null;
     const extraEntries = existing && existing.snapshot !== null ? 0 : 1;
     const oldBytes = existing && existing.snapshot !== null ? existing.snapshot.byteLength : 0;
     const extraBytes = snap.byteLength - oldBytes;
 
     // Make room BEFORE mutating/creating nodes so pinned saturation rejects cleanly without leaks.
-    if (extraEntries > 0 || extraBytes > 0) {
-      if (!this._evictFor(extraEntries, extraBytes, existing)) {
-        return { nodeId: null, inserted: false };
-      }
-    }
+    const victims = this._planEvictions(extraEntries, extraBytes, existing);
+    if (!victims) return { nodeId: null, inserted: false };
+    // Allocate before mutation, and never use Buffer.slice (it aliases).
+    const owned = shared ?? new Uint8Array(snap);
+    if (victims.length) this._commitEvictions(victims);
 
-    const { node } = this._locateOrSplit(toks);
+    // An excluded snapshot survives pruning. A snapshot-free branch may
+    // have coalesced during eviction, so locate it again in that case.
+    const node = existing && (existing.snapshot || !victims.length)
+      ? existing : this._locateOrSplit(toks);
     const hadSnap = node.snapshot !== null;
     if (hadSnap) {
       this._bytesUsed -= node.snapshot.byteLength;
@@ -305,12 +602,26 @@ export class RadixKvRouter {
       if (pinned) this._pinnedEntries++;
     }
 
-    node.snapshot = snap;
+    node.snapshot = owned;
     node.pinned = Boolean(pinned);
     node.lastAccess = ++this._clock;
+    this._indexSnapshot(node);
     this._bytesUsed += snap.byteLength;
 
     return { nodeId: node.id, inserted: true };
+  }
+
+  _indexSnapshot(node) {
+    const heap = this._evictHeap;
+    if (heap) {
+      if (node.pinned) removeVictim(heap, node);
+      else if (node.evictIndex < 0) placeVictim(heap, heap.length, node);
+      else placeVictim(heap, node.evictIndex, node, true);
+    } else {
+      // Stale indices on surviving snapshots are overwritten on rebuild.
+      // Pinned entries and snapshot-free nodes must always stay unindexed.
+      node.evictIndex = -1;
+    }
   }
 
   /**
@@ -318,6 +629,8 @@ export class RadixKvRouter {
    */
   clear() {
     this._root.children.clear();
+    this._evictHeap = null;
+    this._touches = 0;
     this._entries = 0;
     this._bytesUsed = 0;
     this._pinnedEntries = 0;

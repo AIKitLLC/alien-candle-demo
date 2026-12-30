@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>alien-candle — Pure-Alien LLM Engine vs Frameworks (WASM v128 SIMD Demo)</title>
-  <meta name="description" content="Pure-Alien LLM inference engine: Wave 12 zero-import WASM v128 SIMD (1,176 tok/s Q8_0, 15 GGML formats), Wave 22 Metal 4 (M1 Max), and RTX 5080 Blackwell CUDA (Qwen3/Qwen4)." />
+  <meta name="description" content="Pure-Alien LLM inference engine v0.4.0 (main@e3b6342): zero-import WASM v128 SIMD (15 GGML formats), 19-shader WebGPU (2K–128K KV), Waves 22–27 Metal 4, and RTX 5080 Blackwell CUDA." />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -17,9 +17,9 @@
       <div class="badges">
         <span class="badge ok">0 Host Imports</span>
         <span class="badge info" id="badgeWasmSize">WASM loading…</span>
-        <span class="badge ok">main@a6aac49 · Wave 22</span>
+        <span class="badge ok">main@e3b6342 · Wave 27</span>
         <span class="badge">Lean 4: 78/78 (0 sorry)</span>
-        <span class="badge">alien-pit v0.3.0</span>
+        <span class="badge">alien-pit v2.0.0</span>
         <span class="badge">rulite-mcp: 0 SCC · 0 cyc≥10</span>
       </div>
     </header>
@@ -208,6 +208,8 @@
             <option value="8192" selected>8K (default)</option>
             <option value="16384">16K</option>
             <option value="32768">32K</option>
+            <option value="65536">64K</option>
+            <option value="131072">128K</option>
           </select>
         </div>
         <div class="cache-group">
@@ -308,7 +310,7 @@
         <div class="kpi-card purple">
           <div class="kpi-label">Browser WASM v128 SIMD</div>
           <div class="kpi-value" id="kpiWasmVal">1,176 tok/s</div>
-          <div class="kpi-sub" id="kpiWasmSub">345.8 KB gz · Core 948.2 KB · 15-fmt GGUF</div>
+          <div class="kpi-sub" id="kpiWasmSub">349.9 KB gz · Core 962.8 KB · 15-fmt GGUF</div>
         </div>
       </section>
 
@@ -529,8 +531,8 @@
 
       <div class="card">
         <h2>
-          <span>30-Axis × 10-Competitor Audit &amp; Mutation Testing (<code>alien-pit v0.3.0</code>)</span>
-          <span class="race-pill" id="ref30AxisBadge">Audited Wave 12</span>
+          <span>30-Axis × 10-Competitor Audit &amp; Mutation Testing (<code>alien-pit v2.0.0</code>)</span>
+          <span class="race-pill" id="ref30AxisBadge">Wave 27 Honest Audit</span>
         </h2>
         <div class="grid-4" id="ref30AxisScenarios" style="margin-bottom:12px"></div>
         <div class="table-wrap">
@@ -552,7 +554,7 @@
     <section id="tab-vitals" class="panel">
       <div class="card" style="margin-bottom:16px">
         <h2>
-          <span>Internal Engineering Readiness Checklist (Wave 12 · main@a6aac49)</span>
+          <span>Internal Engineering Readiness Checklist (Wave 12 · main@e3b6342)</span>
           <span class="race-pill cyan" id="vitalsSourceBadge">Loading vitals.json…</span>
         </h2>
         <p class="muted" id="vitalsNote" style="margin:0">Automated internal engineering probe checklist across two weighted rubrics (from <code>scripts/eval_vitals.mjs</code>). Pair this with the <strong>Independent Market Benchmark Audit</strong> below for realistic external positioning.</p>
@@ -584,7 +586,7 @@
           <div class="audit-stage target">
             <div class="audit-label">Target (Phase 3)</div>
             <div class="audit-score">8.88<span>/10</span> · L3.95</div>
-            <div class="audit-desc">FP16 KV (2K–32K) + 3-layer constrained decoding + Lean 4 No-Ghost</div>
+            <div class="audit-desc">FP16 KV (2K–128K) + 3-layer constrained decoding + Lean 4 No-Ghost</div>
           </div>
         </div>
       </div>
@@ -617,11 +619,11 @@
     </section>
 
     <footer>
-      <div>Built with pure <strong>Alien</strong> (<code>wasm32-unknown-unknown</code>, <code>--strict-types</code>, zero external JS/CSS deps) · Synced to <code>main@a6aac49</code>.</div>
+      <div>Built with pure <strong>Alien</strong> (<code>wasm32-unknown-unknown</code>, <code>--strict-types</code>, zero external JS/CSS deps) · Synced to <code>main@e3b6342</code> (<code>v0.4.0</code>).</div>
       <div>
         <a href="./sdk/alien_candle_sdk.js" target="_blank" rel="noopener">Zero-Dep JS/TS SDK</a>
         ·
-        <a href="https://github.com/AIKitLLC/alien-candle-demo/releases" target="_blank" rel="noopener">Releases (v0.3.0)</a>
+        <a href="https://github.com/AIKitLLC/alien-candle-demo/releases" target="_blank" rel="noopener">Releases (v0.4.0)</a>
         ·
         <a href="https://github.com/AIKitLLC/alien-candle-demo" target="_blank" rel="noopener">GitHub Pages Demo Repo</a>
       </div>

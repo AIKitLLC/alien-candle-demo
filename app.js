@@ -2216,7 +2216,7 @@ function renderReferenceBench(data) {
   // Mount Hero Speed Ball Race immediately
   heroRace = new SpeedRaceWidget($('heroRaceMount'), {
     title: 'Speed Race — alien-candle vs Other Frameworks',
-    subtitle: 'Balls race left → right at exact measured speed ratios (alien-candle main@a6aac49 & benchmarks.json).',
+    subtitle: 'Balls race left → right at exact measured speed ratios (alien-candle main@e3b6342 & benchmarks.json).',
     pillText: 'Measured Data',
     scenarios: buildHeroScenarios(data),
     defaultLoop: true,

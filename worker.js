@@ -1,8 +1,8 @@
 // web/worker.js -- Web Worker hosting alien_candle.wasm (0 host imports, v128 SIMD)
-// and WebGpuLlamaEngine (16 WGSL kernels). Runs ALL model loading, OPFS caching,
+// and WebGpuLlamaEngine (19 WGSL kernels). Runs ALL model loading, OPFS caching,
 // chunked GGUF streaming, BPE/SentencePiece tokenization, and multi-turn chat off the UI thread.
 import { OpfsModelCache } from './opfs_cache.js';
-import { WebGpuLlamaEngine, isWebGpuAvailable } from './webgpu_engine.js';
+import { WebGpuLlamaEngine, isWebGpuAvailable, MAX_MAX_SEQ } from './webgpu_engine.js';
 import {
   buildGgufTokenizer,
   detectChatTemplate,
@@ -39,7 +39,7 @@ let fsmLoadPromise = null;
 function clampRequestedMaxSeq(val) {
   const n = Number(val) | 0;
   if (!Number.isFinite(n) || n <= 0) return 8192;
-  return Math.max(256, Math.min(32768, n));
+  return Math.max(256, Math.min(MAX_MAX_SEQ, n));
 }
 
 // Fast GPT-2 ByteLevel unicode-to-byte reverse table for decoding raw GGUF vocab pieces.

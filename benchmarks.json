@@ -3,15 +3,15 @@
     "environment": {
       "runtime": "Node.js v24.19.0 (V8 WASM v128 SIMD)",
       "target": "wasm32-unknown-unknown",
-      "raw_bytes": 948171,
-      "gzip_bytes": 345832,
+      "raw_bytes": 962787,
+      "gzip_bytes": 349949,
       "cold_init_ms": 1.56,
       "host_imports": 0,
       "measured_at": "2026-12-28T08:22:25.116Z"
     },
     "fsm": {
-      "raw_bytes": 633623,
-      "gzip_bytes": 230963,
+      "raw_bytes": 617388,
+      "gzip_bytes": 225784,
       "cold_init_ms": 1.15,
       "host_imports": 0,
       "export_count": 30
@@ -289,23 +289,24 @@
       "rulite_nested_loops": 0,
       "asan_ubsan": "13/13 PASS (0 leaks)",
       "alien_version": "main-cfc2924b",
-      "alien_candle_main_commit": "a6aac49",
-      "alien_candle_main_date": "2026-12-29T12:01:18-06:00",
-      "test_files_count": 56,
+      "alien_candle_main_commit": "e3b6342",
+      "alien_candle_main_date": "2026-12-30T07:23:21-06:00",
+      "test_files_count": 100,
       "alien_pit": {
-        "version": "0.3.0 (AIKitLLC/alien-pit@f5dd953)",
+        "version": "2.0.0 (AIKitLLC/alien-pit@5286469)",
         "target": "lib/ac_shape.aln",
-        "total": 23,
-        "killed": 11,
-        "survived": 12,
+        "total": 163,
+        "killed": 156,
+        "survived": 4,
         "unviable": 0,
-        "score_bps": 4782,
-        "mutation_score_pct": 47.82,
-        "hotspots_total": 9182,
+        "score_bps": 9754,
+        "mutation_score_pct": 97.54,
+        "hotspots_total": 26866,
         "hotspot_files": 10,
         "sarif_version": "2.1.0",
-        "sarif_results": 12
-      }
+        "sarif_results": 4
+      },
+      "release_version": "v0.4.0"
     },
     "metal_wave4": [
       {
@@ -1239,9 +1240,9 @@
           "tok_match": true
         },
         "competitor_30axis": {
-          "source": "bench/repro/benchmark_30axis_10competitors.json (audited Wave 12 anti-gaming)",
+          "source": "bench/repro/benchmark_30axis_10competitors.json (Wave 27 honest audit, #8033 SKY Doctrine)",
           "balanced_rank": 2,
-          "balanced_score": 83.74,
+          "balanced_score": 81.24,
           "leader_name": "llama.cpp (b13731)",
           "leader_score": 84.08,
           "num1_axes": 13,
@@ -1276,23 +1277,23 @@
             },
             {
               "id": "alien-candle",
-              "name": "alien-candle (Wave 11)",
+              "name": "alien-candle (Wave 27)",
               "category": "Zero-Import Edge + Single-GPU",
               "domain_scores": {
-                "D1": 92,
-                "D2": 95.44,
-                "D3": 92.06,
-                "D4": 91.75,
-                "D5": 93.25,
-                "D6": 42
+                "D1": 89.75,
+                "D2": 93.17,
+                "D3": 88.69,
+                "D4": 89.94,
+                "D5": 90.83,
+                "D6": 39.11
               },
-              "overall": 83.74,
+              "overall": 81.24,
               "scenario_scores": {
-                "balanced": 83.74,
-                "single_gpu_local_longctx": 89.99,
-                "edge_browser_safety": 90.95,
-                "datacenter_serving": 74.88,
-                "mainstream_production": 75.94
+                "balanced": 81.24,
+                "single_gpu_local_longctx": 87.49,
+                "edge_browser_safety": 88.65,
+                "datacenter_serving": 71.8,
+                "mainstream_production": 73.17
               },
               "evidence_counts": {
                 "measured_h2h_t4": 14,
@@ -1550,31 +1551,31 @@
               "rank": 2,
               "leader": "llama.cpp (b13731)",
               "leader_score": 84.08,
-              "score": 83.74
+              "score": 81.24
             },
             "single_gpu_local_longctx": {
               "rank": 1,
-              "leader": "alien-candle (Wave 11)",
-              "leader_score": 89.99,
-              "score": 89.99
+              "leader": "alien-candle (Wave 27)",
+              "leader_score": 87.49,
+              "score": 87.49
             },
             "edge_browser_safety": {
               "rank": 1,
-              "leader": "alien-candle (Wave 11)",
-              "leader_score": 90.95,
-              "score": 90.95
+              "leader": "alien-candle (Wave 27)",
+              "leader_score": 88.65,
+              "score": 88.65
             },
             "datacenter_serving": {
               "rank": 6,
               "leader": "vLLM",
               "leader_score": 92.92,
-              "score": 74.88
+              "score": 71.8
             },
             "mainstream_production": {
               "rank": 6,
               "leader": "vLLM",
               "leader_score": 86.08,
-              "score": 75.94
+              "score": 73.17
             }
           }
         }
@@ -2229,6 +2230,36 @@
         "Qwen4 fast matched 3/4 greedy tokens on varied prompts (64-tok chose 220 vs 462; logits 15.153 vs 15.076); base matched 4/4.",
         "Shared desktop host with resident apps; 8B 32K TTFT still trails llama.cpp (16.58 s vs 6.35 s)."
       ]
+    },
+    "wave27_highlights": {
+      "source": "AIKitLLC/alien-candle main@e3b6342 (PR #28, #33, #34, #35, #45, #53, #58, #59, #60)",
+      "merged_waves": [
+        "Wave 23 (XKV/Reflex/Prefix)",
+        "Wave 24 (Decision/UMA/Compactor)",
+        "Wave 25 (Q4_0/Q4_K sdot, Metal 4 Q8_0)",
+        "Wave 26 (Metal 4 E2E Qwen2, /v1/decisions, GOAP)",
+        "Wave 27 (Q8_0 KV, 4-slot LRU, Modelfile, SpecTree, NF4, SKY Principles)",
+        "PR #34/#60 (RTX 5080 Phase 48 & SafeTensors JSON)",
+        "PR #35 (ac_q8_kernel.aln sdot + alien-pit v2.0.0)"
+      ],
+      "metal4_kv_q8_summary": {
+        "keys": [
+          "schema_version",
+          "wave",
+          "issue",
+          "date",
+          "host",
+          "binary",
+          "q8_kv_design",
+          "gates",
+          "decide_stdio_q8_4slot_smoke",
+          "runs"
+        ],
+        "compression_x": 3.7647
+      },
+      "q8_leaf_m5pro_present": true,
+      "wave27_summary_present": true,
+      "alien_pit_vendored_version": "2.0.0 (AIKitLLC/alien-pit@5286469)"
     }
   }
 }

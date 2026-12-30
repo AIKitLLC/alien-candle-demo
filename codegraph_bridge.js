@@ -1,7 +1,7 @@
 // web/codegraph_bridge.js -- Zero-dep rul-codegraph bridge for alien-candle.
 //
 // Provides:
-//   1. Deterministic 1-2 hop context packing with strict byte/token budgets (>=90% context savings)
+//   1. Deterministic 1-2 hop context packing with character budgets (>=90% context savings)
 //   2. Dynamic symbol-trie injection payload builder with (repo_commit, file_digest) freshness guard
 //   3. Client-side freshness check matching lib/ac_code_grammars.aln (fail-open with explicit warning)
 //   4. Lightweight Alien self-recursion / QuadraticAccumulator Perf gate helper
@@ -46,105 +46,162 @@ export function checkIndexFreshness(indexMeta = {}, liveMeta = {}) {
   };
 }
 
+function indexGraph(nodes, target) {
+  const q = String(target || '').toLowerCase();
+  const suffix = `/${q}`;
+  const seeds = new Set();
+  const fallback = [];
+  let totalSourceChars = 0;
+  let dense = true;
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    const id = String(n.id ?? n.name ?? '');
+    if (dense && id !== String(i)) dense = false;
+    if (id) totalSourceChars += (n.body?.length || 0) + (n.signature?.length || 0) + (n.name?.length || 0);
+    const name = String(n.name ?? '').toLowerCase();
+    if (id.toLowerCase() === q || name === q || name.endsWith(suffix)) seeds.add(id);
+    else if (!seeds.size && fallback.length < 2 && name.includes(q)) fallback.push(String(n.id ?? n.name));
+  }
+  const roots = seeds.size ? seeds : new Set(fallback);
+  // The scanner emits contiguous zero-based IDs. Validate before using the node array directly.
+  if (dense) {
+    const lookup = id => (id >>> 0) < nodes.length && String(id >>> 0) === id ? nodes[id] : undefined;
+    return { roots, totalSourceChars, lookup, dense };
+  }
+  const byId = new Map();
+  if (roots.size) {
+    for (const node of nodes) {
+      const id = String(node.id ?? node.name ?? '');
+      if (id) byId.set(id, node);
+    }
+  }
+  return { roots, totalSourceChars, lookup: id => byId.get(id) };
+}
+
+function compareIds(a, b) {
+  return a.localeCompare(b) || (a < b ? -1 : a > b ? 1 : 0);
+}
+
+function siftId(ids, pos) {
+  const id = ids[pos];
+  for (let child = pos * 2 + 1; child < ids.length; child = pos * 2 + 1) {
+    if (child + 1 < ids.length && compareIds(ids[child + 1], ids[child]) < 0) child++;
+    if (compareIds(id, ids[child]) <= 0) break;
+    ids[pos] = ids[child];
+    pos = child;
+  }
+  ids[pos] = id;
+}
+
+// For a narrow budget, extract only the ordered prefix needed from a min-heap.
+// Keep the frontier intact: even a skipped node can lead to a fitting second hop.
+function* orderedIds(frontier, remaining, limits) {
+  const ids = [...frontier];
+  if (ids.length < 256 || remaining >= 16 * ids.length) {
+    yield* ids.sort(compareIds);
+    return;
+  }
+  heapifyIds(ids);
+  let pruneAt = remaining;
+  while (ids.length) {
+    yield ids[0];
+    const last = ids.pop();
+    if (!ids.length) return;
+    ids[0] = last;
+    if (limits.overflow && limits.overflow <= pruneAt) {
+      // Rebuild only after the available space halves, never once per rejection.
+      pruneAt = limits.overflow / 2;
+      pruneIds(ids, limits);
+      heapifyIds(ids);
+    } else {
+      siftId(ids, 0);
+    }
+  }
+}
+
+function heapifyIds(ids) {
+  for (let i = Math.floor(ids.length / 2) - 1; i >= 0; i--) siftId(ids, i);
+}
+
+function pruneIds(ids, { lookup, hop, prefix, overflow }) {
+  let count = 0;
+  for (const id of ids) {
+    const n = lookup(id);
+    if (!n) continue;
+    const size = prefix.length + 2 + String(n.file || 'unknown').length
+      + (n.line ? 1 + String(n.line).length : 0)
+      + String(n.signature || n.name || n.id || '').length
+      + (hop === 0 && n.body ? 1 + String(n.body).length : 0);
+    if (size <= overflow) ids[count++] = id;
+  }
+  ids.length = count;
+}
+
+function neighbors(edges, frontier, roots, lookup) {
+  const next = new Set();
+  // At depth <= 2, the only visited sets are the roots and current frontier.
+  for (const ed of edges) {
+    const a = String(ed.from ?? '');
+    const b = String(ed.to ?? '');
+    if (!a || !b) continue;
+    if (frontier.has(a)) {
+      if (!roots.has(b) && !frontier.has(b) && lookup(b)) next.add(b);
+    } else if (frontier.has(b) && !roots.has(a) && lookup(a)) next.add(a);
+  }
+  return next;
+}
+
 /**
  * Packs a deterministic 1-2 hop subgraph around `targetSymbol` within `budgetChars`.
  * Accepts a portable graph shape `{ nodes: [{ id, name, kind, file, signature, body, line }], edges: [{ from, to, kind }] }`.
- * Returns packed prompt text + exact compression stats vs total source bytes.
+ * Returns packed prompt text + compression stats in JavaScript string lengths.
  */
 export function packSubgraphContext(graph, targetSymbol, opts = {}) {
   const maxHops = Math.max(1, Math.min(2, Number(opts.maxHops ?? 2) | 0));
   const budgetChars = Math.max(256, Number(opts.budgetChars ?? 4096) | 0);
   const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
   const edges = Array.isArray(graph?.edges) ? graph.edges : [];
-  const byId = new Map();
-  let totalSourceChars = 0;
-
-  for (const n of nodes) {
-    const id = String(n.id ?? n.name ?? '');
-    if (!id) continue;
-    byId.set(id, n);
-    totalSourceChars += (n.body?.length || 0) + (n.signature?.length || 0) + (n.name?.length || 0);
-  }
+  const index = indexGraph(nodes, targetSymbol);
+  let totalSourceChars = index.totalSourceChars;
   if (opts.repoTotalChars && Number(opts.repoTotalChars) > totalSourceChars) {
     totalSourceChars = Number(opts.repoTotalChars);
   }
-
-  // Locate seed node(s)
-  const q = String(targetSymbol || '').toLowerCase();
-  const seeds = [];
-  for (const n of nodes) {
-    const id = String(n.id ?? n.name ?? '');
-    const nm = String(n.name ?? '').toLowerCase();
-    if (id.toLowerCase() === q || nm === q || nm.endsWith(`/${q}`)) {
-      seeds.push(id);
-    }
-  }
-  if (seeds.length === 0 && nodes.length > 0) {
-    // Fallback deterministic prefix match
-    for (const n of nodes) {
-      if (String(n.name ?? '').toLowerCase().includes(q)) {
-        seeds.push(String(n.id ?? n.name));
-        if (seeds.length >= 2) break;
-      }
-    }
-  }
-
-  // Build undirected adjacency for deterministic BFS
-  const adj = new Map();
-  for (const ed of edges) {
-    const a = String(ed.from ?? '');
-    const b = String(ed.to ?? '');
-    if (!a || !b || !byId.has(a) || !byId.has(b)) continue;
-    if (!adj.has(a)) adj.set(a, []);
-    if (!adj.has(b)) adj.set(b, []);
-    adj.get(a).push({ id: b, dir: 'out', kind: ed.kind || 'calls' });
-    adj.get(b).push({ id: a, dir: 'in', kind: ed.kind || 'calls' });
-  }
-  for (const list of adj.values()) {
-    list.sort((x, y) => x.id.localeCompare(y.id));
-  }
-
-  // Deterministic BFS ordered by (hop, id)
-  const dist = new Map();
-  const queue = [];
-  for (const s of [...new Set(seeds)].sort()) {
-    dist.set(s, 0);
-    queue.push(s);
-  }
-  while (queue.length > 0) {
-    const cur = queue.shift();
-    const d = dist.get(cur);
-    if (d >= maxHops) continue;
-    for (const nb of adj.get(cur) || []) {
-      if (!dist.has(nb.id)) {
-        dist.set(nb.id, d + 1);
-        queue.push(nb.id);
-      }
-    }
-  }
-
-  const ordered = [...dist.entries()]
-    .sort((a, b) => (a[1] - b[1]) || a[0].localeCompare(b[0]))
-    .map(([id, hop]) => ({ node: byId.get(id), hop }));
-
+  let frontier = index.roots;
   const sections = [];
   const symbols = [];
   let usedChars = 0;
 
-  for (const { node, hop } of ordered) {
-    if (!node) continue;
-    const name = String(node.name || node.id || '');
-    const file = String(node.file || 'unknown');
-    const line = node.line ? `:${node.line}` : '';
-    const sig = String(node.signature || name);
-    const body = hop === 0 && node.body ? `\n${node.body}` : '';
-    const chunk = `; [hop=${hop}] ${file}${line}\n${sig}${body}\n`;
-    if (usedChars + chunk.length > budgetChars && sections.length > 0) continue;
-    const finalChunk = chunk.length > budgetChars ? chunk.slice(0, budgetChars) : chunk;
-    sections.push(finalChunk);
-    usedChars += finalChunk.length;
-    if (name) symbols.push(name);
-    if (usedChars >= budgetChars) break;
+  for (let hop = 0; hop <= maxHops && frontier.size; hop++) {
+    const prefix = `; [hop=${hop}] `;
+    const limits = { lookup: index.lookup, hop, prefix, overflow: 0 };
+    for (const id of orderedIds(frontier, budgetChars - usedChars, limits)) {
+      const node = index.lookup(id);
+      if (!node) continue;
+      const name = String(node.name || node.id || '');
+      const file = String(node.file || 'unknown');
+      const line = node.line ? `:${node.line}` : '';
+      const sig = String(node.signature || name);
+      const body = hop === 0 && node.body ? `
+${node.body}` : '';
+      const chunk = `${prefix}${file}${line}
+${sig}${body}
+`;
+      const separator = sections.length ? 1 : 0;
+      const remaining = budgetChars - usedChars - separator;
+      if (chunk.length > remaining && sections.length) {
+        if (remaining < prefix.length + 2) break;
+        limits.overflow = remaining;
+        continue;
+      }
+      const part = chunk.slice(0, remaining);
+      sections.push(part);
+      usedChars += separator + part.length;
+      if (name) symbols.push(name);
+      if (usedChars >= budgetChars) break;
+    }
+    if (hop === maxHops || budgetChars - usedChars < prefix.length + 3) break;
+    if (index.dense && hop === 1 && frontier.size + index.roots.size === nodes.length) break;
+    frontier = neighbors(edges, frontier, index.roots, index.lookup);
   }
 
   const packedText = sections.join('\n');

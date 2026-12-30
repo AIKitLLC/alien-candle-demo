@@ -134,6 +134,9 @@ export interface GenerateOptions {
   stopTokenIds?: number[];
   stopStrings?: string[];
   resetKv?: boolean;
+  /** Stable identity of the loaded weights and quantization. Required for persistent prefix reuse. */
+  modelDigest?: string;
+  tokenizerDigest?: string;
   signal?: AbortSignal;
   jumpForward?: boolean;
   maxJumpForwardSteps?: number;
@@ -226,6 +229,7 @@ export class AlienCandle {
   rollbackConstraint(steps?: number): Promise<number>;
   verifyDraftTree(tokens: number[], parents: number[]): Promise<boolean[]>;
   injectSymbols(opts: { symbols?: string[]; indexMeta?: Record<string, unknown>; liveMeta?: Record<string, unknown> }): Promise<{ staleWarning: boolean; warning: string; symbolCount: number }>;
+  /** Wasm only. Caches prompts of at least 128 tokens except continuations and negative seeds. */
   enablePrefixCache(cfg?: Record<string, unknown>): Record<string, unknown>;
   getPrefixCacheStats(): Record<string, unknown> | null;
   attachRadixRouter(router: RadixKvRouterLike | null): RadixKvRouterLike | null;

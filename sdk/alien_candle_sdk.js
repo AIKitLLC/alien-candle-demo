@@ -10,15 +10,18 @@
 //   - chat(messages, opts)    (AsyncGenerator with template formatting + EOS stop)
 //   - saveKvSnapshot(), loadKvSnapshot(bytes), dispose()
 
+import { createStopMatcher } from './stop_matcher.js';
 import { OpfsModelCache } from '../opfs_cache.js';
 import { WebGpuLlamaEngine, isWebGpuAvailable } from '../webgpu_engine.js';
 import {
   buildGgufTokenizer,
   formatChat,
   formatFim,
+  createSexpScanner,
   isBalancedSexp,
   getStopTokenIds,
 } from '../gguf_tokenizer.js';
+import { RadixKvRouter } from '../radix_kv_router.js';
 import { PrefixKvCache, computePrefixKey } from '../prefix_cache.js';
 import { checkIndexFreshness, buildSymbolInjectionPayload } from '../codegraph_bridge.js';
 
@@ -30,14 +33,19 @@ export { formatChat, formatFim, isBalancedSexp };
  * without running logits sampling or top-k/top-p sorting.
  */
 export function collectJumpForwardChain(maskFn, advanceFn, maxSteps = 32) {
+  return collectForcedTokens(() => singleMaskToken(maskFn()), advanceFn, maxSteps);
+}
+
+function singleMaskToken(mask) {
+  return mask?.kind === 1 && mask.ids?.length === 1 ? mask.ids[0] >>> 0 : -1;
+}
+
+function collectForcedTokens(next, advanceFn, maxSteps) {
   const limit = Math.max(0, maxSteps | 0);
   const chain = [];
   for (let step = 0; step < limit; step++) {
-    const mask = maskFn();
-    if (!mask || mask.kind !== 1 || !mask.ids || mask.ids.length !== 1) {
-      break;
-    }
-    const nextTok = mask.ids[0] >>> 0;
+    const nextTok = next(step === 0);
+    if (nextTok < 0) break;
     chain.push(nextTok);
     if (typeof advanceFn === 'function') {
       const rc = advanceFn(nextTok);
@@ -45,6 +53,54 @@ export function collectJumpForwardChain(maskFn, advanceFn, maxSteps = 32) {
     }
   }
   return chain;
+}
+
+// Public and asynchronous consumers own the returned words. A mask view
+// into FSM memory must never escape the synchronous reader.
+function copyMask(raw) {
+  if (raw.byteLength < 8) return { kind: 0 };
+  if (raw.byteOffset & 3) raw = raw.slice();
+  const words = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2);
+  const count = words[1];
+  if (words[0] === 1) return { kind: 1, ids: words.slice(2, 2 + count) };
+  if (words[0] === 2) return { kind: 2, words: words.slice(2), validCount: count };
+  return { kind: 0 };
+}
+
+// Reuse only the first rejected probe. No yield, await or FSM advance
+// separates it from the next step. A forced chain can yield to the caller,
+// so its final mask must be fetched again when generation resumes.
+function createJumpProbe(ac, webgpu) {
+  let scratch;
+  function probe(first) {
+    if (ac.getConstraintMask !== AlienCandle.prototype.getConstraintMask) {
+      return singleMaskToken(ac.getConstraintMask());
+    }
+    if (webgpu) {
+      const mask = ac.getConstraintMask();
+      const id = singleMaskToken(mask);
+      if (first && id < 0) probe.pending = mask;
+      return id;
+    }
+    ac._assertAlive();
+    if (!ac._fsm?.ac_fsm_mask) return -1;
+    return ac._readMask(bytes => {
+      if (bytes.length >= 12) {
+        const hdr = new DataView(bytes.buffer, bytes.byteOffset, 12);
+        if (hdr.getUint32(0, true) === 1 && hdr.getUint32(4, true) === 1) {
+          return hdr.getUint32(8, true);
+        }
+      }
+      if (first && ac._constraintActive && ac._e.ac_wasm_step_masked) {
+        if (scratch?.length !== bytes.length) scratch = new Uint8Array(bytes.length);
+        scratch.set(bytes);
+        probe.pending = scratch;
+      }
+      return -1;
+    });
+  }
+  probe.pending = null;
+  return probe;
 }
 
 const enc = new TextEncoder();
@@ -176,6 +232,17 @@ export function buildConstraintSpecFromOpts({
 const isNodeLike = () =>
   typeof process !== 'undefined' && Boolean(process.versions?.node);
 
+async function siblingFsmUrl(base) {
+  if (!base) return new URL('../alien_candle_fsm.wasm', import.meta.url);
+  // Native paths are relative to cwd. Preserve Windows drive letters
+  // and literal URL delimiters in the sibling module path.
+  if (typeof base === 'string' && isNodeLike() && !/^(?:https?|file):\/\//i.test(base)) {
+    const { pathToFileURL } = await import('node:url');
+    base = pathToFileURL(base);
+  }
+  return new URL('alien_candle_fsm.wasm', new URL(base, import.meta.url));
+}
+
 async function readLocalFileNode(source) {
   const fs = await import('node:fs/promises');
   const urlMod = await import('node:url');
@@ -208,7 +275,9 @@ async function loadSourceBytes(source, { cache = null, onProgress = null } = {})
     }
 
     if (cache && isHttp) {
-      const cached = await cache.get(key);
+      const persist = Boolean(opts.modelDigest);
+    const cached = await cache.get(key, persist).catch(() => null);
+    this._assertAlive();
       if (cached) {
         onProgress?.({ phase: 'cache', loaded: cached.byteLength, total: cached.byteLength, pct: 100 });
         return cached;
@@ -261,9 +330,11 @@ export class AlienCandle {
     this._fsmUrl = fsmUrl;
     this._fsmBytes = fsmBytes;
     this._fsm = null;
+    this._maskCapacity = 256;
     this._fsmLoadPromise = null;
     this._prefixCache = null;
     this._radixRouter = null;
+    this._radixHint = null;
     this._jumpForwardSkippedTokens = 0;
     this._jumpForwardChains = 0;
     this._ggufVocab = null;
@@ -327,9 +398,7 @@ export class AlienCandle {
       throw new Error(`Unexpected WASM host imports: ${imports.length} (expected 0)`);
     }
     const inst = await WebAssembly.instantiate(mod, {});
-    const resolvedFsmUrl = fsmUrl || (wasmUrl
-      ? new URL('alien_candle_fsm.wasm', typeof wasmUrl === 'string' && !wasmUrl.startsWith('file://') && !wasmUrl.startsWith('http') ? new URL(wasmUrl, import.meta.url) : wasmUrl)
-      : new URL('../alien_candle_fsm.wasm', import.meta.url));
+    const resolvedFsmUrl = fsmUrl || (fsmBytes ? null : await siblingFsmUrl(wasmUrl));
     const sdk = new AlienCandle({
       exportsObj: inst.exports,
       backend: activeBackend,
@@ -355,13 +424,18 @@ export class AlienCandle {
         bytes = this._fsmBytes instanceof Uint8Array ? this._fsmBytes : new Uint8Array(this._fsmBytes);
       } else {
         bytes = await loadSourceBytes(this._fsmUrl, { cache: this._cache });
+        this._assertAlive();
       }
       const mod = await WebAssembly.compile(bytes);
       const imports = WebAssembly.Module.imports(mod);
       if (imports.length !== 0) {
         throw new Error(`Unexpected FSM WASM host imports: ${imports.length} (expected 0)`);
       }
+      this._assertAlive();
       const inst = await WebAssembly.instantiate(mod, {});
+      // A pending instantiate may finish after the caller disposed the SDK.
+      this._assertAlive();
+      this._fsmBytes = null;
       this._fsm = inst.exports;
       this._vocabSyncedToWasm = false;
       return this._fsm;
@@ -396,7 +470,7 @@ export class AlienCandle {
     }
   }
 
-  _fsmReadBytes(fnCall, initCap = 1024) {
+  _fsmReadBytes(fnCall, initCap = 1024, consume = null) {
     let cap = Math.max(1, initCap);
     for (let attempt = 0; attempt < 6; attempt++) {
       const a = this._fsmAlloc(cap);
@@ -407,7 +481,9 @@ export class AlienCandle {
           continue;
         }
         if (rc < 0) throw new Error(`FSM call failed (rc=${rc})`);
-        return new Uint8Array(this._fsm.memory.buffer, a.p, rc).slice();
+        // Borrow only during synchronous consumption, before _fsmFree.
+        const bytes = new Uint8Array(this._fsm.memory.buffer, a.p, rc);
+        return consume ? consume(bytes) : bytes.slice();
       } finally {
         this._fsmFree(a);
       }
@@ -416,12 +492,21 @@ export class AlienCandle {
   }
 
   _fsmReadUtf8(fnCall, initCap = 1024) {
-    return dec.decode(this._fsmReadBytes(fnCall, initCap));
+    return this._fsmReadBytes(fnCall, initCap, bytes => dec.decode(bytes));
   }
 
-  _fsmReadMaskRaw() {
-    if (!this._fsm || !this._constraintActive) return new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0]);
-    return this._fsmReadBytes((p, c) => this._fsm.ac_fsm_mask(p, c), 256);
+  _readMask(consume) {
+    return this._fsmReadBytes((p, c) => this._fsm.ac_fsm_mask(p, c), this._maskCapacity, bytes => {
+      // Remember only the size. Changing constraints still takes the -6
+      // retry path, and small masks immediately shrink the next allocation.
+      this._maskCapacity = Math.max(256, bytes.length);
+      return consume(bytes);
+    });
+  }
+
+  _withWasmMask(fn) {
+    if (!this._constraintActive) return this._withBytes(new Uint8Array(8), fn);
+    return this._readMask(bytes => this._withBytes(bytes, fn));
   }
 
   _assertAlive() {
@@ -455,14 +540,18 @@ export class AlienCandle {
     }
   }
 
-  _withI32s(arr, fn) {
-    const len = arr.length;
-    const bytes = new Uint8Array(Math.max(4, len * 4));
-    const dv = new DataView(bytes.buffer);
-    for (let i = 0; i < len; i++) dv.setInt32(i * 4, arr[i] | 0, true);
-    const a = this._alloc(bytes.length);
+  _withI32s(arr, fn, len = arr.length) {
+    const size = Math.max(4, len * 4);
+    if (size > 0x7fffffff) throw new RangeError('Wasm token buffer too large');
+    // A Wasm allocation may grow memory and detach a source view.
+    if (ArrayBuffer.isView(arr) && arr.buffer === this._e.memory.buffer) {
+      arr = Array.from(arr);
+    }
+    const a = this._alloc(size);
     try {
-      new Uint8Array(this._e.memory.buffer, a.p, bytes.length).set(bytes);
+      const dv = new DataView(this._e.memory.buffer, a.p, size);
+      if (!len) dv.setInt32(0, 0, true);
+      for (let i = 0; i < len; i++) dv.setInt32(i * 4, arr[i] | 0, true);
       return fn(a.p, len);
     } finally {
       this._free(a);
@@ -485,7 +574,7 @@ export class AlienCandle {
     }
   }
 
-  _readBytes(fnCall, initCap = 1024) {
+  _readBytes(fnCall, initCap = 1024, consume = null, limit = Infinity) {
     let cap = Math.max(1, initCap);
     for (let attempt = 0; attempt < 6; attempt++) {
       const a = this._alloc(cap);
@@ -493,12 +582,14 @@ export class AlienCandle {
         const rc = fnCall(a.p, cap);
         if (rc === -6) {
           const need = this._e.ac_wasm_last_needed();
+          if (need > limit) return null;
           cap = Math.max(cap + 1, need);
           continue;
         }
         if (rc < 0) throw new Error(`WASM call failed (rc=${rc}) ${this._lastError()}`);
-        // Copy out before freeing linear memory region.
-        return new Uint8Array(this._e.memory.buffer, a.p, rc).slice();
+        // Only synchronous internal consumers may borrow the allocation.
+        const bytes = new Uint8Array(this._e.memory.buffer, a.p, rc);
+        return consume ? consume(bytes) : bytes.slice();
       } finally {
         this._free(a);
       }
@@ -569,6 +660,7 @@ export class AlienCandle {
 
   async initSynthetic(cfg = {}) {
     this._assertAlive();
+    this._radixHint = null;
     const {
       vocab = 2048,
       hidden = 128,
@@ -590,6 +682,7 @@ export class AlienCandle {
       seed | 0,
     );
     if (rc !== 0) throw new Error(`initSynthetic failed (rc=${rc}) ${this._lastError()}`);
+    this._prefixCache?.clear();
     this._ggufVocab = null;
     this._modelLoadedOnWebGpu = false;
     this._vocabSyncedToWasm = false;
@@ -625,6 +718,7 @@ export class AlienCandle {
 
   async loadGGUF(source, { quantMode = 5, onProgress = null } = {}) {
     this._assertAlive();
+    this._radixHint = null;
     const u8 = await loadSourceBytes(source, { cache: this._cache, onProgress });
 
     // On WebGPU backend, upload directly to GPUBuffer without duplicating in WASM linear memory!
@@ -661,6 +755,7 @@ export class AlienCandle {
       rc = this._loadGgufWasmChunked(u8, qm | 0);
     }
     if (rc !== 0) throw new Error(`loadGGUF failed (rc=${rc}, quantMode=${qm}) ${this._lastError()}`);
+    this._prefixCache?.clear();
 
     const info = this.getInfo();
     this._ggufVocab = info.has_gguf_vocab ? buildGgufTokenizer(u8) : null;
@@ -753,6 +848,7 @@ export class AlienCandle {
 
   attachRadixRouter(router) {
     this._assertAlive();
+    this._radixHint = null;
     this._radixRouter = router || null;
     return this._radixRouter;
   }
@@ -770,14 +866,7 @@ export class AlienCandle {
     if (!this._fsm || typeof this._fsm.ac_fsm_mask !== 'function') {
       return { kind: 0 };
     }
-    const raw = this._fsmReadBytes((p, c) => this._fsm.ac_fsm_mask(p, c), 256);
-    if (raw.byteLength < 8) return { kind: 0 };
-    const words = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2);
-    const kind = words[0];
-    const count = words[1];
-    if (kind === 1) return { kind: 1, ids: words.slice(2, 2 + count) };
-    if (kind === 2) return { kind: 2, words: words.slice(2), validCount: count };
-    return { kind: 0 };
+    return this._readMask(copyMask);
   }
 
   advanceConstraint(tokenId) {
@@ -855,11 +944,11 @@ export class AlienCandle {
   async *fim({ prefix = '', suffix = '', template = 'qwen-fim', stopOnBalancedSexp = false, ...opts } = {}) {
     this._assertAlive();
     const prompt = formatFim(prefix, suffix, template);
-    let accum = '';
+    const scanner = stopOnBalancedSexp ? createSexpScanner(prefix) : null;
     for await (const chunk of this.generate(prompt, opts)) {
-      accum += chunk.text;
+      const balanced = scanner?.push(chunk.text);
       yield chunk;
-      if (stopOnBalancedSexp && isBalancedSexp(prefix, accum).balanced) {
+      if (balanced) {
         break;
       }
     }
@@ -938,6 +1027,103 @@ export class AlienCandle {
     return formatChat(messages, template);
   }
 
+  async _prefillCachedPrefix(ids, opts) {
+    // ACST restores KV only. Replaying MAX-RECENT tokens rebuilds the
+    // Wasm repetition window and replaces the provisional sample on a miss.
+    const end = ids.length - 64;
+    const key = 'kv-head-v1:' + end + ':' + computePrefixKey(
+      opts.modelDigest || 'ac-model', opts.tokenizerDigest || 'ac-tok', ids, end);
+    const cache = this._prefixCache;
+    const persist = Boolean(opts.modelDigest);
+    const cached = await cache.get(key, persist).catch(() => null);
+    this._assertAlive();
+    if (cached?.snapshot) {
+      try {
+        this.loadKvSnapshot(cached.snapshot);
+        return ids.slice(end);
+      } catch {
+        this.resetKv();
+      }
+    }
+    const start = nowMs();
+    const rc = this._withI32s(ids, (p, n) =>
+      this._e.ac_wasm_prefill(p, n, 0, 0, 0, 0, 1000, 0), end);
+    if (rc < 0) throw new Error(`prefix prefill failed (rc=${rc}) ${this._lastError()}`);
+    try {
+      const snap = this.saveKvSnapshot();
+      await cache._putOwned(key, snap, { seqLen: end, prefillMs: nowMs() - start }, persist);
+    } catch { /* Cache admission is optional. */ }
+    this._assertAlive();
+    return ids.slice(end);
+  }
+
+  _restoreRadix(ids) {
+    const router = this._radixRouter;
+    // The last token must be evaluated for logits. Preserve custom router
+    // and snapshot hooks, including their independently owned byte arrays.
+    if (Object.getPrototypeOf(router) !== RadixKvRouter.prototype ||
+        router.matchLongestPrefix !== RadixKvRouter.prototype.matchLongestPrefix ||
+        router._match !== RadixKvRouter.prototype._match ||
+        this.loadKvSnapshot !== AlienCandle.prototype.loadKvSnapshot) {
+      const match = router.matchLongestPrefix(ids.slice(0, -1));
+      if (!match?.snapshotBytes || !(match.matchedLen > 0)) return 0;
+      try {
+        this.loadKvSnapshot(match.snapshotBytes);
+        return match.matchedLen;
+      } catch { return 0; }
+    }
+
+    let buf;
+    try {
+      const match = router._match(ids, ids.length - 1, true, size => {
+        if (size > 0x7fffffff) throw new RangeError('Wasm snapshot too large');
+        buf = this._alloc(size);
+        return new Uint8Array(this._e.memory.buffer, buf.p, size);
+      });
+      if (!buf) return 0;
+      const rc = this._e.ac_wasm_kv_load_snapshot(buf.p, match.snapshotBytes.byteLength);
+      return rc === 0 ? match.matchedLen : 0;
+    } catch {
+      return 0;
+    } finally {
+      if (buf) this._free(buf);
+    }
+  }
+
+  _cacheRadix(ids) {
+    const router = this._radixRouter;
+    if (Object.getPrototypeOf(router) !== RadixKvRouter.prototype ||
+        router.insertPrefix !== RadixKvRouter.prototype.insertPrefix ||
+        this.saveKvSnapshot !== AlienCandle.prototype.saveKvSnapshot) {
+      router.insertPrefix(ids, this.saveKvSnapshot());
+      return;
+    }
+    // Built-in insertion takes its own copy before returning. Rejected
+    // entries therefore need no JS snapshot allocation at all.
+    const limit = Math.min(router.maxBytes, 0x7fffffff);
+    // Wasm serializes before reporting a short buffer. For repeated prompt
+    // lengths, reuse the previous size, never the bytes. A changed format
+    // still goes through the normal -6 retry path.
+    const hint = this._radixHint;
+    const cap = hint?.tokens === ids.length ? hint.bytes : 4096;
+    this._radixHint = null;
+    this._readBytes((p, n) => this._e.ac_wasm_kv_save_snapshot(p, n), Math.min(cap, limit),
+      bytes => {
+        this._radixHint = { tokens: ids.length, bytes: bytes.byteLength };
+        router.insertPrefix(ids, bytes);
+      }, limit);
+  }
+
+  _wasmPrefill(ids, constrained, tm, k, pm, mm, rm, seed) {
+    return this._withI32s(ids, (p, n) => {
+      if (constrained && typeof this._e.ac_wasm_prefill_masked === 'function') {
+        return this._withWasmMask((mp, mn) =>
+          this._e.ac_wasm_prefill_masked(p, n, mp, mn, tm, k, pm, mm, rm, seed));
+      }
+      return this._e.ac_wasm_prefill(p, n, tm, k, pm, mm, rm, seed);
+    });
+  }
+
   async *generate(prompt, opts = {}) {
     this._assertAlive();
     const {
@@ -963,28 +1149,10 @@ export class AlienCandle {
 
     const useWebGpu = Boolean(this._webgpu && this._modelLoadedOnWebGpu);
     let prefillIds = promptIds;
-    let restoredFromRadix = false;
-    const useRadix = Boolean(
-      resetKv &&
-      this._radixRouter &&
-      !useWebGpu &&
-      this.supportsKvSnapshot(),
-    );
-
-    if (useRadix && promptIds.length > 1) {
-      const match = this._radixRouter.matchLongestPrefix(promptIds.slice(0, -1));
-      if (match && match.matchedLen > 0 && match.snapshotBytes) {
-        try {
-          this.loadKvSnapshot(match.snapshotBytes);
-          prefillIds = promptIds.slice(match.matchedLen);
-          restoredFromRadix = true;
-        } catch {
-          prefillIds = promptIds;
-          restoredFromRadix = false;
-        }
-      }
-    }
-    if (resetKv && !restoredFromRadix) this.resetKv();
+    const useRadix = Boolean(resetKv && this._radixRouter && !useWebGpu && this.supportsKvSnapshot());
+    const restored = useRadix && promptIds.length > 1 ? this._restoreRadix(promptIds) : 0;
+    if (restored) prefillIds = promptIds.slice(restored);
+    else if (resetKv) this.resetKv();
 
     const stopSet = new Set(stopTokenIds);
     const tm = Math.round(temperature * 1000);
@@ -1012,18 +1180,14 @@ export class AlienCandle {
     const enableJumpForward = Boolean(useConstraint && jumpForward);
     const t0 = nowMs();
 
-    // Optional .acstate LRU prefix cache restore on WASM when prefix matches (skipped if radix already restored)
-    const prefixKey = (!useRadix && this._prefixCache && !useWebGpu && this.supportsKvSnapshot())
-      ? computePrefixKey(opts.modelDigest || 'ac-model', opts.tokenizerDigest || 'ac-tok', promptIds)
-      : null;
-    if (prefixKey) {
-      const cached = await this._prefixCache.get(prefixKey);
-      if (cached?.snapshot) {
-        try { this.loadKvSnapshot(cached.snapshot); } catch { /* ignore stale snap */ }
-      }
-    }
-
     try {
+      // Continuations depend on live KV and negative seeds on live RNG state.
+      // Small prompts use a single forward pass. Persistent snapshots need
+      // an explicit model identity across SDK instances.
+      if (resetKv && !useRadix && !useWebGpu && this._prefixCache &&
+          promptIds.length >= 128 && (seed | 0) >= 0 && this.supportsKvSnapshot()) {
+        prefillIds = await this._prefillCachedPrefix(promptIds, opts);
+      }
       let tok;
       if (useWebGpu) {
         const allowedMask = useConstraint ? this.getConstraintMask() : null;
@@ -1031,28 +1195,15 @@ export class AlienCandle {
           prefillIds,
           allowedMask ? { ...samplerOpts, allowedMask } : samplerOpts,
         );
-      } else if (useConstraint && typeof this._e.ac_wasm_prefill_masked === 'function') {
-        const rawMask = this._fsmReadMaskRaw();
-        tok = this._withI32s(prefillIds, (p, n) => this._withBytes(rawMask, (mp, mn) =>
-          this._e.ac_wasm_prefill_masked(p, n, mp, mn, tm, topK | 0, pm, mm, rm, seed | 0),
-        ));
       } else {
-        tok = this._withI32s(prefillIds, (p, n) =>
-          this._e.ac_wasm_prefill(p, n, tm, topK | 0, pm, mm, rm, seed | 0),
-        );
+        tok = this._wasmPrefill(prefillIds, useConstraint, tm, topK | 0, pm, mm, rm, seed | 0);
       }
       if (tok < 0) throw new Error(`prefill failed (rc=${tok}) ${this._lastError()}`);
       if (useConstraint) this.advanceConstraint(tok);
 
       if (useRadix && this.supportsKvSnapshot()) {
         try {
-          const snap = this.saveKvSnapshot();
-          this._radixRouter.insertPrefix(promptIds, snap);
-        } catch { /* ignore */ }
-      } else if (prefixKey && this.supportsKvSnapshot()) {
-        try {
-          const snap = this.saveKvSnapshot();
-          await this._prefixCache.put(prefixKey, snap, { seqLen: promptIds.length, prefillMs: nowMs() - t0 });
+          this._cacheRadix(promptIds);
         } catch { /* ignore */ }
       }
 
@@ -1061,46 +1212,32 @@ export class AlienCandle {
         ? this._ggufVocab.createStreamDecoder({ skipSpecial: false })
         : null;
       let emitted = 0;
-      let accum = '';
-      let pendingKvTokens = [];
+      const matchStop = stopStrings.length ? createStopMatcher(stopStrings) : null;
+      let pendingKvTokens = null;
+      const probe = enableJumpForward ? createJumpProbe(this, useWebGpu) : null;
       let stopped = false;
 
       for (let i = 0; i < maxTokens && !stopped; ) {
         if (signal?.aborted) break;
         if (i > 0) {
-          if (pendingKvTokens.length > 0) {
-            const batch = pendingKvTokens;
-            pendingKvTokens = [];
-            if (useWebGpu) {
-              const allowedMask = useConstraint ? this.getConstraintMask() : null;
-              tok = await this._webgpu.prefill(
-                batch,
-                allowedMask ? { ...samplerOpts, seed: -1, allowedMask } : { ...samplerOpts, seed: -1 },
-              );
-            } else if (useConstraint && typeof this._e.ac_wasm_prefill_masked === 'function') {
-              const rawMask = this._fsmReadMaskRaw();
-              tok = this._withI32s(batch, (p, n) => this._withBytes(rawMask, (mp, mn) =>
-                this._e.ac_wasm_prefill_masked(p, n, mp, mn, tm, topK | 0, pm, mm, rm, -1),
-              ));
-            } else {
-              tok = this._withI32s(batch, (p, n) =>
-                this._e.ac_wasm_prefill(p, n, tm, topK | 0, pm, mm, rm, -1),
-              );
-            }
-          } else if (useWebGpu) {
-            const allowedMask = useConstraint ? this.getConstraintMask() : null;
-            tok = await this._webgpu.step(
-              tok,
-              allowedMask ? { ...samplerOpts, seed: -1, allowedMask } : { ...samplerOpts, seed: -1 },
-            );
+          const pending = probe?.pending;
+          if (probe) probe.pending = null;
+          if (useWebGpu) {
+            const allowedMask = pending ?? (useConstraint ? this.getConstraintMask() : null);
+            const nextOpts = allowedMask ? { ...samplerOpts, seed: -1, allowedMask } : { ...samplerOpts, seed: -1 };
+            tok = pendingKvTokens
+              ? await this._webgpu.prefill(pendingKvTokens, nextOpts)
+              : await this._webgpu.step(tok, nextOpts);
+          } else if (pendingKvTokens) {
+            tok = this._wasmPrefill(pendingKvTokens, useConstraint, tm, topK | 0, pm, mm, rm, -1);
           } else if (useConstraint && typeof this._e.ac_wasm_step_masked === 'function') {
-            const rawMask = this._fsmReadMaskRaw();
-            tok = this._withBytes(rawMask, (mp, mn) =>
-              this._e.ac_wasm_step_masked(tok, mp, mn, tm, topK | 0, pm, mm, rm, -1),
-            );
+            const step = (mp, mn) =>
+              this._e.ac_wasm_step_masked(tok, mp, mn, tm, topK | 0, pm, mm, rm, -1);
+            tok = pending ? this._withBytes(pending, step) : this._withWasmMask(step);
           } else {
             tok = this._e.ac_wasm_step(tok, tm, topK | 0, pm, mm, rm, -1);
           }
+          pendingKvTokens = null;
           if (tok < 0) throw new Error(`step failed (rc=${tok}) ${this._lastError()}`);
           if (useConstraint) this.advanceConstraint(tok);
         }
@@ -1110,19 +1247,18 @@ export class AlienCandle {
         emitted++;
         const dtMs = Math.max(0.001, (i === 0 ? (nowMs() - t0) : (nowMs() - tDecStart)));
         const tokPerSec = Number((((i === 0 ? 1 : emitted - 1) * 1000) / dtMs).toFixed(2));
-        accum += text;
         i++;
 
         yield { tokenId: tok, text, tokPerSec };
 
-        if (stopStrings.length > 0 && stopStrings.some((s) => s && accum.includes(s))) {
+        if (matchStop?.(text)) {
           break;
         }
 
         if (enableJumpForward && i < maxTokens && !signal?.aborted) {
           const maxJump = Math.min(Math.max(1, maxJumpForwardSteps | 0), maxTokens - i);
-          const chain = collectJumpForwardChain(
-            () => this.getConstraintMask(),
+          const chain = collectForcedTokens(
+            probe,
             (id) => this.advanceConstraint(id),
             maxJump,
           );
@@ -1143,12 +1279,11 @@ export class AlienCandle {
               emitted++;
               skippedHere++;
               i++;
-              accum += fText;
               const fDtMs = Math.max(0.001, nowMs() - tDecStart);
               const fTokPerSec = Number((((emitted - 1) * 1000) / fDtMs).toFixed(2));
               yield { tokenId: forcedTok, text: fText, tokPerSec: fTokPerSec };
               batch.push(forcedTok);
-              if (stopStrings.length > 0 && stopStrings.some((s) => s && accum.includes(s))) {
+              if (matchStop?.(fText)) {
                 stopped = true;
                 break;
               }
@@ -1205,6 +1340,30 @@ export class AlienCandle {
     return this._readBytes((p, cap) => this._e.ac_wasm_kv_save_snapshot(p, cap), 4096);
   }
 
+  // HTTP input is already complete and bounded before the scheduler grants
+  // exclusive access. Copy external buffers straight to their final span.
+  _loadKvSnapshotChunks(chunks, total) {
+    this._assertAlive();
+    if (!Number.isSafeInteger(total) || total < 1 || total > 0x7fffffff) {
+      throw new RangeError('Invalid Wasm snapshot size');
+    }
+    const buf = this._alloc(total);
+    try {
+      const target = new Uint8Array(this._e.memory.buffer, buf.p, total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        if (!(chunk instanceof Uint8Array)) throw new TypeError('Expected snapshot byte chunks');
+        target.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      if (offset !== total) throw new RangeError('Incomplete snapshot');
+      const rc = this._e.ac_wasm_kv_load_snapshot(buf.p, total);
+      if (rc !== 0) throw new Error(`loadKvSnapshot failed (rc=${rc}) ${this._lastError()}`);
+    } finally {
+      this._free(buf);
+    }
+  }
+
   loadKvSnapshot(bytes) {
     this._assertAlive();
     if (!this.supportsKvSnapshot()) {
@@ -1231,10 +1390,17 @@ export class AlienCandle {
     }
     this._ggufVocab = null;
     this._radixRouter = null;
+    this._radixHint = null;
     this._modelLoadedOnWebGpu = false;
     this._vocabSyncedToWasm = false;
     this._constraintActive = false;
     this._activeConstraintSpec = null;
+    this._prefixCache = null;
+    this._fsm = null;
+    this._fsmLoadPromise = null;
+    this._fsmBytes = null;
+    this._fsmUrl = null;
+    this._cache = null;
     this._e = null;
     this._disposed = true;
   }
