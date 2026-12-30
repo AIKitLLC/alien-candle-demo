@@ -1022,10 +1022,12 @@
       "rulite_scc": 0,
       "rulite_hotspots": 0,
       "rulite_nested_loops": 0,
-      "test_files_count": 47,
+      "test_files_count": 56,
       "app_presets_total": 7,
       "app_presets_loadable": 7,
-      "ci_workflows_count": 2
+      "ci_workflows_count": 2,
+      "alien_candle_main_commit": "a6aac49",
+      "alien_pit_version": "0.3.0 (AIKitLLC/alien-pit@f5dd953)"
     },
     "bools": {
       "wasm_valid": true,

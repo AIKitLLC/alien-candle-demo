@@ -1752,3 +1752,19 @@ footer a:hover { text-decoration: underline; }
   gap: 6px;
   margin-top: 8px;
 }
+
+.caveat-note {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(251, 191, 36, 0.07);
+  border: 1px solid rgba(251, 191, 36, 0.24);
+  color: var(--text-muted);
+  font-size: 0.74rem;
+  line-height: 1.5;
+}
+.caveat-note strong { color: var(--amber); }
+
+tr.row-highlight td {
+  background: rgba(52, 211, 153, 0.07);
+}

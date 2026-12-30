@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>alien-candle — Pure-Alien LLM Engine vs Frameworks (WASM v128 SIMD Demo)</title>
-  <meta name="description" content="Pure-Alien LLM inference engine beating PyTorch Eager (23.1x), torch.compile (3.56x), and Rust candle-core (4.90x) — running live in zero-import WebAssembly." />
+  <meta name="description" content="Pure-Alien LLM inference engine: Wave 12 zero-import WASM v128 SIMD (1,176 tok/s Q8_0, 15 GGML formats), Wave 22 Metal 4 (M1 Max), and RTX 5080 Blackwell CUDA (Qwen3/Qwen4)." />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -17,7 +17,9 @@
       <div class="badges">
         <span class="badge ok">0 Host Imports</span>
         <span class="badge info" id="badgeWasmSize">WASM loading…</span>
+        <span class="badge ok">main@a6aac49 · Wave 22</span>
         <span class="badge">Lean 4: 78/78 (0 sorry)</span>
+        <span class="badge">alien-pit v0.3.0</span>
         <span class="badge">rulite-mcp: 0 SCC · 0 cyc≥10</span>
       </div>
     </header>
@@ -294,9 +296,9 @@
           <div class="kpi-sub">3.56× vs torch.compile · 777.8 tok/s · 0s warmup</div>
         </div>
         <div class="kpi-card cyan">
-          <div class="kpi-label">Qwen2.5-7B &amp; Llama-3.2-3B (T4)</div>
-          <div class="kpi-value">1.57×</div>
-          <div class="kpi-sub">54.5 vs 34.7 tok/s llama.cpp · 263 GB/s dp4a</div>
+          <div class="kpi-label">Metal 4 &amp; RTX 5080 (Wave 22)</div>
+          <div class="kpi-value">4.95× / 7.20×</div>
+          <div class="kpi-sub">DFlash2 K=16 vs v3 · Qwen4-35B 8K prefill*</div>
         </div>
         <div class="kpi-card amber">
           <div class="kpi-label">vs Rust candle-core (CPU)</div>
@@ -305,8 +307,8 @@
         </div>
         <div class="kpi-card purple">
           <div class="kpi-label">Browser WASM v128 SIMD</div>
-          <div class="kpi-value">928 tok/s</div>
-          <div class="kpi-sub">319 KB gz · Core 895 KB · Alien e65856c8</div>
+          <div class="kpi-value" id="kpiWasmVal">1,176 tok/s</div>
+          <div class="kpi-sub" id="kpiWasmSub">345.8 KB gz · Core 948.2 KB · 15-fmt GGUF</div>
         </div>
       </section>
 
@@ -473,6 +475,74 @@
       </div>
 
       <div class="card">
+        <h2>
+          <span>Wave 22 — Native Metal 4 Kernels &amp; 5 Zero-Import Leaves (Apple M1 Max)</span>
+          <span class="race-pill">PR #23 · main@a6aac49</span>
+        </h2>
+        <p class="muted" style="margin:0 0 10px">Real <code>MTL4CommandQueue</code> / <code>MTL4ArgumentTable</code> / <code>MTLResidencySet</code> bridge (<code>ext/metal4/</code>) with v3 → v4 kernel optimization and zero leaks (<code>ASan/UBSan 0 fails</code>, <code>leaked_bytes=0</code>, <code>swaps_delta=0</code>).</p>
+        <div class="grid-4" id="refWave22Kpis" style="margin-bottom:12px"></div>
+        <div class="grid-2">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>30B 16L Q4_0 Sweep</th><th class="num">v3 (ms)</th><th class="num">v4 (ms)</th><th class="num">v4 GB/s</th><th class="num">Speedup</th></tr></thead>
+              <tbody id="refWave22Sweep"></tbody>
+            </table>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Standalone Leaf (<code>--caps none</code>)</th><th class="num">Lines</th><th>Latency</th><th class="num">PIT Fast</th></tr></thead>
+              <tbody id="refWave22Leaves"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="caveat-note" id="refWave22Caveats"></div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>NVIDIA RTX 5080 (Blackwell sm_120) — Qwen3 Parity, 256-Wide GQA &amp; Qwen4-35B-A3B</span>
+          <span class="race-pill cyan">PR #15 · #16 · #22</span>
+        </h2>
+        <p class="muted" style="margin:0 0 10px" id="refRtx5080Meta">Windows x64, CUDA 12.8, driver 621.47 vs <code>llama.cpp b13791</code>.</p>
+        <div class="grid-2" style="margin-bottom:12px">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Dense 16:2 GQA (hd=256)</th><th class="num">Base ms</th><th class="num">Patched ms</th><th class="num">GGML ms</th></tr></thead>
+              <tbody id="refRtxGqa"></tbody>
+            </table>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Qwen3 0.6B Q4_0 TTFT (ms)</th><th class="num">Base 512</th><th class="num">Patched 2048</th><th class="num">llama.cpp 2048</th></tr></thead>
+              <tbody id="refRtxQwen3Ttft"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Qwen4-35B-A3B Q2_K Prefill*</th><th class="num">llama.cpp b13791</th><th class="num">CUDA Base</th><th class="num">CUDA Fast</th><th class="num">vs llama.cpp</th><th class="num">vs Base</th></tr></thead>
+            <tbody id="refRtxQwen4"></tbody>
+          </table>
+        </div>
+        <div class="caveat-note" id="refRtxCaveats"></div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>30-Axis × 10-Competitor Audit &amp; Mutation Testing (<code>alien-pit v0.3.0</code>)</span>
+          <span class="race-pill" id="ref30AxisBadge">Audited Wave 12</span>
+        </h2>
+        <div class="grid-4" id="ref30AxisScenarios" style="margin-bottom:12px"></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th class="num">#</th><th>Engine</th><th class="num">Overall</th><th class="num">D1 Perf</th><th class="num">D2 Mem</th><th class="num">D3 Quant</th><th class="num">D4 Safe</th><th class="num">D5 DX</th><th class="num">D6 Eco/Scale</th></tr></thead>
+            <tbody id="ref30AxisTable"></tbody>
+          </table>
+        </div>
+        <p class="muted" id="refPitMeta" style="margin:8px 0 0; font-family:var(--mono); font-size:0.72rem;"></p>
+      </div>
+
+      <div class="card">
         <h2>Tesla T4 Throughput Comparison Chart (tok/s)</h2>
         <div class="chart-box" id="refCudaChart"></div>
       </div>
@@ -482,7 +552,7 @@
     <section id="tab-vitals" class="panel">
       <div class="card" style="margin-bottom:16px">
         <h2>
-          <span>Internal Engineering Readiness Checklist (v0.1 → v0.2)</span>
+          <span>Internal Engineering Readiness Checklist (Wave 12 · main@a6aac49)</span>
           <span class="race-pill cyan" id="vitalsSourceBadge">Loading vitals.json…</span>
         </h2>
         <p class="muted" id="vitalsNote" style="margin:0">Automated internal engineering probe checklist across two weighted rubrics (from <code>scripts/eval_vitals.mjs</code>). Pair this with the <strong>Independent Market Benchmark Audit</strong> below for realistic external positioning.</p>
@@ -547,9 +617,11 @@
     </section>
 
     <footer>
-      <div>Built with pure <strong>Alien</strong> (<code>wasm32-unknown-unknown</code>, <code>--strict-types</code>, zero external JS/CSS deps).</div>
+      <div>Built with pure <strong>Alien</strong> (<code>wasm32-unknown-unknown</code>, <code>--strict-types</code>, zero external JS/CSS deps) · Synced to <code>main@a6aac49</code>.</div>
       <div>
         <a href="./sdk/alien_candle_sdk.js" target="_blank" rel="noopener">Zero-Dep JS/TS SDK</a>
+        ·
+        <a href="https://github.com/AIKitLLC/alien-candle-demo/releases" target="_blank" rel="noopener">Releases (v0.3.0)</a>
         ·
         <a href="https://github.com/AIKitLLC/alien-candle-demo" target="_blank" rel="noopener">GitHub Pages Demo Repo</a>
       </div>

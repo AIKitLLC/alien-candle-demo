@@ -1,6 +1,6 @@
 # alien-candle — Compact Agent & SDK Index
 
-> Pure-Alien LLM inference engine with zero-import WASM v128 SIMD, WebGPU WGSL (FP16 KV, 2K–32K context, 18 shaders), lazy-loaded AlienFSM constrained decoding, rul-codegraph bridge, and Lean 4 formal proofs.
+> Pure-Alien LLM inference engine synced to `alien-candle` `main@a6aac49`: zero-import WASM v128 SIMD (`948,171 B` / `345,832 B` gz9, 15 GGML formats), WebGPU WGSL (FP16 KV, 2K–32K context, 18 shaders), lazy AlienFSM (`633,623 B` / `230,963 B` gz9), Wave 22 Metal 4 & 5 zero-import leaves, RTX 5080 Blackwell CUDA (Qwen3/Qwen4), `alien-pit v0.3.0`, and Lean 4 `78/78` formal proofs.
 
 ## Runtime Artifacts
 - `alien_candle.wasm` — Core inference engine (0 host imports, v128 SIMD, Direct-GGUF qmode=5, SuffixDecoding + Predicted Outputs, `.acstate` KV snapshots).
@@ -42,4 +42,7 @@ for await (const chunk of ac.edit({ source, instruction: 'rename foo to bar', ed
 ## Safety & Verification
 - Generated-code sandbox strictly refuses `--caps all`, `ffi`, `syscall`, `net`, `exec`, `fs-rw`.
 - Stale codegraph index `(repo_commit, file_digest)` fails open with explicit staleness warning.
-- Core invariants kernel-checked in Lean 4.36.0 (0 `sorry`).
+- Core invariants kernel-checked in Lean 4.36.0 / native verifier (`78/78` contracts, 0 `sorry`).
+- Audited 30-axis × 10-competitor matrix: `#2` Balanced (`83.74`), `#1` Single-GPU Long-Ctx (`89.99`), `#1` Edge/Browser/Safety (`90.95`).
+- Mutation testing via vendored `alien-pit v0.3.0` (SARIF `2.1.0`, `9,182` hotspots).
+- Native Metal 4 (`ext/metal4/`, Wave 22 PR #23) and RTX 5080 CUDA (`sm_120`, PR #15/#16/#22) benchmarks included in `benchmarks.json`.

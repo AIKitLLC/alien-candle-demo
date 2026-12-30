@@ -685,17 +685,69 @@ function buildH2hScenario(h2h, label = 'M1 Max vs llama.cpp') {
   };
 }
 
-// ---- Race Scenarios (100% grounded in docs/BENCHMARK_REPORT.md & web/benchmarks.json) ----
+// ---- Race Scenarios (100% grounded in alien-candle main@a6aac49 & benchmarks.json) ----
 function buildHeroScenarios(bench) {
   const t4 = bench.native.cuda_t4_ladder;
   const cpu = bench.native.cpu_comparison;
+  const wEnv = bench.wasm.environment;
   const wSynth = bench.wasm.synthetic_llama;
+  const w22 = bench.native.wave22_metal4;
+  const rtx = bench.native.rtx5080_blackwell;
   const m135 = t4[0];
   const m3b = t4[3];
   const m7b = bench?.native?.h2h?.t4_cuda_7b;
   const h2h = resolveH2hData(bench);
-  return [
+  const scenarios = [
     buildH2hScenario(h2h, 'M1 Max vs llama.cpp'),
+  ];
+  if (w22?.dflash_block_verify_q4) {
+    const df16 = w22.dflash_block_verify_q4.find((r) => r.shape === '30B_mlp_16384x6144' && r.K_draft === 16);
+    if (df16) {
+      scenarios.push({
+        label: 'M1 Max · Metal 4 DFlash2',
+        mode: 'latency',
+        baselineValue: df16.ar_kx_gpu_us / 1000,
+        caption: 'Wave 22 Metal 4 v4 (30B_mlp 16384×6144 Q4_0, K=16) · Lower ms finishes first · cos=1.00000000, leaked_bytes=0, swaps=0.',
+        lanes: [
+          { name: 'Metal 4 v4 DFlash2 K=16', tag: 'M4', tagClass: 'ac', theme: 'green', value: df16.verify_gpu_us / 1000, decimals: 3, sub: `${df16.bw_gbs} GB/s · 4.95× vs v3 · 5.59× vs AR` },
+          { name: 'Metal 4 v3 DFlash2 K=16', tag: 'V3', tagClass: 'base', theme: 'amber', value: w22.v3_before.dflash_30b_mlp_k16_us / 1000, decimals: 3, sub: `${w22.v3_before.dflash_30b_mlp_k16_bw_gbs} GB/s before v4` },
+          { name: 'AR 16× Sequential', tag: 'AR', tagClass: 'base', theme: 'rose', value: df16.ar_kx_gpu_us / 1000, decimals: 3, sub: '16 separate single-token dispatches' },
+        ],
+      });
+    }
+  }
+  if (rtx?.qwen4_35b_a3b_q2k_prefill) {
+    const q8k = rtx.qwen4_35b_a3b_q2k_prefill.find((r) => r.tokens === 8192);
+    if (q8k) {
+      scenarios.push({
+        label: 'RTX 5080 · Qwen4-35B 8K*',
+        baselineValue: q8k.llamacpp_tps,
+        caption: 'Experimental prefill-only Qwen4-35B-A3B Q2_K (constrained ~2.5 GiB free VRAM; llama.cpp 14/41 GPU layers, CPU MoE). Varied prompts: 3/4 greedy match.',
+        lanes: [
+          { name: 'AC CUDA Fast (8K prefill)', tag: 'AC', tagClass: 'ac', theme: 'green', value: q8k.fast_tps, sub: `${q8k.fast_ms} ms TTFT · ${q8k.vs_llamacpp_x}× vs llama.cpp` },
+          { name: 'AC CUDA Base (8K prefill)', tag: 'AC', tagClass: 'ac', theme: 'cyan', value: q8k.base_tps, sub: `${q8k.base_ms} ms TTFT · 4/4 greedy match` },
+          { name: 'llama.cpp b13791 (offload)', tag: 'CPP', tagClass: 'base', theme: 'amber', value: q8k.llamacpp_tps, sub: `${q8k.llamacpp_ms} ms TTFT · 14/41 GPU` },
+        ],
+      });
+    }
+  }
+  if (rtx?.prefill_gqa256) {
+    const g2k = rtx.prefill_gqa256.find((r) => r.shape === '2048q × 2048k');
+    if (g2k) {
+      scenarios.push({
+        label: 'RTX 5080 · 256-Wide GQA',
+        mode: 'latency',
+        baselineValue: g2k.base_ms,
+        caption: 'Blackwell pipelined FP16 KV dense 16:2 GQA (head_dim=256, 2048q × 2048k) · Lower ms finishes first.',
+        lanes: [
+          { name: 'AC Patched FP16 KV', tag: 'AC', tagClass: 'ac', theme: 'green', value: g2k.patched_ms, decimals: 3, sub: `${(g2k.base_ms / g2k.patched_ms).toFixed(1)}× vs scalar · beats GGML` },
+          { name: 'GGML CUDA FlashAttn', tag: 'GGML', tagClass: 'base', theme: 'amber', value: g2k.ggml_ms, decimals: 3, sub: 'llama.cpp b13791 baseline' },
+          { name: 'AC Base Scalar (256d)', tag: 'OLD', tagClass: 'base', theme: 'rose', value: g2k.base_ms, decimals: 3, sub: 'Before PR #16 pipelining' },
+        ],
+      });
+    }
+  }
+  scenarios.push(
     {
       label: 'T4 · Qwen2.5-7B dp4a',
       baselineValue: m7b?.ac_pre_dp4a_tok_s || 21.78,
@@ -757,7 +809,7 @@ function buildHeroScenarios(bench) {
     {
       label: 'WASM v128 · Browser',
       baselineValue: wSynth[0].tok_s,
-      caption: 'Zero-import WebAssembly (808 KB raw / 290 KB gz) measured in V8 WASM v128 SIMD.',
+      caption: `Zero-import WebAssembly (${fmtBytes(wEnv.raw_bytes)} raw / ${fmtBytes(wEnv.gzip_bytes)} gz) measured in V8 WASM v128 SIMD.`,
       lanes: [
         { name: 'AC WASM Q8_0 (4×)', tag: 'AC', tagClass: 'ac', theme: 'green', value: wSynth[1].tok_s, sub: `cos=${wSynth[1].cos_vs_f32} vs F32` },
         { name: 'AC WASM Q4_LUT (8×)', tag: 'AC', tagClass: 'ac', theme: 'cyan', value: wSynth[2].tok_s, sub: `cos=${wSynth[2].cos_vs_f32} vs F32` },
@@ -766,7 +818,8 @@ function buildHeroScenarios(bench) {
         { name: 'AC WASM F32 (1×)', tag: 'AC', tagClass: 'base', theme: 'slate', value: wSynth[0].tok_s, sub: '2.23 MB exact baseline' },
       ],
     },
-  ];
+  );
+  return scenarios;
 }
 
 function buildWasmRaceScenarios(synthRows, sdpaRows, isLive = false) {
@@ -2152,11 +2205,18 @@ function renderReferenceBench(data) {
   const n = data.native;
   const fsmBytes = w.fsm?.raw_bytes ? ` · FSM ${fmtBytes(w.fsm.raw_bytes)} lazy` : '';
   $('badgeWasmSize').textContent = `Core ${fmtBytes(w.environment.raw_bytes)} (${fmtBytes(w.environment.gzip_bytes)} gz)${fsmBytes}`;
+  const q8Row = w.synthetic_llama?.find((r) => r.mode === 'Q8_0');
+  if ($('kpiWasmVal') && q8Row) {
+    $('kpiWasmVal').textContent = `${Math.round(q8Row.tok_s).toLocaleString()} tok/s`;
+  }
+  if ($('kpiWasmSub')) {
+    $('kpiWasmSub').textContent = `${fmtBytes(w.environment.gzip_bytes)} gz · Core ${fmtBytes(w.environment.raw_bytes)} · 15-fmt GGUF`;
+  }
 
   // Mount Hero Speed Ball Race immediately
   heroRace = new SpeedRaceWidget($('heroRaceMount'), {
     title: 'Speed Race — alien-candle vs Other Frameworks',
-    subtitle: 'Balls race left → right at exact measured speed ratios (all numbers from docs/BENCHMARK_REPORT.md & benchmarks.json).',
+    subtitle: 'Balls race left → right at exact measured speed ratios (alien-candle main@a6aac49 & benchmarks.json).',
     pillText: 'Measured Data',
     scenarios: buildHeroScenarios(data),
     defaultLoop: true,
@@ -2184,7 +2244,7 @@ function renderReferenceBench(data) {
   });
 
   $('refEnvSummary').innerHTML = `
-    <div class="stat"><div class="label">WASM Binary</div><div class="value">${(w.environment.gzip_bytes / 1024).toFixed(1)} KB</div><div class="sub">gzip (${(w.environment.raw_bytes / 1024).toFixed(1)} KB raw)</div></div>
+    <div class="stat"><div class="label">WASM Binary</div><div class="value">${fmtBytes(w.environment.gzip_bytes)}</div><div class="sub">gzip (${fmtBytes(w.environment.raw_bytes)} raw)</div></div>
     <div class="stat"><div class="label">Cold Init</div><div class="value">${w.environment.cold_init_ms} ms</div><div class="sub">0 host imports</div></div>
     <div class="stat"><div class="label">Formal &amp; Graph</div><div class="value">${n.verification.lean_theorems} / ${n.verification.lean_sorry}</div><div class="sub">Lean4 sorry · 0 SCC · 0 cyc≥10</div></div>
     <div class="stat"><div class="label">HF Tok Diff</div><div class="value">${n.verification.hf_tokenizer_diff}</div><div class="sub">${n.verification.asan_ubsan}</div></div>`;
@@ -2211,11 +2271,70 @@ function renderReferenceBench(data) {
   $('refMetal').innerHTML = n.metal_wave4.map((r) => `
     <tr><td>${esc(r.mode)}</td><td class="num">${r.before_tok_s ?? '—'}</td><td class="num accent">${r.tok_s}</td><td class="num win">${esc(r.speedup)}</td><td>${esc(r.quality)}</td></tr>`).join('');
 
+  const w22 = n.wave22_metal4;
+  if (w22 && $('refWave22Kpis')) {
+    const sp = w22.v4_vs_v3_speedups;
+    const g = w22.gates;
+    $('refWave22Kpis').innerHTML = `
+      <div class="stat"><div class="label">30B 16L Sweep (B=1)</div><div class="value">${sp.sweep16_b1_gbs} GB/s</div><div class="sub">${sp.sweep16_b1_speedup}× vs v3 · B=8 ${sp.sweep16_b8_speedup}×</div></div>
+      <div class="stat"><div class="label">DFlash2 K=16 (30B)</div><div class="value">${sp.dflash_30b_mlp_k16_speedup}×</div><div class="sub">vs v3 · 5.59× vs AR (528.9 µs)</div></div>
+      <div class="stat"><div class="label">Qwen2.5-0.5B L0 Parity</div><div class="value">cos 1.000</div><div class="sub">max relL2 ${w22.real_model_qwen25_05b_layer0_max_rel_l2.toExponential(2)}</div></div>
+      <div class="stat"><div class="label">Safety &amp; Leak Gates</div><div class="value">0 leaks</div><div class="sub">ASan PASS · swaps=${g.swaps_delta} · ${(w22.minimal_runner_binary.stripped_kb).toFixed(1)} KB*</div></div>`;
+    const v3Ms = w22.v3_before.dram_sweep_30b_16layers_ms;
+    const v3Gbs = w22.v3_before.dram_sweep_30b_16layers_gbs;
+    $('refWave22Sweep').innerHTML = w22.dram_sweep_30b_16layers.map((r) => {
+      const k = `B${r.B}`;
+      const before = v3Ms[k];
+      const v4ms = r.gpu_us / 1000;
+      const sx = before / Math.max(0.001, v4ms);
+      return `<tr><td>B=${r.B} (864 MiB)</td><td class="num">${before.toFixed(3)}</td><td class="num accent">${v4ms.toFixed(3)}</td><td class="num">${r.dram_gbs.toFixed(2)} <span class="muted">(${v3Gbs[k]})</span></td><td class="num win">${sx.toFixed(2)}×</td></tr>`;
+    }).join('');
+    $('refWave22Leaves').innerHTML = w22.standalone_leaves.map((lf) => `
+      <tr><td><code>${esc(lf.file.replace('lib/', ''))}</code></td><td class="num">${lf.lines}</td><td>${esc(lf.latency)}</td><td class="num win">${lf.pit_fast_pct.toFixed(2)}%</td></tr>`).join('');
+    $('refWave22Caveats').innerHTML = `<strong>Scope &amp; Honesty Notes:</strong> ${w22.caveats.map((c) => esc(c)).join(' · ')}`;
+  }
+
+  const rtx = n.rtx5080_blackwell;
+  if (rtx && $('refRtxGqa')) {
+    const qp = rtx.qwen3_parity;
+    $('refRtx5080Meta').innerHTML = `${esc(rtx.hardware)} · Qwen3 0.6B FP16 ST parity: <strong>${esc(qp.model_06b_fp16_st.before_top1)} → ${esc(qp.model_06b_fp16_st.after_top1)}</strong> (min cos ${qp.model_06b_fp16_st.min_cosine}) · 8B Q4_0 GGUF 32K decode: <strong>${qp.model_8b_q4_0_gguf_32k.ac_tps}</strong> vs ${qp.model_8b_q4_0_gguf_32k.llamacpp_tps} tok/s (TTFT ${qp.model_8b_q4_0_gguf_32k.ac_ttft_s}s vs ${qp.model_8b_q4_0_gguf_32k.llamacpp_ttft_s}s).`;
+    $('refRtxGqa').innerHTML = rtx.prefill_gqa256.map((r) => `
+      <tr><td>${esc(r.shape)}</td><td class="num">${r.base_ms.toFixed(3)}</td><td class="num win">${r.patched_ms.toFixed(3)}</td><td class="num">${r.ggml_ms.toFixed(3)}</td></tr>`).join('');
+    $('refRtxQwen3Ttft').innerHTML = rtx.qwen3_06b_ttft_ms.map((r) => `
+      <tr><td>${r.tokens} tok</td><td class="num">${r.base_512.toFixed(2)}</td><td class="num accent">${r.patched_2048.toFixed(2)}</td><td class="num">${r.llamacpp_2048.toFixed(2)}</td></tr>`).join('');
+    $('refRtxQwen4').innerHTML = rtx.qwen4_35b_a3b_q2k_prefill.map((r) => `
+      <tr><td>${r.tokens} tok</td><td class="num">${r.llamacpp_ms} ms (${r.llamacpp_tps})</td><td class="num">${r.base_ms} ms (${r.base_tps})</td><td class="num accent">${r.fast_ms} ms (${r.fast_tps})</td><td class="num ${r.vs_llamacpp_x >= 1 ? 'win' : ''}">${r.vs_llamacpp_x.toFixed(2)}×</td><td class="num win">-${r.vs_base_pct.toFixed(1)}%</td></tr>`).join('');
+    $('refRtxCaveats').innerHTML = `<strong>Scope &amp; Honesty Notes:</strong> ${rtx.caveats.map((c) => esc(c)).join(' · ')}`;
+  }
+
+  const c30 = n.h2h?.t4_wave11_top1_hybrid_moe_iq4?.competitor_30axis;
+  if (c30 && $('ref30AxisTable')) {
+    $('ref30AxisBadge').textContent = `#${c30.balanced_rank} Balanced (${c30.balanced_score}) · ${c30.num1_axes}/${c30.total_axes} #1`;
+    const sr = c30.scenario_ranks || {};
+    const scCards = [
+      ['Balanced Overall', sr.balanced],
+      ['Single-GPU Long-Ctx', sr.single_gpu_local_longctx],
+      ['Edge / Browser / Safety', sr.edge_browser_safety],
+      ['Datacenter Serving', sr.datacenter_serving],
+    ];
+    $('ref30AxisScenarios').innerHTML = scCards.filter(([, v]) => v).map(([label, v]) => `
+      <div class="stat"><div class="label">${esc(label)}</div><div class="value">#${v.rank} · ${Number(v.score).toFixed(2)}</div><div class="sub">leader: ${esc(v.leader)} (${Number(v.leader_score).toFixed(2)})</div></div>`).join('');
+    $('ref30AxisTable').innerHTML = (c30.leaderboard || []).map((r, i) => {
+      const d = r.domain_scores || r.domains || {};
+      const isAc = r.id === 'alien-candle';
+      return `<tr class="${isAc ? 'row-highlight' : ''}"><td class="num">${i + 1}</td><td>${isAc ? '<strong>' + esc(r.name) + '</strong>' : esc(r.name)}</td><td class="num ${isAc ? 'win' : ''}">${Number(r.overall ?? r.score).toFixed(2)}</td><td class="num">${Number(d.D1 ?? 0).toFixed(1)}</td><td class="num">${Number(d.D2 ?? 0).toFixed(1)}</td><td class="num">${Number(d.D3 ?? 0).toFixed(1)}</td><td class="num">${Number(d.D4 ?? 0).toFixed(1)}</td><td class="num">${Number(d.D5 ?? 0).toFixed(1)}</td><td class="num">${Number(d.D6 ?? 0).toFixed(1)}</td></tr>`;
+    }).join('');
+    const pit = n.verification?.alien_pit;
+    if (pit && $('refPitMeta')) {
+      $('refPitMeta').textContent = `alien-pit v${pit.version} · baseline ${pit.target}: ${pit.killed}/${pit.total} killed (${pit.mutation_score_pct}%, ${pit.unviable} unviable) · ${pit.hotspots_total.toLocaleString()} hotspots across ${pit.hotspot_files} files · SARIF ${pit.sarif_version} (${pit.sarif_results} results) · tests=${n.verification.test_files_count}`;
+    }
+  }
+
   $('refCudaChart').innerHTML = svgBarChart(
     'NVIDIA Tesla T4 (sm_75) — Decode Throughput vs PyTorch StaticCache + torch.compile (tok/s)',
     n.cuda_t4_ladder.flatMap((m) => [
       { label: `${m.model} Eager`, value: m.eager, color: '#64748b', display: `${m.eager} tok/s` },
-      { label: `${m.model} compile`, value: m.compile, color: '#fbbf24', display: `${m.compile} tok/s (+${m.compile_warmup_s}s)` },
+      { label: `${m.model} compile`, value: m.compile, color: '#fbbf24', display: `${m.compile} tok/s (+${m.compile_warmup_s ?? '—'}s)` },
       { label: `${m.model} Q4_0+FWHT`, value: m.q4_fwht, color: '#34d399', display: `${m.q4_fwht} tok/s (${(m.q4_fwht / m.compile).toFixed(2)}×)` },
     ]),
     Math.max(...n.cuda_t4_ladder.map((m) => m.q4_fwht)),
@@ -2226,12 +2345,12 @@ function renderReferenceBench(data) {
     <tr>
       <td>${esc(m.model)}</td>
       <td class="num">${m.eager}</td>
-      <td class="num">${m.compile} <span class="muted">(${m.compile_warmup_s}s)</span></td>
-      <td class="num accent">${m.fp16} <span class="muted">(${m.fp16_load_s}s)</span></td>
+      <td class="num">${m.compile} <span class="muted">(${m.compile_warmup_s ?? '—'}s)</span></td>
+      <td class="num accent">${m.fp16} <span class="muted">(${m.fp16_load_s ?? '—'}s)</span></td>
       <td class="num win">${m.q4_fwht}</td>
       <td class="num win">${(m.q4_fwht / m.eager).toFixed(1)}×</td>
       <td class="num win">${(m.q4_fwht / m.compile).toFixed(2)}×</td>
-      <td class="num">${m.fwht_top1_pct}%</td>
+      <td class="num">${m.fwht_top1_pct ?? '—'}%</td>
     </tr>`).join('');
 
   if (w.tokenizer) {
@@ -2314,7 +2433,7 @@ function renderVitalsScorecard(payload) {
   }
 
   const hasDelta = curr !== base;
-  badge.textContent = hasDelta ? 'v0.1 → v0.2 Synced' : 'Live Snapshot';
+  badge.textContent = hasDelta ? 'Wave 12 Synced' : 'Live Snapshot';
   badge.className = 'race-pill';
   note.innerHTML = `Evaluated at <code>${esc(curr.evaluated_at || 'latest')}</code> · Schema <code>${esc(curr.schema_version || '1.0.0')}</code>${hasDelta ? ` · Baseline <code>${esc(base.evaluated_at || 'v0.1')}</code>` : ' · Single snapshot loaded (awaiting baseline delta sync)'}.`;
 
@@ -2375,7 +2494,7 @@ async function loadVitals() {
       badge.className = 'race-pill cyan';
     }
     if (note) {
-      note.innerHTML = '<code>./vitals.json</code> is not published in this build yet. Run <code>node scripts/eval_vitals.mjs</code> (or wait for the final wave sync) to populate exact Baseline (v0.1) → Current (v0.2) Rubric A &amp; B scorecards.';
+      note.innerHTML = '<code>./vitals.json</code> is not published in this build yet. Run <code>node scripts/eval_vitals.mjs</code> to populate Rubric A, B &amp; C scorecards.';
     }
     if (hero) {
       hero.innerHTML = `
@@ -2408,7 +2527,7 @@ async function boot() {
   try {
     const { wasmMeta } = await callWorker('init');
     workerWebGpuReady = Boolean(wasmMeta.webgpuAvailable);
-    $('badgeWasmSize').textContent = `WASM ${(wasmMeta.rawBytes / 1024).toFixed(1)} KB`;
+    $('badgeWasmSize').textContent = `WASM ${fmtBytes(wasmMeta.rawBytes)}`;
     refreshOpfsStatus();
     const synth = await callWorker('initSynthetic', {
       vocab: 2048, hidden: 128, inter: 256, layers: 2, heads: 4, kvHeads: 2, quantMode: 1, seed: 42,
