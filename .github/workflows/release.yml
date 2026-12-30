@@ -2,9 +2,6 @@ name: Publish demo binaries
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: write
