@@ -1,6 +1,6 @@
 # alien-candle — Compact Agent & SDK Index
 
-> Pure-Alien LLM inference engine synced to `alien-candle` `main@e3b6342` (`v0.4.0`): zero-import WASM v128 SIMD (`962,787 B` / `349,949 B` gz9, 15 GGML formats), WebGPU WGSL (FP16 KV, 2K–128K context, 19 shaders), lazy AlienFSM (`617,388 B` / `225,784 B` gz9), Waves 22–27 Metal 4 & standalone leaves, RTX 5080 Blackwell CUDA (Phase 48), `ac_q8_kernel.aln` `sdot`, `alien-pit v2.0.0`, and Lean 4 `78/78` formal proofs.
+> Pure-Alien LLM inference engine synced to `alien-candle` `main@e3b6342` (`v0.4.0`): zero-import WASM v128 SIMD (`962,787 B` / `349,949 B` gz9, 15 GGML formats), WebGPU WGSL (FP16 KV, 2K–128K context, 19 shaders), lazy AlienFSM (`617,388 B` / `225,784 B` gz9), rul-codegraph bridge, Waves 22–27 Metal 4 & standalone leaves, RTX 5080 Blackwell CUDA (Phase 48), `ac_q8_kernel.aln` `sdot`, `alien-pit v2.0.0`, and Lean 4 `78/78` formal proofs.
 
 ## Runtime Artifacts
 - `alien_candle.wasm` — Core inference engine (0 host imports, v128 SIMD, Direct-GGUF qmode=5, SuffixDecoding + Predicted Outputs, `.acstate` KV snapshots).
