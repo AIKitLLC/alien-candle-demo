@@ -27,7 +27,7 @@ Prebuilt Linux `x86_64` NVIDIA CUDA binaries (`alien-candle-linux-x86_64-cuda.ta
 ```bash
 curl -fsSLO https://github.com/AIKitLLC/alien-candle-demo/releases/download/v0.4.1/alien-candle-linux-x86_64-cuda.tar.gz
 curl -fsSLO https://github.com/AIKitLLC/alien-candle-demo/releases/download/v0.4.1/SHA256SUMS
-grep " alien-candle-linux-x86_64-cuda.tar.gz\$" SHA256SUMS | sha256sum -c -
+sha256sum -c SHA256SUMS
 tar -xzf alien-candle-linux-x86_64-cuda.tar.gz && cd alien-candle-linux-x86_64-cuda
 ./alien-candle-cuda version --json && ./alien-candle-cuda doctor --json && ./alien-candle-cuda selftest --json
 ```

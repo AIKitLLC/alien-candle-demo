@@ -143,6 +143,14 @@ jobs:
           test -f releases/SHA256SUMS
           (cd releases && sha256sum -c SHA256SUMS)
 
+      - name: Generate CUDA-only SHA256SUMS for release
+        run: |
+          rm -rf dist-cuda-release
+          mkdir -p dist-cuda-release
+          (cd releases && sha256sum alien-candle-linux-x86_64-cuda.tar.gz) > dist-cuda-release/SHA256SUMS
+          diff -u <(grep -E '  alien-candle-linux-x86_64-cuda\.tar\.gz$' releases/SHA256SUMS) dist-cuda-release/SHA256SUMS
+          test "$(wc -l < dist-cuda-release/SHA256SUMS)" -eq 1
+
       - name: Resolve and validate release tag
         id: resolve_tag
         env:
@@ -162,8 +170,10 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ steps.resolve_tag.outputs.tag }}
+          name: "${{ steps.resolve_tag.outputs.tag }} — Linux x86_64 NVIDIA CUDA"
+          make_latest: "false"
           files: |
-            releases/*.tar.gz
-            releases/SHA256SUMS
+            releases/alien-candle-linux-x86_64-cuda.tar.gz
+            dist-cuda-release/SHA256SUMS
           generate_release_notes: true
           fail_on_unmatched_files: true

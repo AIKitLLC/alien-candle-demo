@@ -26,15 +26,15 @@ The release archive is compiled inside the pinned official NVIDIA CUDA `12.8.1` 
 
 ## Download, Verify Checksums & Run
 
-Public releases are published at [AIKitLLC/alien-candle-demo/releases](https://github.com/AIKitLLC/alien-candle-demo/releases) (target release tag: `v0.4.1`; archive also committed under [`releases/alien-candle-linux-x86_64-cuda.tar.gz`](../releases/alien-candle-linux-x86_64-cuda.tar.gz) with [`releases/SHA256SUMS`](../releases/SHA256SUMS)).
+The Linux `x86_64` NVIDIA CUDA release is published under tag [`v0.4.1`](https://github.com/AIKitLLC/alien-candle-demo/releases/tag/v0.4.1) on [AIKitLLC/alien-candle-demo/releases](https://github.com/AIKitLLC/alien-candle-demo/releases) (archive also committed under [`releases/alien-candle-linux-x86_64-cuda.tar.gz`](../releases/alien-candle-linux-x86_64-cuda.tar.gz) with [`releases/SHA256SUMS`](../releases/SHA256SUMS)).
 
 ```bash
-# 1. Download archive and checksum manifest (tag v0.4.1; or replace download/v0.4.1 with latest/download)
+# 1. Download archive and CUDA-only checksum manifest from the v0.4.1 release
 curl -fsSLO https://github.com/AIKitLLC/alien-candle-demo/releases/download/v0.4.1/alien-candle-linux-x86_64-cuda.tar.gz
 curl -fsSLO https://github.com/AIKitLLC/alien-candle-demo/releases/download/v0.4.1/SHA256SUMS
 
 # 2. Verify SHA-256 digest
-grep " alien-candle-linux-x86_64-cuda.tar.gz\$" SHA256SUMS | sha256sum -c -
+sha256sum -c SHA256SUMS
 
 # 3. Extract
 tar -xzf alien-candle-linux-x86_64-cuda.tar.gz
