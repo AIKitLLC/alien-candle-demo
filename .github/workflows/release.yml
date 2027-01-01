@@ -2,9 +2,14 @@ name: Publish demo binaries
 
 on:
   workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag to create or update (e.g. v0.4.1; defaults to ref name when dispatched on a tag)"
+        required: false
+        type: string
+        default: "v0.4.1"
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   macos-mlx:
@@ -12,19 +17,24 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Check native Apple MLX version on macOS
         run: |
           (cd releases && shasum -a 256 -c SHA256SUMS)
           tar -xzf releases/alien-candle-mlx-darwin-arm64.tar.gz -C /tmp
           /tmp/alien-candle-mlx-darwin-arm64/alien-candle-mlx version
 
-  publish:
-    needs: macos-mlx
+  linux-smoke:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
 
@@ -33,6 +43,7 @@ jobs:
           test -f releases/alien-candle-browser.tar.gz
           test -f releases/alien-candle-node.tar.gz
           test -f releases/alien-candle-linux-x86_64.tar.gz
+          test -f releases/alien-candle-linux-x86_64-cuda.tar.gz
           test -f releases/alien-candle-linux-aarch64.tar.gz
           test -f releases/alien-candle-darwin-arm64.tar.gz
           test -f releases/alien-candle-mlx-darwin-arm64.tar.gz
@@ -46,6 +57,8 @@ jobs:
           /tmp/ac-rel/alien-candle-linux-x86_64/alien-candle
           tar -xzf releases/alien-candle-node.tar.gz -C /tmp/ac-rel
           node /tmp/ac-rel/alien-candle-node/scripts/ac_openai_server.mjs --synthetic --host 127.0.0.1 --port 18080 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:18080/health; then
               exit 0
@@ -55,9 +68,100 @@ jobs:
           echo "Node server failed to become healthy"
           exit 1
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Smoke-test Linux x86_64 CUDA archive (no-GPU fail-closed verification)
+        run: |
+          rm -rf /tmp/ac-cuda-rel
+          mkdir -p /tmp/ac-cuda-rel
+          tar -xzf releases/alien-candle-linux-x86_64-cuda.tar.gz -C /tmp/ac-cuda-rel
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { spawnSync } from 'node:child_process';
+
+          const root = '/tmp/ac-cuda-rel/alien-candle-linux-x86_64-cuda';
+          const bin = `${root}/alien-candle-cuda`;
+
+          const run = (args) =>
+            spawnSync(bin, args, { cwd: root, encoding: 'utf8', timeout: 30_000 });
+
+          const ver = run(['version', '--json']);
+          assert.equal(ver.signal, null, `version crashed with signal ${ver.signal}`);
+          assert.equal(ver.status, 0, `version failed: ${ver.stderr || ver.stdout}`);
+          const verJson = JSON.parse(ver.stdout);
+          assert.equal(verJson.package, 'alien-candle-linux-x86_64-cuda');
+          assert.equal(verJson.platform, 'linux-x86_64');
+          assert.ok(String(verJson.compiled_archs || '').includes('sm_75'), ver.stdout);
+          assert.ok(String(verJson.compiled_archs || '').includes('sm_120'), ver.stdout);
+
+          const doc = run(['doctor', '--json']);
+          assert.equal(doc.signal, null, `doctor crashed with signal ${doc.signal}`);
+          assert.equal(doc.status, 1, `expected doctor fail-closed exit 1, got ${doc.status}`);
+          const docJson = JSON.parse(doc.stdout);
+          assert.equal(docJson.ok, false);
+          assert.equal(docJson.device_count, 0);
+          assert.equal(docJson.sm_supported, false);
+          assert.match(String(docJson.error || ''), /no nvidia gpu|libcuda/i);
+          assert.ok(String(docJson.remediation || '').length > 0);
+
+          const st = run(['selftest', '--json']);
+          assert.equal(st.signal, null, `selftest crashed with signal ${st.signal}`);
+          assert.equal(st.status, 1, `expected selftest fail-closed exit 1, got ${st.status}`);
+          const stJson = JSON.parse(st.stdout);
+          assert.equal(stJson.ok, false);
+          assert.equal(stJson.stage, 'doctor');
+          assert.equal(stJson.doctor?.ok, false);
+          assert.match(String(stJson.doctor?.error || ''), /no nvidia gpu|libcuda/i);
+
+          for (const sub of ['doctor', 'selftest']) {
+            const plain = run([sub]);
+            assert.equal(plain.signal, null, `${sub} crashed with signal ${plain.signal}`);
+            assert.equal(plain.status, 1, `expected ${sub} fail-closed exit 1, got ${plain.status}`);
+            assert.match(`${plain.stdout}\n${plain.stderr}`, /no nvidia gpu|libcuda|fail-closed/i);
+          }
+
+          console.log('CUDA no-GPU fail-closed smoke test passed:', verJson);
+          JS
+
+  publish:
+    needs: [macos-mlx, linux-smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
+
+      - name: Verify committed archives and checksums before publishing
+        run: |
+          test -f releases/alien-candle-browser.tar.gz
+          test -f releases/alien-candle-node.tar.gz
+          test -f releases/alien-candle-linux-x86_64.tar.gz
+          test -f releases/alien-candle-linux-x86_64-cuda.tar.gz
+          test -f releases/alien-candle-linux-aarch64.tar.gz
+          test -f releases/alien-candle-darwin-arm64.tar.gz
+          test -f releases/alien-candle-mlx-darwin-arm64.tar.gz
+          test -f releases/SHA256SUMS
+          (cd releases && sha256sum -c SHA256SUMS)
+
+      - name: Resolve and validate release tag
+        id: resolve_tag
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME:-}"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid or missing release tag: '$TAG' (expected SemVer tag like v0.4.1)" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ steps.resolve_tag.outputs.tag }}
           files: |
             releases/*.tar.gz
             releases/SHA256SUMS
