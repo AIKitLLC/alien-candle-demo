@@ -14,7 +14,23 @@ Pure **Alien (`.aln`)** clone of Hugging Face **Candle** (`candle-core`, `candle
 
 ## Runnable platform packages
 
-`make release` builds downloadable archives for the browser, Node.js, Linux x86_64, Linux aarch64, macOS Apple Silicon, and an optional **Alien + Metal runtime** for macOS Apple Silicon (`alien-candle-mlx-darwin-arm64.tar.gz`, macOS 15+). The native Alien executable uses Metal for Qwen2 and Llama inference and includes a local OpenAI-compatible HTTP/SSE server, a model registry and MCP over stdio. Builds with the native Rul library can apply logits policies before sampling. Published binaries live on the public demo releases page: [AIKitLLC/alien-candle-demo/releases](https://github.com/AIKitLLC/alien-candle-demo/releases) (currently `v0.3.0`, built 2026-12-26).
+`make release` builds downloadable archives for the browser, Node.js, Linux x86_64, Linux x86_64 NVIDIA CUDA, Linux aarch64, macOS Apple Silicon, and an optional **Alien + Metal runtime** for macOS Apple Silicon (`alien-candle-mlx-darwin-arm64.tar.gz`, macOS 15+). The native Alien executable uses Metal for Qwen2 and Llama inference and includes a local OpenAI-compatible HTTP/SSE server, a model registry and MCP over stdio. Builds with the native Rul library can apply logits policies before sampling. Published binaries live on the public demo releases page: [AIKitLLC/alien-candle-demo/releases](https://github.com/AIKitLLC/alien-candle-demo/releases).
+
+## Linux x86_64 NVIDIA CUDA Runtime
+
+Prebuilt Linux `x86_64` NVIDIA CUDA binaries (`alien-candle-linux-x86_64-cuda.tar.gz`, `v0.4.0-cuda`, compiled for `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120`, and `compute_120` PTX with static `libcudart` and runtime `dlopen` `libcublas`) are packaged for public download and verification:
+
+- **Documentation, host requirements & measured GPU results:** [`docs/CUDA.md`](docs/CUDA.md)
+- **Release assets (`v0.4.1`):** [`alien-candle-linux-x86_64-cuda.tar.gz`](https://github.com/AIKitLLC/alien-candle-demo/releases/download/v0.4.1/alien-candle-linux-x86_64-cuda.tar.gz) · [`SHA256SUMS`](https://github.com/AIKitLLC/alien-candle-demo/releases/download/v0.4.1/SHA256SUMS) · [All Releases](https://github.com/AIKitLLC/alien-candle-demo/releases) (committed archive in [`releases/alien-candle-linux-x86_64-cuda.tar.gz`](releases/alien-candle-linux-x86_64-cuda.tar.gz))
+- **One-click Tesla T4 verification notebook:** [`bench/repro/colab_cuda_release_verify.ipynb`](bench/repro/colab_cuda_release_verify.ipynb) ([Open in Google Colab](https://colab.research.google.com/github/AIKitLLC/alien-candle-demo/blob/main/bench/repro/colab_cuda_release_verify.ipynb))
+
+```bash
+curl -fsSLO https://github.com/AIKitLLC/alien-candle-demo/releases/download/v0.4.1/alien-candle-linux-x86_64-cuda.tar.gz
+curl -fsSLO https://github.com/AIKitLLC/alien-candle-demo/releases/download/v0.4.1/SHA256SUMS
+grep " alien-candle-linux-x86_64-cuda.tar.gz\$" SHA256SUMS | sha256sum -c -
+tar -xzf alien-candle-linux-x86_64-cuda.tar.gz && cd alien-candle-linux-x86_64-cuda
+./alien-candle-cuda version --json && ./alien-candle-cuda doctor --json && ./alien-candle-cuda selftest --json
+```
 
 ## Architecture (Strictly Acyclic Pure Core `--caps none` + Thin Effect Boundaries)
 
