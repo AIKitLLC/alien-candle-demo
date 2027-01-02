@@ -318,3 +318,8 @@ make demo               # Run F32 + Q8_0 SyntheticLlama demo
 - **Wave 36 Datacenter Serving & LIVE Colab Tesla T4 (`sm_75`, 0 stack / 0 spills):** `C=32` soak `1,335–1,389 req/s` (`Goodput SLA=100.0%`), tiled 1-weight-read `Q4` GEMM **`B=32: 34,463.4 tok/s` (`18.79×` vs naive)**, Prefix Cache **`4.22×`**, `TP=2` Ring AllReduce **`68.3 GB/s`**.
 - **Wave 39 HFT 10-Axis (`--ingress shm` + `ACW1` Binary Wire):** **`#1` HFT Overall (`85.44`)** vs `TensorRT-LLM (83.40)` & `llama.cpp (77.98)`; POSIX SHM (`spin=50`) **`979k–1.17M req/s` (`p50=1 µs, p99.9=10–12 µs`)**; JS SHM Bridge **`451k–502k req/s` (`p50=0.607 µs`)**. *(Competitor HFT cells are `published_arch_audit`; local POSIX SHM, not RDMA/DPDK yet.)*
 - **Wave 36/37 30-Axis Refresh:** **`#2` Balanced (`82.83`)**, **`#1` Single-GPU Long-Ctx (`88.69`)**, **`#1` Edge/Browser/Safety (`89.67`)**, **`#6` Datacenter (`75.09`, `+3.29` vs W27)**, **`#6` Mainstream (`75.64`)**, `12/30` `#1` axes. Also added **Qwen3-Embedding-0.6B CPU** (`#134`) & **SM120 pipelined `m16n8k32` INT8 MMQ** (`#131`).
+
+## More from AI Kit
+
+- [rul-sqlite](https://github.com/AIKitLLC/rul-sqlite): Rust columnar analytics and SQLite-inspired embedded SQL engine for native and WebAssembly.
+- [Game & Product Design Skills](https://aikitllc.github.io/game-product-design-skills/): an open skill pack that gives coding agents (Claude Code, Cursor, Codex) game tactics, player psychology, economy, polish, map and 3D design knowledge. Install with `npx skills add AIKitLLC/game-product-design-skills`.
