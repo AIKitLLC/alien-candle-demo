@@ -667,6 +667,443 @@ function projectionSource(pipe, mode) {
   return binding + WGSL_SHADERS[pipe].replace(WGSL_GEMV_REDUCE, reduction);
 }
 
+// Fast multi-row-per-thread (8 lanes/row, workgroup_size 64) core-1.0 WGSL GEMV
+// kernels for quantized matrices. Reads aligned 32-bit weight words and reuses
+// vec4<f32> activation loads across 2 rows (rows < 8192) or 4 rows (rows >= 8192)
+// to reach ~860-902 GB/s on RTX 5080 (up to 4.0x faster than 1-byte loads).
+// Exported WGSL_SHADERS remain unchanged (4 rows/wg) for direct callers.
+// Use 8-lane word loads (1 row/thread) for 1024..2047-row K/V projections on
+// Q4_0/Q4_1/Q4_K/Q6_K (1.17x-1.25x cold on RTX 5080); keep base 4-rows/wg for
+// Q8_0 below 2048 rows and all matrices under 1024 rows.
+function fastGemvRowsPerThread(pipe, rows, cols) {
+  if (rows < 1024 || cols <= 0) return 0;
+  if (pipe === 'gemv_q4_0' || pipe === 'gemv_q8_0') {
+    if ((cols & 63) !== 0) return 0;
+  } else if (pipe === 'gemv_q4_1') {
+    if ((cols & 31) !== 0) return 0;
+  } else if (pipe === 'gemv_q4_k' || pipe === 'gemv_q6_k') {
+    if ((cols & 255) !== 0) return 0;
+  } else {
+    return 0;
+  }
+  if (rows < 2048) return pipe === 'gemv_q8_0' ? 0 : 1;
+  return rows >= 8192 ? 4 : 2;
+}
+
+function rmsnormVec4Source() {
+  return /* wgsl */ `
+struct Params { n: u32, eps: f32, pad0: u32, pad1: u32, };
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> weight: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> out: array<vec4<f32>>;
+var<workgroup> shared_sum: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let n4 = params.n >> 2u;
+  var acc: f32 = 0.0;
+  var i = tid;
+  while (i < n4) { let v = x[i]; acc = acc + dot(v, v); i = i + 256u; }
+  shared_sum[tid] = acc;
+  workgroupBarrier();
+  if (tid < 128u) { shared_sum[tid] = shared_sum[tid] + shared_sum[tid + 128u]; } workgroupBarrier();
+  if (tid < 64u)  { shared_sum[tid] = shared_sum[tid] + shared_sum[tid + 64u];  } workgroupBarrier();
+  if (tid < 32u)  { shared_sum[tid] = shared_sum[tid] + shared_sum[tid + 32u];  } workgroupBarrier();
+  if (tid < 16u)  { shared_sum[tid] = shared_sum[tid] + shared_sum[tid + 16u];  } workgroupBarrier();
+  if (tid < 8u)   { shared_sum[tid] = shared_sum[tid] + shared_sum[tid + 8u];   } workgroupBarrier();
+  if (tid < 4u)   { shared_sum[tid] = shared_sum[tid] + shared_sum[tid + 4u];   } workgroupBarrier();
+  if (tid < 2u)   { shared_sum[tid] = shared_sum[tid] + shared_sum[tid + 2u];   } workgroupBarrier();
+  let inv_rms = inverseSqrt((shared_sum[0] + shared_sum[1]) / f32(params.n) + params.eps);
+  i = tid;
+  while (i < n4) { out[i] = x[i] * inv_rms * weight[i]; i = i + 256u; }
+}`;
+}
+
+function fusedSwigluQ4_0Source(rowsPerThread) {
+  const rList = Array.from({ length: rowsPerThread }, (_, r) => r);
+  return /* wgsl */ `
+struct Params { rows: u32, cols: u32, wg_x: u32, pad0: u32, };
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_gate: array<u32>;
+@group(0) @binding(3) var<storage, read> w_up: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+var<workgroup> pg: array<f32, 64>;
+var<workgroup> pu: array<f32, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x; let sub_row = tid >> 3u; let lane = tid & 7u;
+  let row0 = ((wgid.y * params.wg_x + wgid.x) * 8u + sub_row) * ${rowsPerThread}u;
+  let np = params.cols >> 6u; let row_wi = np * 9u; let m = 0x0f0f0f0fu;
+  ${rList.map(r => `let v${r} = row0 + ${r}u < params.rows; var g${r}: f32 = 0.0; var u${r}: f32 = 0.0;`).join(' ')}
+  var p = lane;
+  while (p < np) {
+    let xb = p << 4u;
+    let x0 = x[xb]; let x1 = x[xb+1u]; let x2 = x[xb+2u]; let x3 = x[xb+3u];
+    let x4 = x[xb+4u]; let x5 = x[xb+5u]; let x6 = x[xb+6u]; let x7 = x[xb+7u];
+    let sv0 = (x0+x1)+(x2+x3)+(x4+x5)+(x6+x7); let sx0 = sv0.x+sv0.y+sv0.z+sv0.w;
+    let y0 = x[xb+8u]; let y1 = x[xb+9u]; let y2 = x[xb+10u]; let y3 = x[xb+11u];
+    let y4 = x[xb+12u]; let y5 = x[xb+13u]; let y6 = x[xb+14u]; let y7 = x[xb+15u];
+    let sv1 = (y0+y1)+(y2+y3)+(y4+y5)+(y6+y7); let sx1 = sv1.x+sv1.y+sv1.z+sv1.w;
+    ${rList.map(r => `if (v${r}) {
+      let wi = (row0 + ${r}u) * row_wi + p * 9u;
+      {
+        let w0=w_gate[wi];let w1=w_gate[wi+1u];let w2=w_gate[wi+2u];let w3=w_gate[wi+3u];let w4=w_gate[wi+4u];let w5=w_gate[wi+5u];let w6=w_gate[wi+6u];let w7=w_gate[wi+7u];let w8=w_gate[wi+8u];
+        let d0=unpack2x16float(w0).x;let d1=unpack2x16float(w4>>16u).x;
+        let q0=(w0>>16u)|(w1<<16u);let q1=(w1>>16u)|(w2<<16u);let q2=(w2>>16u)|(w3<<16u);let q3=(w3>>16u)|(w4<<16u);
+        let sq0=dot(unpack4x8unorm(q0&m),x0)+dot(unpack4x8unorm((q0>>4u)&m),x4)+dot(unpack4x8unorm(q1&m),x1)+dot(unpack4x8unorm((q1>>4u)&m),x5)+dot(unpack4x8unorm(q2&m),x2)+dot(unpack4x8unorm((q2>>4u)&m),x6)+dot(unpack4x8unorm(q3&m),x3)+dot(unpack4x8unorm((q3>>4u)&m),x7);
+        let sq1=dot(unpack4x8unorm(w5&m),y0)+dot(unpack4x8unorm((w5>>4u)&m),y4)+dot(unpack4x8unorm(w6&m),y1)+dot(unpack4x8unorm((w6>>4u)&m),y5)+dot(unpack4x8unorm(w7&m),y2)+dot(unpack4x8unorm((w7>>4u)&m),y6)+dot(unpack4x8unorm(w8&m),y3)+dot(unpack4x8unorm((w8>>4u)&m),y7);
+        g${r} = g${r} + d0*(sq0*255.0-8.0*sx0)+d1*(sq1*255.0-8.0*sx1);
+      }
+      {
+        let w0=w_up[wi];let w1=w_up[wi+1u];let w2=w_up[wi+2u];let w3=w_up[wi+3u];let w4=w_up[wi+4u];let w5=w_up[wi+5u];let w6=w_up[wi+6u];let w7=w_up[wi+7u];let w8=w_up[wi+8u];
+        let d0=unpack2x16float(w0).x;let d1=unpack2x16float(w4>>16u).x;
+        let q0=(w0>>16u)|(w1<<16u);let q1=(w1>>16u)|(w2<<16u);let q2=(w2>>16u)|(w3<<16u);let q3=(w3>>16u)|(w4<<16u);
+        let sq0=dot(unpack4x8unorm(q0&m),x0)+dot(unpack4x8unorm((q0>>4u)&m),x4)+dot(unpack4x8unorm(q1&m),x1)+dot(unpack4x8unorm((q1>>4u)&m),x5)+dot(unpack4x8unorm(q2&m),x2)+dot(unpack4x8unorm((q2>>4u)&m),x6)+dot(unpack4x8unorm(q3&m),x3)+dot(unpack4x8unorm((q3>>4u)&m),x7);
+        let sq1=dot(unpack4x8unorm(w5&m),y0)+dot(unpack4x8unorm((w5>>4u)&m),y4)+dot(unpack4x8unorm(w6&m),y1)+dot(unpack4x8unorm((w6>>4u)&m),y5)+dot(unpack4x8unorm(w7&m),y2)+dot(unpack4x8unorm((w7>>4u)&m),y6)+dot(unpack4x8unorm(w8&m),y3)+dot(unpack4x8unorm((w8>>4u)&m),y7);
+        u${r} = u${r} + d0*(sq0*255.0-8.0*sx0)+d1*(sq1*255.0-8.0*sx1);
+      }
+    }`).join('\n    ')}
+    p = p + 8u;
+  }
+  ${rList.map(r => `  pg[tid] = g${r}; pu[tid] = u${r};
+  workgroupBarrier();
+  if (lane < 4u) { pg[tid] = pg[tid] + pg[tid + 4u]; pu[tid] = pu[tid] + pu[tid + 4u]; }
+  workgroupBarrier();
+  if (lane < 2u) { pg[tid] = pg[tid] + pg[tid + 2u]; pu[tid] = pu[tid] + pu[tid + 2u]; }
+  workgroupBarrier();
+  if (lane == 0u && v${r}) {
+    let gv = pg[tid] + pg[tid + 1u];
+    let uv = pu[tid] + pu[tid + 1u];
+    out[row0 + ${r}u] = (gv / (1.0 + exp(-gv))) * uv;
+  }${r + 1 < rowsPerThread ? '\n  workgroupBarrier();' : ''}`).join('\n')}
+}`;
+}
+
+function calcFastGemvDispatch(rows, rowsPerThread) {
+  const nWg = Math.ceil(rows / (8 * rowsPerThread));
+  const wgX = Math.min(nWg, 65535);
+  const wgY = Math.ceil(nWg / wgX);
+  return { wgX, wgY };
+}
+
+function fastGemvPipeName(base, rowsPerThread, mode = '') {
+  return `${base}_f${rowsPerThread}${mode ? '_' + mode : ''}`;
+}
+
+function fastGemvReduction(rowsPerThread, mode) {
+  const store = mode === 'bias' ? 'sum + bias[slot]' : mode === 'residual' ? 'out[slot] + sum' : 'sum';
+  const blocks = [];
+  for (let r = 0; r < rowsPerThread; r++) {
+    blocks.push(`  partials[tid] = acc${r};
+  workgroupBarrier();
+  if (lane < 4u) { partials[tid] = partials[tid] + partials[tid + 4u]; }
+  workgroupBarrier();
+  if (lane < 2u) { partials[tid] = partials[tid] + partials[tid + 2u]; }
+  workgroupBarrier();
+  if (lane == 0u && v${r}) {
+    let slot = row0 + ${r}u;
+    let sum = partials[tid] + partials[tid + 1u];
+    out[slot] = ${store};
+  }${r + 1 < rowsPerThread ? '\n  workgroupBarrier();' : ''}`);
+  }
+  return blocks.join('\n');
+}
+
+function fastGemvSource(base, rowsPerThread, mode = '') {
+  const binding = mode === 'bias' ? '@group(0) @binding(4) var<storage, read> bias: array<f32>;\n' : '';
+  const hdr = `${binding}struct Params {
+  rows: u32,
+  cols: u32,
+  wg_x: u32,
+  pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_bytes: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+var<workgroup> partials: array<f32, 64>;
+`;
+  const rList = Array.from({ length: rowsPerThread }, (_, r) => r);
+  const vDecls = rList.map(r => `let v${r} = row0 + ${r}u < params.rows;`).join(' ');
+  const accDecls = rList.map(r => `var acc${r}: f32 = 0.0;`).join(' ');
+  const red = fastGemvReduction(rowsPerThread, mode);
+
+  if (base === 'gemv_q4_0') {
+    const rowCalls = rList.map(r => `    if (v${r}) {
+      let wi = (row0 + ${r}u) * row_wi + p * 9u;
+      let w0 = w_bytes[wi]; let w1 = w_bytes[wi+1u]; let w2 = w_bytes[wi+2u];
+      let w3 = w_bytes[wi+3u]; let w4 = w_bytes[wi+4u]; let w5 = w_bytes[wi+5u];
+      let w6 = w_bytes[wi+6u]; let w7 = w_bytes[wi+7u]; let w8 = w_bytes[wi+8u];
+      let d0 = unpack2x16float(w0).x;
+      let d1 = unpack2x16float(w4 >> 16u).x;
+      let q00 = (w0 >> 16u) | (w1 << 16u); let q01 = (w1 >> 16u) | (w2 << 16u);
+      let q02 = (w2 >> 16u) | (w3 << 16u); let q03 = (w3 >> 16u) | (w4 << 16u);
+      let sq0 = dot(unpack4x8unorm(q00 & m), x0) + dot(unpack4x8unorm((q00 >> 4u) & m), x4)
+              + dot(unpack4x8unorm(q01 & m), x1) + dot(unpack4x8unorm((q01 >> 4u) & m), x5)
+              + dot(unpack4x8unorm(q02 & m), x2) + dot(unpack4x8unorm((q02 >> 4u) & m), x6)
+              + dot(unpack4x8unorm(q03 & m), x3) + dot(unpack4x8unorm((q03 >> 4u) & m), x7);
+      let sq1 = dot(unpack4x8unorm(w5 & m), y0) + dot(unpack4x8unorm((w5 >> 4u) & m), y4)
+              + dot(unpack4x8unorm(w6 & m), y1) + dot(unpack4x8unorm((w6 >> 4u) & m), y5)
+              + dot(unpack4x8unorm(w7 & m), y2) + dot(unpack4x8unorm((w7 >> 4u) & m), y6)
+              + dot(unpack4x8unorm(w8 & m), y3) + dot(unpack4x8unorm((w8 >> 4u) & m), y7);
+      acc${r} = acc${r} + d0 * (sq0 * 255.0 - 8.0 * sx0) + d1 * (sq1 * 255.0 - 8.0 * sx1);
+    }`).join('\n');
+    return hdr + /* wgsl */ `
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let sub_row = tid >> 3u;
+  let lane = tid & 7u;
+  let row0 = ((wgid.y * params.wg_x + wgid.x) * 8u + sub_row) * ${rowsPerThread}u;
+  let np = params.cols >> 6u;
+  let row_wi = np * 9u;
+  ${vDecls}
+  ${accDecls}
+  let m = 0x0f0f0f0fu;
+  var p = lane;
+  while (p < np) {
+    let xb = p << 4u;
+    let x0 = x[xb]; let x1 = x[xb+1u]; let x2 = x[xb+2u]; let x3 = x[xb+3u];
+    let x4 = x[xb+4u]; let x5 = x[xb+5u]; let x6 = x[xb+6u]; let x7 = x[xb+7u];
+    let sv0 = (x0+x1)+(x2+x3)+(x4+x5)+(x6+x7); let sx0 = sv0.x+sv0.y+sv0.z+sv0.w;
+    let y0 = x[xb+8u]; let y1 = x[xb+9u]; let y2 = x[xb+10u]; let y3 = x[xb+11u];
+    let y4 = x[xb+12u]; let y5 = x[xb+13u]; let y6 = x[xb+14u]; let y7 = x[xb+15u];
+    let sv1 = (y0+y1)+(y2+y3)+(y4+y5)+(y6+y7); let sx1 = sv1.x+sv1.y+sv1.z+sv1.w;
+${rowCalls}
+    p = p + 8u;
+  }
+${red}
+}`;
+  }
+
+  if (base === 'gemv_q4_1') {
+    const rowCalls = rList.map(r => `    if (v${r}) { acc${r} = acc${r} + dot_q4_1((row0 + ${r}u) * row_wi + bo, x0, x1, x2, x3, x4, x5, x6, x7, sx); }`).join('\n');
+    return hdr + /* wgsl */ `
+fn dot_q4_1(wi: u32, x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec4<f32>,
+            x4: vec4<f32>, x5: vec4<f32>, x6: vec4<f32>, x7: vec4<f32>, sx: f32) -> f32 {
+  let dm = unpack2x16float(w_bytes[wi]);
+  let q0 = w_bytes[wi+1u]; let q1 = w_bytes[wi+2u]; let q2 = w_bytes[wi+3u]; let q3 = w_bytes[wi+4u];
+  let m = 0x0f0f0f0fu;
+  let sq = dot(unpack4x8unorm(q0 & m), x0) + dot(unpack4x8unorm((q0 >> 4u) & m), x4)
+         + dot(unpack4x8unorm(q1 & m), x1) + dot(unpack4x8unorm((q1 >> 4u) & m), x5)
+         + dot(unpack4x8unorm(q2 & m), x2) + dot(unpack4x8unorm((q2 >> 4u) & m), x6)
+         + dot(unpack4x8unorm(q3 & m), x3) + dot(unpack4x8unorm((q3 >> 4u) & m), x7);
+  return dm.x * (sq * 255.0) + dm.y * sx;
+}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let sub_row = tid >> 3u;
+  let lane = tid & 7u;
+  let row0 = ((wgid.y * params.wg_x + wgid.x) * 8u + sub_row) * ${rowsPerThread}u;
+  let nb = params.cols >> 5u;
+  let row_wi = nb * 5u;
+  ${vDecls}
+  ${accDecls}
+  var b = lane;
+  while (b < nb) {
+    let xb = b << 3u;
+    let x0 = x[xb]; let x1 = x[xb+1u]; let x2 = x[xb+2u]; let x3 = x[xb+3u];
+    let x4 = x[xb+4u]; let x5 = x[xb+5u]; let x6 = x[xb+6u]; let x7 = x[xb+7u];
+    let sv = (x0+x1)+(x2+x3)+(x4+x5)+(x6+x7); let sx = sv.x+sv.y+sv.z+sv.w;
+    let bo = b * 5u;
+${rowCalls}
+    b = b + 8u;
+  }
+${red}
+}`;
+  }
+
+  if (base === 'gemv_q8_0') {
+    const rowCalls = rList.map(r => `    if (v${r}) { acc${r} = acc${r} + dot_q8_0((row0 + ${r}u) * rb + bo, x0, x1, x2, x3, x4, x5, x6, x7); }`).join('\n');
+    return hdr + /* wgsl */ `
+fn unpack4i8(w: u32) -> vec4<f32> {
+  let u = vec4<u32>(w & 255u, (w >> 8u) & 255u, (w >> 16u) & 255u, w >> 24u);
+  return vec4<f32>((bitcast<vec4<i32>>(u << vec4<u32>(24u))) >> vec4<u32>(24u));
+}
+fn dot_q8_0(boff: u32, x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec4<f32>,
+            x4: vec4<f32>, x5: vec4<f32>, x6: vec4<f32>, x7: vec4<f32>) -> f32 {
+  let wi = boff >> 2u;
+  if ((boff & 2u) == 0u) {
+    let w0 = w_bytes[wi]; let w1 = w_bytes[wi+1u]; let w2 = w_bytes[wi+2u]; let w3 = w_bytes[wi+3u];
+    let w4 = w_bytes[wi+4u]; let w5 = w_bytes[wi+5u]; let w6 = w_bytes[wi+6u]; let w7 = w_bytes[wi+7u]; let w8 = w_bytes[wi+8u];
+    let d = unpack2x16float(w0).x;
+    let s = dot(unpack4i8((w0 >> 16u) | (w1 << 16u)), x0)
+          + dot(unpack4i8((w1 >> 16u) | (w2 << 16u)), x1)
+          + dot(unpack4i8((w2 >> 16u) | (w3 << 16u)), x2)
+          + dot(unpack4i8((w3 >> 16u) | (w4 << 16u)), x3)
+          + dot(unpack4i8((w4 >> 16u) | (w5 << 16u)), x4)
+          + dot(unpack4i8((w5 >> 16u) | (w6 << 16u)), x5)
+          + dot(unpack4i8((w6 >> 16u) | (w7 << 16u)), x6)
+          + dot(unpack4i8((w7 >> 16u) | (w8 << 16u)), x7);
+    return d * s;
+  }
+  let d = unpack2x16float(w_bytes[wi] >> 16u).x;
+  let s = dot(unpack4i8(w_bytes[wi+1u]), x0)
+        + dot(unpack4i8(w_bytes[wi+2u]), x1)
+        + dot(unpack4i8(w_bytes[wi+3u]), x2)
+        + dot(unpack4i8(w_bytes[wi+4u]), x3)
+        + dot(unpack4i8(w_bytes[wi+5u]), x4)
+        + dot(unpack4i8(w_bytes[wi+6u]), x5)
+        + dot(unpack4i8(w_bytes[wi+7u]), x6)
+        + dot(unpack4i8(w_bytes[wi+8u]), x7);
+  return d * s;
+}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let sub_row = tid >> 3u;
+  let lane = tid & 7u;
+  let row0 = ((wgid.y * params.wg_x + wgid.x) * 8u + sub_row) * ${rowsPerThread}u;
+  let nb = params.cols >> 5u;
+  let rb = nb * 34u;
+  ${vDecls}
+  ${accDecls}
+  var b = lane;
+  while (b < nb) {
+    let xb = b << 3u;
+    let x0 = x[xb]; let x1 = x[xb+1u]; let x2 = x[xb+2u]; let x3 = x[xb+3u];
+    let x4 = x[xb+4u]; let x5 = x[xb+5u]; let x6 = x[xb+6u]; let x7 = x[xb+7u];
+    let bo = b * 34u;
+${rowCalls}
+    b = b + 8u;
+  }
+${red}
+}`;
+  }
+
+  if (base === 'gemv_q4_k') {
+    const rowCalls = rList.map(r => `    if (v${r}) { acc${r} = acc${r} + dot_q4_k_slice((row0 + ${r}u) * row_wi + bo, g, a0,a1,a2,a3,a4,a5,a6,a7,sxa, c0,c1,c2,c3,c4,c5,c6,c7,sxc); }`).join('\n');
+    return hdr + /* wgsl */ `
+fn k4_s(s0: u32, s1: u32, s2: u32, j: u32) -> vec2<f32> {
+  var sc: u32; var mn: u32;
+  if (j < 4u) {
+    let sh = j * 8u;
+    sc = (s0 >> sh) & 63u;
+    mn = (s1 >> sh) & 63u;
+  } else {
+    let sh = (j - 4u) * 8u;
+    let m4 = (s2 >> sh) & 0xffu;
+    sc = (m4 & 15u) | (((s0 >> sh) & 0xc0u) >> 2u);
+    mn = (m4 >> 4u) | (((s1 >> sh) & 0xc0u) >> 2u);
+  }
+  return vec2<f32>(f32(sc), f32(mn));
+}
+fn dot_q4_k_slice(bwi: u32, g: u32,
+  a0: vec4<f32>, a1: vec4<f32>, a2: vec4<f32>, a3: vec4<f32>, a4: vec4<f32>, a5: vec4<f32>, a6: vec4<f32>, a7: vec4<f32>, sxa: f32,
+  c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, c3: vec4<f32>, c4: vec4<f32>, c5: vec4<f32>, c6: vec4<f32>, c7: vec4<f32>, sxc: f32) -> f32 {
+  let dm = unpack2x16float(w_bytes[bwi]);
+  let s0 = w_bytes[bwi+1u]; let s1 = w_bytes[bwi+2u]; let s2 = w_bytes[bwi+3u];
+  let idx = g << 1u;
+  let sm1 = k4_s(s0, s1, s2, idx);
+  let sm2 = k4_s(s0, s1, s2, idx + 1u);
+  let qwi = bwi + 4u + (g << 3u);
+  let q0 = w_bytes[qwi]; let q1 = w_bytes[qwi+1u]; let q2 = w_bytes[qwi+2u]; let q3 = w_bytes[qwi+3u];
+  let q4 = w_bytes[qwi+4u]; let q5 = w_bytes[qwi+5u]; let q6 = w_bytes[qwi+6u]; let q7 = w_bytes[qwi+7u];
+  let m = 0x0f0f0f0fu;
+  let sq1 = dot(unpack4x8unorm(q0 & m), a0) + dot(unpack4x8unorm(q1 & m), a1)
+          + dot(unpack4x8unorm(q2 & m), a2) + dot(unpack4x8unorm(q3 & m), a3)
+          + dot(unpack4x8unorm(q4 & m), a4) + dot(unpack4x8unorm(q5 & m), a5)
+          + dot(unpack4x8unorm(q6 & m), a6) + dot(unpack4x8unorm(q7 & m), a7);
+  let sq2 = dot(unpack4x8unorm((q0 >> 4u) & m), c0) + dot(unpack4x8unorm((q1 >> 4u) & m), c1)
+          + dot(unpack4x8unorm((q2 >> 4u) & m), c2) + dot(unpack4x8unorm((q3 >> 4u) & m), c3)
+          + dot(unpack4x8unorm((q4 >> 4u) & m), c4) + dot(unpack4x8unorm((q5 >> 4u) & m), c5)
+          + dot(unpack4x8unorm((q6 >> 4u) & m), c6) + dot(unpack4x8unorm((q7 >> 4u) & m), c7);
+  return (dm.x * sm1.x * (sq1 * 255.0) - dm.y * sm1.y * sxa)
+       + (dm.x * sm2.x * (sq2 * 255.0) - dm.y * sm2.y * sxc);
+}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let sub_row = tid >> 3u;
+  let lane = tid & 7u;
+  let row0 = ((wgid.y * params.wg_x + wgid.x) * 8u + sub_row) * ${rowsPerThread}u;
+  let nb = params.cols >> 8u;
+  let total_g = nb * 4u;
+  let row_wi = nb * 36u;
+  ${vDecls}
+  ${accDecls}
+  var sg = lane;
+  while (sg < total_g) {
+    let b = sg >> 2u; let g = sg & 3u;
+    let xa = (b << 6u) + (g << 4u);
+    let xc = xa + 8u;
+    let a0 = x[xa]; let a1 = x[xa+1u]; let a2 = x[xa+2u]; let a3 = x[xa+3u];
+    let a4 = x[xa+4u]; let a5 = x[xa+5u]; let a6 = x[xa+6u]; let a7 = x[xa+7u];
+    let sva = (a0+a1)+(a2+a3)+(a4+a5)+(a6+a7); let sxa = sva.x+sva.y+sva.z+sva.w;
+    let c0 = x[xc]; let c1 = x[xc+1u]; let c2 = x[xc+2u]; let c3 = x[xc+3u];
+    let c4 = x[xc+4u]; let c5 = x[xc+5u]; let c6 = x[xc+6u]; let c7 = x[xc+7u];
+    let svc = (c0+c1)+(c2+c3)+(c4+c5)+(c6+c7); let sxc = svc.x+svc.y+svc.z+svc.w;
+    let bo = b * 36u;
+${rowCalls}
+    sg = sg + 8u;
+  }
+${red}
+}`;
+  }
+
+  // gemv_q6_k
+  const rowCalls = rList.map(r => `    if (v${r}) { acc${r} = acc${r} + dot_q6_k_chunk((row0 + ${r}u) * rb + bo, half, k, x0, x1, x2, x3); }`).join('\n');
+  return hdr + /* wgsl */ `
+fn r32(boff: u32) -> u32 {
+  let wi = boff >> 2u;
+  return select((w_bytes[wi] >> 16u) | (w_bytes[wi+1u] << 16u), w_bytes[wi], (boff & 2u) == 0u);
+}
+fn rf16(boff: u32) -> f32 {
+  let wi = boff >> 2u;
+  return unpack2x16float(w_bytes[wi] >> ((boff & 2u) * 8u)).x;
+}
+fn si8(u: u32) -> f32 {
+  return f32((bitcast<i32>(u << 24u)) >> 24u);
+}
+fn dot_q6_k_chunk(boff: u32, half: u32, k: u32, x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec4<f32>) -> f32 {
+  let d = rf16(boff + 208u);
+  let o = k << 2u;
+  let ql0w = r32(boff + half * 64u + o);
+  let ql1w = r32(boff + half * 64u + 32u + o);
+  let qhw = r32(boff + 128u + half * 32u + o);
+  let sc0w = r32(boff + 192u + half * 8u);
+  let sc1w = r32(boff + 192u + half * 8u + 4u);
+  let sl = select(0u, 8u, k >= 4u);
+  let s0 = si8(sc0w >> sl);
+  let s1 = si8(sc0w >> (16u + sl));
+  let s2 = si8(sc1w >> sl);
+  let s3 = si8(sc1w >> (16u + sl));
+  let m0 = 0x0f0f0f0fu; let m3 = 0x03030303u;
+  let q1 = vec4<f32>(unpack4x8unorm((ql0w & m0) | ((qhw & m3) << 4u))) * 255.0 - vec4<f32>(32.0);
+  let q2 = vec4<f32>(unpack4x8unorm((ql1w & m0) | (((qhw >> 2u) & m3) << 4u))) * 255.0 - vec4<f32>(32.0);
+  let q3 = vec4<f32>(unpack4x8unorm(((ql0w >> 4u) & m0) | (((qhw >> 4u) & m3) << 4u))) * 255.0 - vec4<f32>(32.0);
+  let q4 = vec4<f32>(unpack4x8unorm(((ql1w >> 4u) & m0) | (((qhw >> 6u) & m3) << 4u))) * 255.0 - vec4<f32>(32.0);
+  return d * (s0 * dot(q1, x0) + s1 * dot(q2, x1) + s2 * dot(q3, x2) + s3 * dot(q4, x3));
+}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let sub_row = tid >> 3u;
+  let lane = tid & 7u;
+  let row0 = ((wgid.y * params.wg_x + wgid.x) * 8u + sub_row) * ${rowsPerThread}u;
+  let nb = params.cols >> 8u;
+  let total_c = nb * 16u;
+  let rb = nb * 210u;
+  ${vDecls}
+  ${accDecls}
+  var sc = lane;
+  while (sc < total_c) {
+    let b = sc >> 4u;
+    let half = (sc >> 3u) & 1u;
+    let k = sc & 7u;
+    let xb = (b << 6u) + (half << 5u) + k;
+    let x0 = x[xb]; let x1 = x[xb + 8u]; let x2 = x[xb + 16u]; let x3 = x[xb + 24u];
+    let bo = b * 210u;
+${rowCalls}
+    sc = sc + 8u;
+  }
+${red}
+}`;
+}
+
 const WGSL_BYTE_HELPERS = /* wgsl */ `
 fn read_u8(byte_idx: u32) -> u32 {
   let word = w_bytes[byte_idx >> 2u];
@@ -846,7 +1283,7 @@ export function attentionPartitions(length, headDim) {
 
 // In penalty mode reserve 64 (id, score) pairs for the history, then emit
 // one winner per workgroup. Ordinary argmax still emits only the winning ID.
-function argmaxSource(pairs) {
+function argmaxSource(pairs, dense = false) {
   return /* wgsl */ `
 struct Params {
   n: u32,
@@ -855,8 +1292,12 @@ struct Params {
   pad2: u32,
 };
 @group(0) @binding(0) var<uniform> params: Params;
+${dense ? `
+@group(0) @binding(1) var<storage, read> mask_words: array<u32>;
+@group(0) @binding(2) var<storage, read_write> logits: array<f32>;
+@group(0) @binding(3) var<storage, read_write> result: array<u32>;` : `
 @group(0) @binding(1) var<storage, read> logits: array<f32>;
-@group(0) @binding(2) var<storage, read_write> result: array<u32>;
+@group(0) @binding(2) var<storage, read_write> result: array<u32>;`}
 
 var<workgroup> best_val: array<f32, 256>;
 var<workgroup> best_idx: array<u32, 256>;
@@ -870,7 +1311,13 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>,
   var mi: u32 = 0u;
   var i = group.x * 256u + tid;
   while (i < params.n) {
-    let v = logits[i];
+    ${dense ? `
+    let word = i >> 5u;
+    let allowed = word < params.pad0 && (mask_words[word] & (1u << (i & 31u))) != 0u;
+    let v = select(-1e30, logits[i], allowed);
+    // The merge reads scores by ID. Only a new lane maximum can reach
+    // it, so each lane writes at most one excluded score.
+    if (!allowed && v > mv) { logits[i] = v; }` : 'let v = logits[i];'}
     if (v > mv) {
       mv = v;
       mi = i;
@@ -1989,26 +2436,53 @@ function siftCandidate(heap, i) {
 
 const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
+// The radix passes are synchronous and use private typed arrays only.
+// Reuse one fixed 8 KiB counter table per module, never the input scores.
+let radixCounts;
+
+// Permuting IDs changes traversal order, never byte frequencies. Count all
+// digits while the input IDs still visit probabilities in ascending order.
+function probabilityHistograms(bytes, ids) {
+  const hist = radixCounts ??= new Uint32Array(8 * 256);
+  hist.fill(0);
+  for (let i = 0; i < ids.length; i++) {
+    const at = ids[i] * 8;
+    hist[bytes[at]]++;
+    hist[256 + bytes[at + 1]]++;
+    hist[512 + bytes[at + 2]]++;
+    hist[768 + bytes[at + 3]]++;
+    hist[1024 + bytes[at + 4]]++;
+    hist[1280 + bytes[at + 5]]++;
+    hist[1536 + bytes[at + 6]]++;
+    hist[1792 + bytes[at + 7]]++;
+  }
+  return hist;
+}
+
 // Nonnegative finite Float64 probabilities sort by their unsigned bit patterns.
 // Stable descending byte passes preserve ascending token IDs on exact ties.
 function radixProbabilities(probs, ids) {
   const bytes = new Uint8Array(probs.buffer);
-  const offsets = new Uint32Array(256);
+  const hist = ids.length >= 1024 ? probabilityHistograms(bytes, ids) : null;
+  const offsets = hist ?? new Uint32Array(256);
   let scratch = new Uint32Array(ids.length);
   for (let pass = 0; pass < 8; pass++) {
     const b = LITTLE_ENDIAN ? pass : 7 - pass;
-    offsets.fill(0);
-    for (let j = 0; j < ids.length; j++) offsets[bytes[ids[j] * 8 + b]]++;
-    if (offsets[bytes[ids[0] * 8 + b]] === ids.length) continue;
+    const base = hist ? b * 256 : 0;
+    if (!hist) {
+      offsets.fill(0);
+      for (let j = 0; j < ids.length; j++) offsets[bytes[ids[j] * 8 + b]]++;
+    }
+    if (offsets[base + bytes[ids[0] * 8 + b]] === ids.length) continue;
     let start = 0;
-    for (let d = 255; d >= 0; d--) {
+    for (let d = base + 255; d >= base; d--) {
       const count = offsets[d];
       offsets[d] = start;
       start += count;
     }
     for (let j = 0; j < ids.length; j++) {
       const id = ids[j];
-      scratch[offsets[bytes[id * 8 + b]]++] = id;
+      scratch[offsets[base + bytes[id * 8 + b]]++] = id;
     }
     const swap = ids;
     ids = scratch;
@@ -2017,14 +2491,63 @@ function radixProbabilities(probs, ids) {
   return ids;
 }
 
+// Probe density only to choose a workspace. Always check the entire
+// input, falling back to ordinary wide sampling if the estimate was low.
+function filteredDomain(scores, invT, thresh) {
+  const n = scores.length;
+  if (n < 8192) return null;
+  let hits = 0;
+  for (let j = 0; j < 32; j++) {
+    const v = scores[Math.floor((j + 0.5) * n / 32)] * invT;
+    if (v >= thresh && Number.isFinite(v) && ++hits > 6) return null;
+  }
+  const ids = new Uint32Array(n >>> 2);
+  let count = 0;
+  for (let i = 0; i < n; i++) {
+    const v = scores[i] * invT;
+    if (v < thresh || !Number.isFinite(v)) continue;
+    if (count === ids.length) return null;
+    ids[count++] = i;
+  }
+  return ids.subarray(0, count);
+}
+
+function drawWide(probs, ids, count, sorted, rising, topK, topP, rngBox) {
+  if (!count) return -1;
+  let order = ids.subarray(0, count);
+  if (rising) order.reverse();
+  else if (!sorted) order = radixProbabilities(probs, order);
+  return order[drawIndex(count, probs, order, topK, topP, rngBox)];
+}
+
+function sampleFiltered(scores, domain, invT, maxS, topK, topP, rngBox) {
+  const n = domain.length;
+  const probs = new Float64Array(n);
+  const ids = new Uint32Array(n);
+  let sorted = true;
+  let rising = true;
+  for (let i = 0; i < n; i++) {
+    const p = Math.exp(scores[domain[i]] * invT - maxS);
+    if (i && p > probs[i - 1]) sorted = false;
+    if (i && p <= probs[i - 1]) rising = false;
+    probs[i] = p;
+    ids[i] = i;
+  }
+  const index = drawWide(probs, ids, n, sorted, rising, topK, topP, rngBox);
+  return index < 0 ? -1 : domain[index];
+}
+
 function sampleWide(scores, invT, maxS, thresh, topK, topP, rngBox) {
-  const probs = new Float64Array(scores.length);
-  const ids = new Uint32Array(scores.length);
+  const domain = filteredDomain(scores, invT, thresh);
+  if (domain) return sampleFiltered(scores, domain, invT, maxS, topK, topP, rngBox);
+  const n = scores.length;
+  const probs = new Float64Array(n);
+  let ids = null;
   let count = 0;
   let sorted = true;
   let rising = true;
   let previous = Infinity;
-  for (let i = 0; i < scores.length; i++) {
+  for (let i = 0; i < n; i++) {
     const v = scores[i] * invT;
     if (!Number.isFinite(v) || v < thresh) continue;
     const p = Math.exp(v - maxS);
@@ -2032,13 +2555,18 @@ function sampleWide(scores, invT, maxS, thresh, topK, topP, rngBox) {
     if (count && p <= previous) rising = false;
     previous = p;
     probs[i] = p;
-    ids[count++] = i;
+    // A descending contiguous prefix already has identity order. Materialize
+    // it only once, at the first inversion or retained ID after a gap.
+    if (!ids && (!sorted || count !== i)) {
+      ids = new Uint32Array(n);
+      for (let j = 0; j < count; j++) ids[j] = j;
+    }
+    if (ids) ids[count] = i;
+    count++;
   }
   if (!count) return -1;
-  let order = ids.subarray(0, count);
-  if (rising) order.reverse();
-  else if (!sorted) order = radixProbabilities(probs, order);
-  return order[drawIndex(count, i => probs[order[i]], topK, topP, rngBox)];
+  if (!ids) return drawIndex(count, probs, null, topK, topP, rngBox);
+  return drawWide(probs, ids, count, sorted, rising, topK, topP, rngBox);
 }
 
 function fullCandidates(scores, invT, maxS, thresh) {
@@ -2152,27 +2680,50 @@ function compactDomain(logits, mask, recent, penalty) {
     for (const id of seen) if (!Number.isInteger(id)) return null;
   }
   const scores = new Float32Array(ids.length);
-  let valid = false;
-  for (let i = 0; i < ids.length; i++) {
-    const id = ids[i];
-    const v = logits[id];
-    scores[i] = seen?.has(id) ? (v >= 0 ? v / penalty : v * penalty) : v;
-    if (Number.isFinite(scores[i])) valid = true;
+  for (let i = 0; i < ids.length; i++) scores[i] = logits[ids[i]];
+  if (seen) penalizeIndexed(scores, ids, seen, penalty);
+  // Test after Float32 rounding. A mask without finite scores must
+  // fall back to unconstrained sampling.
+  for (let i = 0; i < scores.length; i++) {
+    if (Number.isFinite(scores[i])) return { ids, scores };
   }
-  // A mask without finite scores must fall back to unconstrained sampling.
-  return valid ? { ids, scores } : null;
+  return null;
 }
 
-function sampleIndexedScores(raw, ids, opts, recent, rng, vocab) {
+function penalizeAt(scores, i, penalty) {
+  const v = scores[i];
+  scores[i] = v >= 0 ? v / penalty : v * penalty;
+}
+
+// Indexed projections use sorted, unique IDs. For short histories and
+// large projections, locate only the affected rows instead of probing a
+// Set for every score.
+function penalizeIndexed(scores, ids, seen, penalty) {
+  if (ids.length < 128 || seen.size * 8 > ids.length) {
+    for (let i = 0; i < ids.length; i++) {
+      if (seen.has(ids[i])) penalizeAt(scores, i, penalty);
+    }
+    return;
+  }
+  for (const id of seen) {
+    if (!Number.isInteger(id)) continue;
+    let lo = 0, hi = ids.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (ids[mid] < id) lo = mid + 1;
+      else hi = mid;
+    }
+    if (ids[lo] === id) penalizeAt(scores, lo, penalty);
+  }
+}
+
+function sampleIndexedScores(scores, ids, opts, recent, rng, vocab) {
   const temp = Number(opts.temperature ?? 0);
   const penalty = Number(opts.repeatPenalty ?? 1);
   const greedy = temp <= 0 && penalty <= 1;
-  const seen = penalty > 1 && recent.length ? new Set(recent) : null;
-  const scores = seen ? new Float32Array(raw.length) : raw;
+  if (penalty > 1 && recent.length) penalizeIndexed(scores, ids, new Set(recent), penalty);
   let peak = -Infinity;
-  for (let i = 0; i < raw.length; i++) {
-    const v = raw[i];
-    if (seen) scores[i] = seen.has(ids[i]) ? (v >= 0 ? v / penalty : v * penalty) : v;
+  for (let i = 0; i < scores.length; i++) {
     if (scores[i] > peak) peak = scores[i];
   }
   if (!Number.isFinite(peak)) return null;
@@ -2204,7 +2755,7 @@ function penaltyWinner(buffer, count, penalty) {
 }
 
 function canReduceLogits(engine, opts, vocab) {
-  return !opts.allowedMask && vocab >= PARALLEL_ARGMAX_MIN &&
+  return !opts.allowedMask && vocab >= PARALLEL_SAMPLING_MIN &&
     engine.recentTokens.length <= 64 && engine.recentTokens.every(Number.isInteger);
 }
 
@@ -2255,10 +2806,16 @@ function sampleShortlist(buffer, opts, recent, rng) {
   if (cutoff >= thresh && (kept < k || cands[k - 1].p <= Math.exp(cutoff - maxS))) return null;
   seedSampler(rng, opts.seed);
   if (!kept) return 0;
-  return cands[drawIndex(kept, i => cands[i].p, k, Number(opts.topP ?? 0), rng)].id;
+  return cands[drawIndex(kept, cands, null, k, Number(opts.topP ?? 0), rng)].id;
 }
 
 export function sampleFromLogits(logits, recentTokens, opts = {}, rngBox = { state: 42 }) {
+  return sampleLogitView(logits, recentTokens, opts, rngBox, false);
+}
+
+// Only the engine owns its temporary MAP_READ view. Host writes are
+// discarded on unmap. Never modify logits supplied by SDK callers.
+function sampleLogitView(logits, recentTokens, opts, rngBox, owned) {
   const n = logits.length;
   const temp = Number(opts.temperature ?? 0);
   const topK = Math.max(0, opts.topK | 0);
@@ -2276,21 +2833,116 @@ export function sampleFromLogits(logits, recentTokens, opts = {}, rngBox = { sta
 
   let scores = logits;
   if (repeatPenalty > 1.0 && recentTokens && recentTokens.length > 0) {
-    scores = new Float32Array(logits);
+    if (!owned) scores = new Float32Array(logits);
     const seen = new Set(recentTokens);
     for (const tid of seen) {
-      if (tid >= 0 && tid < n) {
-        const v = scores[tid];
-        scores[tid] = v >= 0 ? v / repeatPenalty : v * repeatPenalty;
-      }
+      if (tid >= 0 && tid < n) penalizeAt(scores, tid, repeatPenalty);
     }
   }
 
   // Apply constrained token mask BEFORE greedy / softmax / top-k / top-p / min-p.
-  scores = maskedScores(scores, opts.allowedMask, scores !== logits);
+  scores = maskedScores(scores, opts.allowedMask, owned || scores !== logits);
 
   const index = sampleScores(scores, temp, topK, topP, minP, rngBox);
   return index < 0 ? 0 : index;
+}
+
+// Sample the spread to choose the bin width only. A power of two keeps
+// distance scaling exact at bin boundaries. Even the widest regular
+// bin ends below 512, well before exp underflows.
+function distanceScale(scores, invT, maxS) {
+  let spread = 0;
+  for (let j = 0; j < 32; j++) {
+    const v = scores[Math.floor((j + 0.5) * scores.length / 32)] * invT;
+    if (Number.isFinite(v)) spread = Math.max(spread, maxS - v);
+  }
+  return 2 ** Math.max(2, Math.min(40, 10 - Math.floor(Math.log2(spread))));
+}
+
+// A large plateau can fill the whole draw. Include earlier IDs whose
+// probabilities round to the same value even if their raw scores differ.
+function peakDomain(scores, invT, maxS, thresh, k) {
+  const ids = new Uint32Array(k);
+  let count = 0;
+  for (let i = 0; i < scores.length; i++) {
+    const v = scores[i] * invT;
+    if (v >= thresh && Math.exp(v - maxS) === 1) {
+      ids[count++] = i;
+      if (count === k) return ids;
+    }
+  }
+  return null;
+}
+
+function distanceCounts(scores, invT, maxS, thresh, scale) {
+  const counts = new Uint32Array(2048);
+  for (let i = 0; i < scores.length; i++) {
+    const v = scores[i] * invT;
+    if (v >= thresh && Number.isFinite(v)) {
+      const bin = (maxS - v) * scale;
+      counts[bin < 2047 ? bin | 0 : 2047]++;
+    }
+  }
+  return counts;
+}
+
+// Bucket distances from the best scaled score to avoid maintaining a
+// large heap. Only trim to a superset of the exact top k, leaving the
+// stable Float64 sampler to decide all probability ties.
+function topDomain(scores, invT, maxS, thresh, k) {
+  const scale = distanceScale(scores, invT, maxS);
+  const counts = distanceCounts(scores, invT, maxS, thresh, scale);
+  let size = 0;
+  let end = 0;
+  while (size < k && end < counts.length) size += counts[end++];
+  // Include a guard bin so the first omitted probability is strictly
+  // below the kth even after rounding. Never split the overflow bin.
+  if (end < counts.length) size += counts[end++];
+  if (size > 2 * k) {
+    return counts[0] >= k ? peakDomain(scores, invT, maxS, thresh, k) : null;
+  }
+  const ids = new Uint32Array(size);
+  const limit = end / scale;
+  let next = 0;
+  for (let i = 0; i < scores.length; i++) {
+    const v = scores[i] * invT;
+    if (v >= thresh && Number.isFinite(v) && (end === counts.length || maxS - v < limit)) {
+      ids[next++] = i;
+    }
+  }
+  return ids;
+}
+
+// With k=1 the only possible draw is the first ID whose rounded
+// probability equals 1. Track the previous record: it bounds all IDs
+// before the peak. Only a rounded tie can require revisiting that prefix.
+function sampleTopOne(scores, invT, minP, rngBox) {
+  let peak = -Infinity;
+  let previous = -Infinity;
+  let id = 0;
+  for (let i = 0; i < scores.length; i++) {
+    const v = scores[i] * invT;
+    if (v > peak) {
+      previous = peak;
+      peak = v;
+      id = i;
+    }
+  }
+  if (!Number.isFinite(peak)) return -1;
+  const threshold = minP > 0 ? Math.log(minP) + peak : -Infinity;
+  if (threshold > peak) return -1;
+  if (previous >= threshold && Math.exp(previous - peak) === 1) {
+    for (let i = 0; i < id; i++) {
+      const v = scores[i] * invT;
+      if (v >= threshold && Math.exp(v - peak) === 1) {
+        id = i;
+        break;
+      }
+    }
+  }
+  // A positive-temperature draw still advances the stream exactly once.
+  rngBox.state = xorshift32(rngBox.state);
+  return id;
 }
 
 // -1 means fallback to global token zero, even when local index zero is allowed.
@@ -2309,6 +2961,9 @@ function sampleScores(scores, temp, topK, topP, minP, rngBox, vocab = scores.len
   }
 
   const invT = 1.0 / temp;
+  if (topK === 1) return sampleTopOne(scores, invT, minP, rngBox);
+  // Keep the peak scan inline so V8 OSR-compiles sampleScores to TurboFan
+  // instead of idling at Maglev when temp > 0.
   let maxS = -Infinity;
   for (let i = 0; i < n; i++) {
     const v = scores[i] * invT;
@@ -2317,6 +2972,12 @@ function sampleScores(scores, temp, topK, topP, minP, rngBox, vocab = scores.len
   if (!Number.isFinite(maxS)) return -1;
 
   const thresh = minP > 0 ? Math.log(minP) + maxS : -Infinity;
+  // Use the local score count, which can be much smaller than the
+  // vocabulary after masking. Tiny k favors a heap, very wide k radix.
+  if (topK >= 512 && topK * 192 >= n && topK * 4 <= n) {
+    const domain = topDomain(scores, invT, maxS, thresh, topK);
+    if (domain) return sampleFiltered(scores, domain, invT, maxS, topK, topP, rngBox);
+  }
   const bounded = topK > 0 && vocab >= 128 && topK * 8 <= vocab;
   const cands = bounded
     ? boundedCandidates(scores, invT, maxS, thresh, topK)
@@ -2324,19 +2985,22 @@ function sampleScores(scores, temp, topK, topP, minP, rngBox, vocab = scores.len
   if (!cands) return sampleWide(scores, invT, maxS, thresh, topK, topP, rngBox);
   if (cands.length === 0) return -1;
   cands.sort(candidateOrder);
-  return cands[drawIndex(cands.length, i => cands[i].p, topK, topP, rngBox)].id;
+  return cands[drawIndex(cands.length, cands, null, topK, topP, rngBox)].id;
 }
 
-function drawIndex(count, probability, topK, topP, rngBox) {
+// Keep the same sum order for indexed probabilities, a contiguous Float64
+// prefix, and the object shortlist. Avoid an indirect call for each term.
+function drawIndex(count, values, order, topK, topP, rngBox) {
+  const flat = !order && values instanceof Float64Array;
   let kLen = topK > 0 ? Math.min(topK, count) : count;
   let sum = 0;
-  for (let i = 0; i < kLen; i++) sum += probability(i);
+  for (let i = 0; i < kLen; i++) sum += order ? values[order[i]] : flat ? values[i] : values[i].p;
   if (topP > 0 && topP < 1.0 && sum > 0) {
     let cum = 0;
     let keep = 0;
     let keptSum = 0;
     for (let i = 0; i < kLen; i++) {
-      const p = probability(i);
+      const p = order ? values[order[i]] : flat ? values[i] : values[i].p;
       keptSum += p;
       cum += p / sum;
       keep = i + 1;
@@ -2350,7 +3014,7 @@ function drawIndex(count, probability, topK, topP, rngBox) {
   const r = (rngBox.state / 4294967296.0) * sum;
   let acc = 0;
   for (let i = 0; i < kLen; i++) {
-    acc += probability(i);
+    acc += order ? values[order[i]] : flat ? values[i] : values[i].p;
     if (r <= acc) return i;
   }
   return 0;
@@ -2399,18 +3063,849 @@ function calcGemvDispatch(rows) {
 }
 
 // A second dispatch pays for itself only on large candidate sets.
-const PARALLEL_ARGMAX_MIN = 8192;
+const PARALLEL_SAMPLING_MIN = 8192;
+const PARALLEL_ARGMAX_MIN = 7168;
+const PARALLEL_SPARSE_MIN = 4096;
 const MAX_ARGMAX_GROUPS = 128;
 
-function hasMaskCandidate(data, count, vocab, sparse) {
-  if (sparse) {
-    for (let i = 0; i < count; i++) if (data[i] < vocab) return true;
-    return false;
+const SDPA_LOG2E = 1.4426950408889634;
+const SDPA_LN2 = 0.6931471805599453;
+const FAST_SDPA_SG_MIN_WGROUPS = 64;
+const FAST_SDPA_CORE_MIN_WGROUPS = 128;
+
+function gqaSdpaFastGroup(heads, kvHeads, headDim) {
+  if ((headDim !== 64 && headDim !== 128) || kvHeads <= 0 || heads % kvHeads !== 0) return 0;
+  const g = heads / kvHeads;
+  return g >= 1 && g <= 8 ? g : 0;
+}
+
+// Optional subgroup-accelerated GQA-coalesced split SDPA (headDim 64/128, group 1..8).
+// Shares one coalesced K/V load across all query heads in a KV group and eliminates
+// workgroup barriers from the inner token loop via 16-lane subgroupShuffleXor.
+// Writes gm in natural log units so exported merge_sdpa stays unchanged.
+function gqaSdpaSubgroupsSource(headDim, headGroup) {
+  const wgSize = 128;
+  const toks = wgSize >> 4;
+  const useVec2 = headDim === 64;
+  const vecType = useVec2 ? 'vec2<u32>' : 'vec4<u32>';
+  const kvStride = headDim / (useVec2 ? 4 : 8);
+  const qVec4s = headDim / 4;
+  const elemsPerLane = useVec2 ? 4 : 8;
+  const gArr = Array.from({ length: headGroup }, (_, g) => g);
+  return /* wgsl */ `
+enable subgroups;
+struct Params { n_heads: u32, n_kv_heads: u32, head_dim: u32, seq_len: u32, };
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> q: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> k_cache: array<${vecType}>;
+@group(0) @binding(3) var<storage, read> v_cache: array<${vecType}>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+var<workgroup> q_sh: array<vec4<f32>, ${headGroup * qVec4s}>;
+var<workgroup> sh_m: array<f32, ${headGroup * toks}>;
+var<workgroup> sh_l: array<f32, ${headGroup * toks}>;
+var<workgroup> sh_w: array<f32, ${headGroup * toks}>;
+var<workgroup> sh_v: array<f32, ${wgSize * 4}>;
+
+fn hsum16(x: f32) -> f32 {
+  var v = x;
+  v += subgroupShuffleXor(v, 8u);
+  v += subgroupShuffleXor(v, 4u);
+  v += subgroupShuffleXor(v, 2u);
+  v += subgroupShuffleXor(v, 1u);
+  return v;
+}
+
+@compute @workgroup_size(${wgSize})
+fn main(@builtin(num_workgroups) grid: vec3<u32>, @builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let kvh = wgid.x;
+  let tid = lid.x;
+  let t_sub = tid >> 4u;
+  let d_lane = tid & 15u;
+  let h0 = kvh * ${headGroup}u;
+  let kv_stride = params.n_kv_heads * ${kvStride}u;
+  let scale = inverseSqrt(${headDim}.0) * ${SDPA_LOG2E};
+  for (var qi = tid; qi < ${headGroup * qVec4s}u; qi += ${wgSize}u) {
+    q_sh[qi] = q[h0 * ${qVec4s}u + qi] * scale;
   }
-  // Ignore padding in the last word, even for non-aligned vocabularies.
-  const full = Math.min(count, vocab >>> 5);
-  for (let i = 0; i < full; i++) if (data[i]) return true;
-  return count > full && (data[full] & (0xffffffff >>> (32 - (vocab & 31)))) !== 0;
+  workgroupBarrier();
+  ${gArr.map(g => useVec2
+    ? `var m_${g} = -3.402823466e38; var l_${g} = 0.0; var va0_${g} = vec4<f32>(0.0);`
+    : `var m_${g} = -3.402823466e38; var l_${g} = 0.0; var va0_${g} = vec4<f32>(0.0); var va1_${g} = vec4<f32>(0.0);`).join('\n  ')}
+
+  // Safe in u32 for seq_len < 67M (grid.y <= 64); avoids tiles/min loop overhead on DXC/NVIDIA.
+  let start = (params.seq_len * wgid.y) / grid.y;
+  let end = (params.seq_len * (wgid.y + 1u)) / grid.y;
+  let q_off = d_lane${useVec2 ? '' : ' * 2u'};
+  var ts = start;
+  while (ts < end) {
+    let t = ts + t_sub;
+    let vt = t < end;
+    var kv = ${vecType}(0u);
+    var vv = ${vecType}(0u);
+    if (vt) {
+      let kvb = t * kv_stride + kvh * ${kvStride}u + d_lane;
+      kv = k_cache[kvb];
+      vv = v_cache[kvb];
+    }
+    let k0 = vec4<f32>(unpack2x16float(kv.x), unpack2x16float(kv.y));
+    ${useVec2 ? '' : 'let k1 = vec4<f32>(unpack2x16float(kv.z), unpack2x16float(kv.w));'}
+    let v0 = vec4<f32>(unpack2x16float(vv.x), unpack2x16float(vv.y));
+    ${useVec2 ? '' : 'let v1 = vec4<f32>(unpack2x16float(vv.z), unpack2x16float(vv.w));'}
+    ${gArr.map(g => `{
+      let p = select(0.0, dot(q_sh[${g * qVec4s}u + q_off], k0)${useVec2 ? '' : ` + dot(q_sh[${g * qVec4s}u + q_off + 1u], k1)`}, vt);
+      let s = hsum16(p);
+      if (vt) {
+        let nm = max(m_${g}, s);
+        let a = select(0.0, exp2(m_${g} - nm), l_${g} > 0.0);
+        let w = exp2(s - nm);
+        m_${g} = nm; l_${g} = l_${g} * a + w;
+        va0_${g} = va0_${g} * a + w * v0;
+        ${useVec2 ? '' : `va1_${g} = va1_${g} * a + w * v1;`}
+      }
+    }`).join('\n    ')}
+    ts += ${toks}u;
+  }
+
+  ${gArr.map(g => `if (d_lane == 0u) { sh_m[${g * toks}u + t_sub] = m_${g}; sh_l[${g * toks}u + t_sub] = l_${g}; }`).join(' ')}
+  workgroupBarrier();
+  if (tid < ${headGroup}u) {
+    let mb = tid * ${toks}u;
+    var gm = -3.402823466e38;
+    for (var k = 0u; k < ${toks}u; k++) { if (sh_l[mb + k] > 0.0) { gm = max(gm, sh_m[mb + k]); } }
+    var gl = 0.0;
+    for (var k = 0u; k < ${toks}u; k++) {
+      let li = sh_l[mb + k];
+      let w = select(0.0, exp2(sh_m[mb + k] - gm), li > 0.0);
+      sh_w[mb + k] = w; gl += w * li;
+    }
+    let ob = ((h0 + tid) * grid.y + wgid.y) * ${headDim + 2}u;
+    out[ob + ${headDim}u] = gm * ${SDPA_LN2};
+    out[ob + ${headDim + 1}u] = gl;
+  }
+  workgroupBarrier();
+  ${gArr.map(g => `{
+    let wf = sh_w[${g * toks}u + t_sub];
+    let c0 = va0_${g} * wf;
+    let ob = ((h0 + ${g}u) * grid.y + wgid.y) * ${headDim + 2}u;
+    let d0 = d_lane * ${elemsPerLane}u;
+    sh_v[tid] = c0.x; sh_v[${wgSize}u + tid] = c0.y; sh_v[${wgSize * 2}u + tid] = c0.z; sh_v[${wgSize * 3}u + tid] = c0.w;
+    workgroupBarrier();
+    if (t_sub == 0u) {
+      var s0 = 0.0; var s1 = 0.0; var s2 = 0.0; var s3 = 0.0;
+      for (var k = 0u; k < ${toks}u; k++) { let i = k * 16u + d_lane; s0 += sh_v[i]; s1 += sh_v[${wgSize}u + i]; s2 += sh_v[${wgSize * 2}u + i]; s3 += sh_v[${wgSize * 3}u + i]; }
+      out[ob + d0] = s0; out[ob + d0 + 1u] = s1; out[ob + d0 + 2u] = s2; out[ob + d0 + 3u] = s3;
+    }
+    workgroupBarrier();
+    ${useVec2 ? '' : `
+    let c1 = va1_${g} * wf;
+    sh_v[tid] = c1.x; sh_v[${wgSize}u + tid] = c1.y; sh_v[${wgSize * 2}u + tid] = c1.z; sh_v[${wgSize * 3}u + tid] = c1.w;
+    workgroupBarrier();
+    if (t_sub == 0u) {
+      var s0 = 0.0; var s1 = 0.0; var s2 = 0.0; var s3 = 0.0;
+      for (var k = 0u; k < ${toks}u; k++) { let i = k * 16u + d_lane; s0 += sh_v[i]; s1 += sh_v[${wgSize}u + i]; s2 += sh_v[${wgSize * 2}u + i]; s3 += sh_v[${wgSize * 3}u + i]; }
+      out[ob + d0 + 4u] = s0; out[ob + d0 + 5u] = s1; out[ob + d0 + 6u] = s2; out[ob + d0 + 7u] = s3;
+    }
+    workgroupBarrier();`}
+  }`).join('')}
+}`;
+}
+
+// Core WGSL 1.0 fallback (no subgroup extension required) for GQA-coalesced split SDPA.
+function gqaSdpaCoreSource(headDim, headGroup) {
+  const wgSize = 128;
+  const toks = wgSize >> 4;
+  const useVec2 = headDim === 64;
+  const vecType = useVec2 ? 'vec2<u32>' : 'vec4<u32>';
+  const kvStride = headDim / (useVec2 ? 4 : 8);
+  const qVec4s = headDim / 4;
+  const elemsPerLane = useVec2 ? 4 : 8;
+  const dotSlots = Math.max(headGroup, 4) * wgSize;
+  const gArr = Array.from({ length: headGroup }, (_, g) => g);
+  return /* wgsl */ `
+struct Params { n_heads: u32, n_kv_heads: u32, head_dim: u32, seq_len: u32, };
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> q: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> k_cache: array<${vecType}>;
+@group(0) @binding(3) var<storage, read> v_cache: array<${vecType}>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+var<workgroup> q_sh: array<vec4<f32>, ${headGroup * qVec4s}>;
+var<workgroup> dot_sh: array<f32, ${dotSlots}>;
+var<workgroup> w_sh: array<f32, ${headGroup * toks}>;
+var<workgroup> m_sh: array<f32, ${headGroup}>;
+var<workgroup> l_sh: array<f32, ${headGroup}>;
+var<workgroup> alpha_sh: array<f32, ${headGroup}>;
+
+@compute @workgroup_size(${wgSize})
+fn main(@builtin(num_workgroups) grid: vec3<u32>, @builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let kvh = wgid.x;
+  let tid = lid.x;
+  let t_sub = tid >> 4u;
+  let d_lane = tid & 15u;
+  let h0 = kvh * ${headGroup}u;
+  let kv_stride = params.n_kv_heads * ${kvStride}u;
+  let scale = inverseSqrt(${headDim}.0) * ${SDPA_LOG2E};
+  for (var qi = tid; qi < ${headGroup * qVec4s}u; qi += ${wgSize}u) {
+    q_sh[qi] = q[h0 * ${qVec4s}u + qi] * scale;
+  }
+  if (tid < ${headGroup}u) {
+    m_sh[tid] = -3.402823466e38;
+    l_sh[tid] = 0.0;
+    alpha_sh[tid] = 0.0;
+  }
+  workgroupBarrier();
+
+  // Safe in u32 for seq_len < 67M (grid.y <= 64); avoids tiles/min loop overhead on DXC/NVIDIA.
+  let start = (params.seq_len * wgid.y) / grid.y;
+  let end = (params.seq_len * (wgid.y + 1u)) / grid.y;
+  let q_off = d_lane${useVec2 ? '' : ' * 2u'};
+  ${gArr.map(g => useVec2
+    ? `var va0_${g} = vec4<f32>(0.0);`
+    : `var va0_${g} = vec4<f32>(0.0); var va1_${g} = vec4<f32>(0.0);`).join('\n  ')}
+
+  var ts = start;
+  while (ts < end) {
+    let t = ts + t_sub;
+    let vt = t < end;
+    let kvb = t * kv_stride + kvh * ${kvStride}u + d_lane;
+    ${gArr.map(g => `var p_${g}: f32 = 0.0;`).join(' ')}
+    if (vt) {
+      let kv = k_cache[kvb];
+      let k0 = vec4<f32>(unpack2x16float(kv.x), unpack2x16float(kv.y));
+      ${useVec2 ? '' : 'let k1 = vec4<f32>(unpack2x16float(kv.z), unpack2x16float(kv.w));'}
+      ${gArr.map(g => `p_${g} = dot(q_sh[${g * qVec4s}u + q_off], k0)${useVec2 ? '' : ` + dot(q_sh[${g * qVec4s}u + q_off + 1u], k1)`};`).join(' ')}
+    }
+    ${gArr.map(g => `dot_sh[${g * wgSize}u + tid] = p_${g};`).join(' ')}
+    workgroupBarrier();
+    if (d_lane < 8u) { ${gArr.map(g => `dot_sh[${g * wgSize}u + tid] += dot_sh[${g * wgSize}u + tid + 8u];`).join(' ')} }
+    workgroupBarrier();
+    if (d_lane < 4u) { ${gArr.map(g => `dot_sh[${g * wgSize}u + tid] += dot_sh[${g * wgSize}u + tid + 4u];`).join(' ')} }
+    workgroupBarrier();
+    if (d_lane < 2u) { ${gArr.map(g => `dot_sh[${g * wgSize}u + tid] += dot_sh[${g * wgSize}u + tid + 2u];`).join(' ')} }
+    workgroupBarrier();
+    if (tid < ${headGroup}u) {
+      let base = tid * ${wgSize}u;
+      var nm = m_sh[tid];
+      for (var k = 0u; k < ${toks}u; k++) {
+        if (ts + k < end) { nm = max(nm, dot_sh[base + k * 16u] + dot_sh[base + k * 16u + 1u]); }
+      }
+      let alpha = select(0.0, exp2(m_sh[tid] - nm), l_sh[tid] > 0.0);
+      alpha_sh[tid] = alpha; m_sh[tid] = nm;
+      var nl = l_sh[tid] * alpha;
+      let wb = tid * ${toks}u;
+      for (var k = 0u; k < ${toks}u; k++) {
+        let s = dot_sh[base + k * 16u] + dot_sh[base + k * 16u + 1u];
+        let w = select(0.0, exp2(s - nm), ts + k < end);
+        w_sh[wb + k] = w; nl += w;
+      }
+      l_sh[tid] = nl;
+    }
+    workgroupBarrier();
+    ${gArr.map(g => `let a_${g} = alpha_sh[${g}u]; va0_${g} *= a_${g};${useVec2 ? '' : ` va1_${g} *= a_${g};`}`).join(' ')}
+    if (vt) {
+      let vv = v_cache[kvb];
+      let v0 = vec4<f32>(unpack2x16float(vv.x), unpack2x16float(vv.y));
+      ${useVec2 ? '' : 'let v1 = vec4<f32>(unpack2x16float(vv.z), unpack2x16float(vv.w));'}
+      ${gArr.map(g => `let w_${g} = w_sh[${g * toks}u + t_sub]; va0_${g} += w_${g} * v0;${useVec2 ? '' : ` va1_${g} += w_${g} * v1;`}`).join('\n      ')}
+    }
+    ts += ${toks}u;
+  }
+
+  ${gArr.map(g => `{
+    let ob = ((h0 + ${g}u) * grid.y + wgid.y) * ${headDim + 2}u;
+    let d0 = d_lane * ${elemsPerLane}u;
+    dot_sh[tid] = va0_${g}.x; dot_sh[${wgSize}u + tid] = va0_${g}.y; dot_sh[${wgSize * 2}u + tid] = va0_${g}.z; dot_sh[${wgSize * 3}u + tid] = va0_${g}.w;
+    workgroupBarrier();
+    if (t_sub == 0u) {
+      var s0 = 0.0; var s1 = 0.0; var s2 = 0.0; var s3 = 0.0;
+      for (var k = 0u; k < ${toks}u; k++) { let i = k * 16u + d_lane; s0 += dot_sh[i]; s1 += dot_sh[${wgSize}u + i]; s2 += dot_sh[${wgSize * 2}u + i]; s3 += dot_sh[${wgSize * 3}u + i]; }
+      out[ob + d0] = s0; out[ob + d0 + 1u] = s1; out[ob + d0 + 2u] = s2; out[ob + d0 + 3u] = s3;
+    }
+    workgroupBarrier();
+    ${useVec2 ? '' : `
+    dot_sh[tid] = va1_${g}.x; dot_sh[${wgSize}u + tid] = va1_${g}.y; dot_sh[${wgSize * 2}u + tid] = va1_${g}.z; dot_sh[${wgSize * 3}u + tid] = va1_${g}.w;
+    workgroupBarrier();
+    if (t_sub == 0u) {
+      var s0 = 0.0; var s1 = 0.0; var s2 = 0.0; var s3 = 0.0;
+      for (var k = 0u; k < ${toks}u; k++) { let i = k * 16u + d_lane; s0 += dot_sh[i]; s1 += dot_sh[${wgSize}u + i]; s2 += dot_sh[${wgSize * 2}u + i]; s3 += dot_sh[${wgSize * 3}u + i]; }
+      out[ob + d0 + 4u] = s0; out[ob + d0 + 5u] = s1; out[ob + d0 + 6u] = s2; out[ob + d0 + 7u] = s3;
+    }
+    workgroupBarrier();`}
+  }`).join('')}
+  if (tid < ${headGroup}u) {
+    let ob = ((h0 + tid) * grid.y + wgid.y) * ${headDim + 2}u;
+    out[ob + ${headDim}u] = m_sh[tid] * ${SDPA_LN2};
+    out[ob + ${headDim + 1}u] = l_sh[tid];
+  }
+}`;
+}
+
+// ---- Batched Prefill Kernels (Shared-Memory Dequant-Once GEMM + Split-K + Batch Aux) ----
+
+const BATCH_PREFILL_CHUNK = 64;
+const PREFILL_GEMM_TYPES = new Set([
+  GGML_TYPES.F16, GGML_TYPES.Q4_0, GGML_TYPES.Q4_1,
+  GGML_TYPES.Q8_0, GGML_TYPES.Q4_K, GGML_TYPES.Q6_K,
+]);
+
+function prefillGemmConfig(hasF16, maxWgShMem, cols) {
+  if (hasF16 && maxWgShMem >= 21120 && cols % 128 === 0) {
+    return { tileM: 16, tileR: 64, mpt: 4, rpt: 2, kPairs: 2, useF16: true };
+  }
+  if (hasF16) {
+    return { tileM: 16, tileR: 64, mpt: 4, rpt: 2, kPairs: 1, useF16: true };
+  }
+  return { tileM: 16, tileR: 32, mpt: 4, rpt: 2, kPairs: 1, useF16: false };
+}
+
+function prefillGemmSplitK(cols, rows, m, cfg) {
+  const np = cols >> 6;
+  const maxByCols = Math.max(1, np >> 1);
+  // Target high SM occupancy even on 4096-row projections and deep-K ffn_down.
+  const want = m <= 16 ? 8 : 4;
+  return Math.min(want, maxByCols);
+}
+
+function prefillGemmPipeName(type, cfg) {
+  return `prefill_gemm_t${type}_${cfg.useF16 ? 'h' : 'f'}_r${cfg.tileR}_k${cfg.kPairs}`;
+}
+
+function prefillGemmLoader(type, T, wStride) {
+  const V = `vec4<${T}>`;
+  if (type === GGML_TYPES.F16) {
+    return /* wgsl */ `
+fn load64_to_sh(gr: u32, wp: u32, wb_out: u32, cols: u32) {
+  let wi = gr * (cols >> 1u) + (wp << 5u);
+  for (var k = 0u; k < 16u; k++) {
+    let p0 = unpack2x16float(w_bytes[wi + k * 2u]);
+    let p1 = unpack2x16float(w_bytes[wi + k * 2u + 1u]);
+    w_sh[wb_out + k] = ${V}(vec4<f32>(p0, p1));
+  }
+}`;
+  }
+  if (type === GGML_TYPES.Q4_0) {
+    return /* wgsl */ `
+fn load64_to_sh(gr: u32, wp: u32, wb_out: u32, cols: u32) {
+  let row_wi = (cols >> 6u) * 9u;
+  let wi = gr * row_wi + wp * 9u;
+  let w0 = w_bytes[wi]; let w1 = w_bytes[wi+1u]; let w2 = w_bytes[wi+2u]; let w3 = w_bytes[wi+3u];
+  let w4 = w_bytes[wi+4u]; let w5 = w_bytes[wi+5u]; let w6 = w_bytes[wi+6u]; let w7 = w_bytes[wi+7u]; let w8 = w_bytes[wi+8u];
+  let d0 = unpack2x16float(w0).x; let d1 = unpack2x16float(w4 >> 16u).x;
+  let q00 = (w0 >> 16u) | (w1 << 16u); let q01 = (w1 >> 16u) | (w2 << 16u);
+  let q02 = (w2 >> 16u) | (w3 << 16u); let q03 = (w3 >> 16u) | (w4 << 16u);
+  let m = 0x0f0f0f0fu; let s0 = 255.0 * d0; let o0 = -8.0 * d0; let s1 = 255.0 * d1; let o1 = -8.0 * d1;
+  w_sh[wb_out]      = ${V}(unpack4x8unorm(q00 & m) * s0 + o0);
+  w_sh[wb_out + 1u] = ${V}(unpack4x8unorm(q01 & m) * s0 + o0);
+  w_sh[wb_out + 2u] = ${V}(unpack4x8unorm(q02 & m) * s0 + o0);
+  w_sh[wb_out + 3u] = ${V}(unpack4x8unorm(q03 & m) * s0 + o0);
+  w_sh[wb_out + 4u] = ${V}(unpack4x8unorm((q00 >> 4u) & m) * s0 + o0);
+  w_sh[wb_out + 5u] = ${V}(unpack4x8unorm((q01 >> 4u) & m) * s0 + o0);
+  w_sh[wb_out + 6u] = ${V}(unpack4x8unorm((q02 >> 4u) & m) * s0 + o0);
+  w_sh[wb_out + 7u] = ${V}(unpack4x8unorm((q03 >> 4u) & m) * s0 + o0);
+  w_sh[wb_out + 8u]  = ${V}(unpack4x8unorm(w5 & m) * s1 + o1);
+  w_sh[wb_out + 9u]  = ${V}(unpack4x8unorm(w6 & m) * s1 + o1);
+  w_sh[wb_out + 10u] = ${V}(unpack4x8unorm(w7 & m) * s1 + o1);
+  w_sh[wb_out + 11u] = ${V}(unpack4x8unorm(w8 & m) * s1 + o1);
+  w_sh[wb_out + 12u] = ${V}(unpack4x8unorm((w5 >> 4u) & m) * s1 + o1);
+  w_sh[wb_out + 13u] = ${V}(unpack4x8unorm((w6 >> 4u) & m) * s1 + o1);
+  w_sh[wb_out + 14u] = ${V}(unpack4x8unorm((w7 >> 4u) & m) * s1 + o1);
+  w_sh[wb_out + 15u] = ${V}(unpack4x8unorm((w8 >> 4u) & m) * s1 + o1);
+}`;
+  }
+  if (type === GGML_TYPES.Q4_1) {
+    return /* wgsl */ `
+fn load64_to_sh(gr: u32, wp: u32, wb_out: u32, cols: u32) {
+  let wi = gr * ((cols >> 5u) * 5u) + wp * 10u;
+  let m = 0x0f0f0f0fu;
+  let dm0 = unpack2x16float(w_bytes[wi]);
+  let a0 = w_bytes[wi+1u]; let a1 = w_bytes[wi+2u]; let a2 = w_bytes[wi+3u]; let a3 = w_bytes[wi+4u];
+  let s0 = dm0.x * 255.0; let o0 = dm0.y;
+  w_sh[wb_out]      = ${V}(unpack4x8unorm(a0 & m) * s0 + o0);
+  w_sh[wb_out + 1u] = ${V}(unpack4x8unorm(a1 & m) * s0 + o0);
+  w_sh[wb_out + 2u] = ${V}(unpack4x8unorm(a2 & m) * s0 + o0);
+  w_sh[wb_out + 3u] = ${V}(unpack4x8unorm(a3 & m) * s0 + o0);
+  w_sh[wb_out + 4u] = ${V}(unpack4x8unorm((a0 >> 4u) & m) * s0 + o0);
+  w_sh[wb_out + 5u] = ${V}(unpack4x8unorm((a1 >> 4u) & m) * s0 + o0);
+  w_sh[wb_out + 6u] = ${V}(unpack4x8unorm((a2 >> 4u) & m) * s0 + o0);
+  w_sh[wb_out + 7u] = ${V}(unpack4x8unorm((a3 >> 4u) & m) * s0 + o0);
+  let dm1 = unpack2x16float(w_bytes[wi+5u]);
+  let b0 = w_bytes[wi+6u]; let b1 = w_bytes[wi+7u]; let b2 = w_bytes[wi+8u]; let b3 = w_bytes[wi+9u];
+  let s1 = dm1.x * 255.0; let o1 = dm1.y;
+  w_sh[wb_out + 8u]  = ${V}(unpack4x8unorm(b0 & m) * s1 + o1);
+  w_sh[wb_out + 9u]  = ${V}(unpack4x8unorm(b1 & m) * s1 + o1);
+  w_sh[wb_out + 10u] = ${V}(unpack4x8unorm(b2 & m) * s1 + o1);
+  w_sh[wb_out + 11u] = ${V}(unpack4x8unorm(b3 & m) * s1 + o1);
+  w_sh[wb_out + 12u] = ${V}(unpack4x8unorm((b0 >> 4u) & m) * s1 + o1);
+  w_sh[wb_out + 13u] = ${V}(unpack4x8unorm((b1 >> 4u) & m) * s1 + o1);
+  w_sh[wb_out + 14u] = ${V}(unpack4x8unorm((b2 >> 4u) & m) * s1 + o1);
+  w_sh[wb_out + 15u] = ${V}(unpack4x8unorm((b3 >> 4u) & m) * s1 + o1);
+}`;
+  }
+  if (type === GGML_TYPES.Q8_0) {
+    return /* wgsl */ `
+fn unpack4i8(w: u32) -> vec4<f32> {
+  let u = vec4<u32>(w & 255u, (w >> 8u) & 255u, (w >> 16u) & 255u, w >> 24u);
+  return vec4<f32>((bitcast<vec4<i32>>(u << vec4<u32>(24u))) >> vec4<u32>(24u));
+}
+fn load64_to_sh(gr: u32, wp: u32, wb_out: u32, cols: u32) {
+  // 2 contiguous Q8_0 blocks = 68 bytes = 17 aligned u32 words.
+  let wi = gr * ((cols >> 6u) * 17u) + wp * 17u;
+  let w0 = w_bytes[wi]; let w1 = w_bytes[wi+1u]; let w2 = w_bytes[wi+2u]; let w3 = w_bytes[wi+3u];
+  let w4 = w_bytes[wi+4u]; let w5 = w_bytes[wi+5u]; let w6 = w_bytes[wi+6u]; let w7 = w_bytes[wi+7u]; let w8 = w_bytes[wi+8u];
+  let d0 = unpack2x16float(w0).x;
+  w_sh[wb_out]      = ${V}(unpack4i8((w0 >> 16u) | (w1 << 16u)) * d0);
+  w_sh[wb_out + 1u] = ${V}(unpack4i8((w1 >> 16u) | (w2 << 16u)) * d0);
+  w_sh[wb_out + 2u] = ${V}(unpack4i8((w2 >> 16u) | (w3 << 16u)) * d0);
+  w_sh[wb_out + 3u] = ${V}(unpack4i8((w3 >> 16u) | (w4 << 16u)) * d0);
+  w_sh[wb_out + 4u] = ${V}(unpack4i8((w4 >> 16u) | (w5 << 16u)) * d0);
+  w_sh[wb_out + 5u] = ${V}(unpack4i8((w5 >> 16u) | (w6 << 16u)) * d0);
+  w_sh[wb_out + 6u] = ${V}(unpack4i8((w6 >> 16u) | (w7 << 16u)) * d0);
+  w_sh[wb_out + 7u] = ${V}(unpack4i8((w7 >> 16u) | (w8 << 16u)) * d0);
+  let d1 = unpack2x16float(w8 >> 16u).x;
+  w_sh[wb_out + 8u]  = ${V}(unpack4i8(w_bytes[wi+9u]) * d1);
+  w_sh[wb_out + 9u]  = ${V}(unpack4i8(w_bytes[wi+10u]) * d1);
+  w_sh[wb_out + 10u] = ${V}(unpack4i8(w_bytes[wi+11u]) * d1);
+  w_sh[wb_out + 11u] = ${V}(unpack4i8(w_bytes[wi+12u]) * d1);
+  w_sh[wb_out + 12u] = ${V}(unpack4i8(w_bytes[wi+13u]) * d1);
+  w_sh[wb_out + 13u] = ${V}(unpack4i8(w_bytes[wi+14u]) * d1);
+  w_sh[wb_out + 14u] = ${V}(unpack4i8(w_bytes[wi+15u]) * d1);
+  w_sh[wb_out + 15u] = ${V}(unpack4i8(w_bytes[wi+16u]) * d1);
+}`;
+  }
+  if (type === GGML_TYPES.Q4_K) {
+    return /* wgsl */ `
+fn k4_s(s0: u32, s1: u32, s2: u32, j: u32) -> vec2<f32> {
+  var sc: u32; var mn: u32;
+  if (j < 4u) { let sh = j * 8u; sc = (s0 >> sh) & 63u; mn = (s1 >> sh) & 63u; }
+  else { let sh = (j - 4u) * 8u; let m4 = (s2 >> sh) & 0xffu; sc = (m4 & 15u) | (((s0 >> sh) & 0xc0u) >> 2u); mn = (m4 >> 4u) | (((s1 >> sh) & 0xc0u) >> 2u); }
+  return vec2<f32>(f32(sc), f32(mn));
+}
+fn load64_to_sh(gr: u32, wp: u32, wb_out: u32, cols: u32) {
+  let b = wp >> 2u; let g = wp & 3u;
+  let bwi = gr * ((cols >> 8u) * 36u) + b * 36u;
+  let dm = unpack2x16float(w_bytes[bwi]);
+  let s0 = w_bytes[bwi+1u]; let s1 = w_bytes[bwi+2u]; let s2 = w_bytes[bwi+3u];
+  let sm1 = k4_s(s0, s1, s2, g << 1u);
+  let sm2 = k4_s(s0, s1, s2, (g << 1u) + 1u);
+  let d1 = dm.x * sm1.x * 255.0; let m1 = -dm.y * sm1.y;
+  let d2 = dm.x * sm2.x * 255.0; let m2 = -dm.y * sm2.y;
+  let qwi = bwi + 4u + (g << 3u);
+  let m = 0x0f0f0f0fu;
+  for (var k = 0u; k < 8u; k++) {
+    let q = w_bytes[qwi + k];
+    w_sh[wb_out + k]      = ${V}(unpack4x8unorm(q & m) * d1 + m1);
+    w_sh[wb_out + 8u + k] = ${V}(unpack4x8unorm((q >> 4u) & m) * d2 + m2);
+  }
+}`;
+  }
+  // GGML_TYPES.Q6_K
+  return /* wgsl */ `
+fn r32(boff: u32) -> u32 {
+  let wi = boff >> 2u;
+  return select((w_bytes[wi] >> 16u) | (w_bytes[wi+1u] << 16u), w_bytes[wi], (boff & 2u) == 0u);
+}
+fn rf16(boff: u32) -> f32 {
+  let wi = boff >> 2u;
+  return unpack2x16float(w_bytes[wi] >> ((boff & 2u) * 8u)).x;
+}
+fn si8(u: u32) -> f32 {
+  return f32((bitcast<i32>(u << 24u)) >> 24u);
+}
+fn load64_to_sh(gr: u32, wp: u32, wb_out: u32, cols: u32) {
+  let b = wp >> 2u; let half = (wp >> 1u) & 1u; let is_hi = (wp & 1u) != 0u;
+  let boff = gr * ((cols >> 8u) * 210u) + b * 210u;
+  let d = rf16(boff + 208u);
+  let sc0w = r32(boff + 192u + half * 8u);
+  let sc1w = r32(boff + 192u + half * 8u + 4u);
+  let m0 = 0x0f0f0f0fu; let m3 = 0x03030303u;
+  for (var k = 0u; k < 8u; k++) {
+    let o = k << 2u;
+    let ql0w = r32(boff + half * 64u + o);
+    let ql1w = r32(boff + half * 64u + 32u + o);
+    let qhw = r32(boff + 128u + half * 32u + o);
+    let sl = select(0u, 8u, k >= 4u);
+    if (!is_hi) {
+      let s0 = d * si8(sc0w >> sl); let s1 = d * si8(sc0w >> (16u + sl));
+      w_sh[wb_out + k]      = ${V}(s0 * (unpack4x8unorm((ql0w & m0) | ((qhw & m3) << 4u)) * 255.0 - 32.0));
+      w_sh[wb_out + 8u + k] = ${V}(s1 * (unpack4x8unorm((ql1w & m0) | (((qhw >> 2u) & m3) << 4u)) * 255.0 - 32.0));
+    } else {
+      let s2 = d * si8(sc1w >> sl); let s3 = d * si8(sc1w >> (16u + sl));
+      w_sh[wb_out + k]      = ${V}(s2 * (unpack4x8unorm(((ql0w >> 4u) & m0) | (((qhw >> 4u) & m3) << 4u)) * 255.0 - 32.0));
+      w_sh[wb_out + 8u + k] = ${V}(s3 * (unpack4x8unorm(((ql1w >> 4u) & m0) | (((qhw >> 6u) & m3) << 4u)) * 255.0 - 32.0));
+    }
+  }
+}`;
+}
+
+function prefillGemmSource(type, cfg) {
+  const { tileM, tileR, mpt, rpt, kPairs, useF16 } = cfg;
+  const mG = tileM / mpt;
+  const rG = tileR / rpt;
+  const wg = mG * rG;
+  const BK4 = kPairs * 16;
+  const xStride = BK4 + 1;
+  const wStride = BK4 + 1;
+  const T = useF16 ? 'f16' : 'f32';
+  const V = `vec4<${T}>`;
+  const mL = Array.from({ length: mpt }, (_, i) => i);
+  const rL = Array.from({ length: rpt }, (_, i) => i);
+  return `${useF16 ? 'enable f16;\n' : ''}
+struct Params { rows: u32, cols: u32, m_tokens: u32, split_k: u32, };
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_bytes: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+var<workgroup> x_sh: array<${V}, ${tileM * xStride}>;
+var<workgroup> w_sh: array<${V}, ${tileR * wStride}>;
+${prefillGemmLoader(type, T, wStride)}
+
+@compute @workgroup_size(${wg})
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let mg = tid % ${mG}u;
+  let rg = tid / ${mG}u;
+  let row0 = wgid.x * ${tileR}u;
+  let m0 = wgid.y * ${tileM}u;
+  let sk = max(1u, params.split_k);
+  let cols_v4 = params.cols >> 2u;
+  let np = params.cols >> 6u;
+  let p_start = (np * wgid.z) / sk;
+  let p_end = (np * (wgid.z + 1u)) / sk;
+  ${rL.map(r => mL.map(m => `var a_${r}_${m}: f32 = 0.0;`).join(' ')).join('\n  ')}
+  var p = p_start;
+  while (p < p_end) {
+    let xb = p << 4u;
+    for (var i = tid; i < ${tileM * BK4}u; i += ${wg}u) {
+      let lm = i / ${BK4}u; let lc = i - lm * ${BK4}u; let gm = m0 + lm;
+      let val = select(vec4<f32>(0.0), x[gm * cols_v4 + xb + lc], gm < params.m_tokens && (p + (lc >> 4u)) < p_end);
+      x_sh[lm * ${xStride}u + lc] = ${V}(val);
+    }
+    for (var j = tid; j < ${tileR * kPairs}u; j += ${wg}u) {
+      let lr = ${kPairs === 1 ? 'j' : `j / ${kPairs}u`};
+      let kp = ${kPairs === 1 ? '0u' : `j - lr * ${kPairs}u`};
+      let gr = row0 + lr; let wp = p + kp; let wb_out = lr * ${wStride}u + kp * 16u;
+      if (gr < params.rows && wp < p_end) {
+        load64_to_sh(gr, wp, wb_out, params.cols);
+      } else {
+        for (var k = 0u; k < 16u; k++) { w_sh[wb_out + k] = ${V}(0.0); }
+      }
+    }
+    workgroupBarrier();
+    ${rL.map(r => mL.map(m => `var t_${r}_${m} = ${V}(0.0);`).join(' ')).join('\n    ')}
+    for (var k = 0u; k < ${BK4}u; k += 4u) {
+      ${[0, 1, 2, 3].map(u => `{
+        ${mL.map(m => `let xv_${m} = x_sh[(mg * ${mpt}u + ${m}u) * ${xStride}u + k + ${u}u];`).join(' ')}
+        ${rL.map(r => `let wv_${r} = w_sh[(rg * ${rpt}u + ${r}u) * ${wStride}u + k + ${u}u];`).join(' ')}
+        ${rL.map(r => mL.map(m => `t_${r}_${m} = fma(wv_${r}, xv_${m}, t_${r}_${m});`).join(' ')).join('\n        ')}
+      }`).join('\n      ')}
+    }
+    ${rL.map(r => mL.map(m => `let s_${r}_${m} = vec4<f32>(t_${r}_${m}); a_${r}_${m} += (s_${r}_${m}.x + s_${r}_${m}.y) + (s_${r}_${m}.z + s_${r}_${m}.w);`).join('\n    ')).join('\n    ')}
+    workgroupBarrier();
+    p += ${kPairs}u;
+  }
+  ${rL.map(r => mL.map(m => `{
+    let gm = m0 + mg * ${mpt}u + ${m}u; let gr = row0 + rg * ${rpt}u + ${r}u;
+    if (gm < params.m_tokens && gr < params.rows) {
+      out[(wgid.z * params.m_tokens + gm) * params.rows + gr] = a_${r}_${m};
+    }
+  }`).join(' ')).join('\n  ')}
+}`;
+}
+
+function reduceSplitKSource(mode) {
+  const biasDecl = mode === 'bias' ? '@group(0) @binding(3) var<storage, read> bias: array<vec4<f32>>;\n' : '';
+  const storeExpr = mode === 'residual' ? 'dst[i] + acc'
+    : mode === 'bias' ? 'acc + bias[(i % (params.rows >> 2u))]' : 'acc';
+  return /* wgsl */ `
+struct Params { rows: u32, m_tokens: u32, split_k: u32, pad0: u32, };
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> partials: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst: array<vec4<f32>>;
+${biasDecl}@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let total_v4 = (params.m_tokens * params.rows) >> 2u;
+  let i = gid.x;
+  if (i >= total_v4) { return; }
+  var acc = partials[i];
+  for (var s = 1u; s < params.split_k; s++) {
+    acc += partials[s * total_v4 + i];
+  }
+  dst[i] = ${storeExpr};
+}`;
+}
+
+function rmsnormBatchSource() {
+  return /* wgsl */ `
+struct Params { n: u32, eps: f32, m_tokens: u32, pad0: u32, };
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> weight: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+var<workgroup> shared_sum: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let base = wgid.x * params.n;
+  var acc: f32 = 0.0;
+  var i = tid;
+  while (i < params.n) { let v = x[base + i]; acc += v * v; i += 256u; }
+  shared_sum[tid] = acc;
+  workgroupBarrier();
+  var stride = 128u;
+  while (stride > 0u) {
+    if (tid < stride) { shared_sum[tid] += shared_sum[tid + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  let inv_rms = inverseSqrt(shared_sum[0] / f32(params.n) + params.eps);
+  i = tid;
+  while (i < params.n) { out[base + i] = x[base + i] * inv_rms * weight[i]; i += 256u; }
+}`;
+}
+
+function embeddingNormBatchSource(type) {
+  return /* wgsl */ `
+struct Params { n: u32, eps: f32, m_tokens: u32, pad0: u32, };
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> x: array<f32>;
+@group(0) @binding(2) var<storage, read> weight: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<storage, read> w_bytes: array<u32>;
+@group(0) @binding(5) var<storage, read> row_offsets: array<u32>;
+var<workgroup> shared_sum: array<f32, 256>;
+${WGSL_BYTE_HELPERS}
+${type === GGML_TYPES.Q4_K ? WGSL_K4_SCALES : ''}
+fn embedding(row: u32, i: u32) -> f32 {${embeddingReader(type)}}
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let base = wgid.x * params.n;
+  let row = row_offsets[wgid.x];
+  var acc: f32 = 0.0;
+  var i = tid;
+  while (i < params.n) { let v = embedding(row, i); x[base + i] = v; acc += v * v; i += 256u; }
+  shared_sum[tid] = acc;
+  workgroupBarrier();
+  var stride = 128u;
+  while (stride > 0u) {
+    if (tid < stride) { shared_sum[tid] += shared_sum[tid + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  let inv_rms = inverseSqrt(shared_sum[0] / f32(params.n) + params.eps);
+  i = tid;
+  while (i < params.n) { out[base + i] = x[base + i] * inv_rms * weight[i]; i += 256u; }
+}`;
+}
+
+function ropeAppendBatchSource(interleaved) {
+  return /* wgsl */ `
+const INTERLEAVED = ${interleaved};
+struct Params {
+  heads: u32, kv_heads: u32, head_dim: u32, base_pos: u32,
+  kv_half: u32, max_seq: u32, freq_base: f32, m_tokens: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> q: array<f32>;
+@group(0) @binding(2) var<storage, read> k: array<f32>;
+@group(0) @binding(3) var<storage, read> v: array<f32>;
+@group(0) @binding(4) var<storage, read_write> k_cache: array<u32>;
+@group(0) @binding(5) var<storage, read_write> v_cache: array<u32>;
+
+fn rotate(pos: u32, j: u32, x: f32, y: f32) -> vec2<f32> {
+  let exp_val = -f32(2u * j) / f32(params.head_dim);
+  let theta = f32(pos) * pow(params.freq_base, exp_val);
+  let c = cos(theta);
+  let s = sin(theta);
+  return vec2<f32>(x * c - y * s, x * s + y * c);
+}
+fn neoxLane(pos: u32, base: u32, lane: u32, half_dim: u32) -> f32 {
+  let j = lane % half_dim;
+  let pair = rotate(pos, j, k[base + j], k[base + j + half_dim]);
+  return select(pair.x, pair.y, lane >= half_dim);
+}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let tok = gid.y;
+  if (tok >= params.m_tokens) { return; }
+  let pos = params.base_pos + tok;
+  let half_dim = params.head_dim >> 1u;
+  let q_pairs = params.heads * half_dim;
+  if (gid.x < q_pairs) {
+    let q_off = tok * (params.heads * params.head_dim);
+    let j = gid.x % half_dim;
+    let lo = q_off + select(gid.x * 2u - j, gid.x * 2u, INTERLEAVED);
+    let hi = lo + select(half_dim, 1u, INTERLEAVED);
+    let pair = rotate(pos, j, q[lo], q[hi]);
+    q[lo] = pair.x;
+    q[hi] = pair.y;
+    return;
+  }
+  let i = gid.x - q_pairs;
+  if (i >= params.kv_half || pos >= params.max_seq) { return; }
+  let kv_off = tok * (params.kv_half * 2u);
+  let src = kv_off + i * 2u;
+  let dst = pos * params.kv_half + i;
+  v_cache[dst] = pack2x16float(vec2<f32>(v[src], v[src + 1u]));
+  let j = i % half_dim;
+  if (INTERLEAVED) {
+    k_cache[dst] = pack2x16float(rotate(pos, j, k[src], k[src + 1u]));
+    return;
+  }
+  let base = src - 2u * j;
+  if ((half_dim & 1u) != 0u) {
+    k_cache[dst] = pack2x16float(vec2<f32>(
+      neoxLane(pos, base, 2u * j, half_dim), neoxLane(pos, base, 2u * j + 1u, half_dim)));
+    return;
+  }
+  if (2u * j < half_dim) {
+    let a = rotate(pos, 2u * j, k[src], k[src + half_dim]);
+    let b = rotate(pos, 2u * j + 1u, k[src + 1u], k[src + half_dim + 1u]);
+    k_cache[dst] = pack2x16float(vec2<f32>(a.x, b.x));
+    k_cache[dst + half_dim / 2u] = pack2x16float(vec2<f32>(a.y, b.y));
+  }
+}`;
+}
+
+function sdpaBatchSource() {
+  return /* wgsl */ `
+struct Params {
+  n_heads: u32, n_kv_heads: u32, head_dim: u32, base_pos: u32,
+  kv_half: u32, max_seq: u32, freq_base: f32, m_tokens: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> k_cache: array<u32>;
+@group(0) @binding(3) var<storage, read> v_cache: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+var<workgroup> tile_weights: array<f32, 64>;
+var<workgroup> shared_red: array<f32, 64>;
+var<workgroup> running_m: f32;
+var<workgroup> running_l: f32;
+var<workgroup> tile_alpha: f32;
+fn max4(i: u32, s: u32) -> f32 {
+  let a = shared_red[i]; let b = shared_red[i + s]; let c = shared_red[i + 2u * s]; let d = shared_red[i + 3u * s];
+  let left = select(a, c, c > a); let right = select(b, d, d > b);
+  return select(left, right, right > left);
+}
+fn sum4(i: u32, s: u32) -> f32 {
+  return (shared_red[i] + shared_red[i + 2u * s]) + (shared_red[i + s] + shared_red[i + 3u * s]);
+}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let h = wgid.x; let tok = wgid.y; let tid = lid.x;
+  let valid_h = h < params.n_heads && tok < params.m_tokens;
+  let seq_len = params.base_pos + tok + 1u;
+  let group_size = max(1u, params.n_heads / max(1u, params.n_kv_heads));
+  let kvh = h / group_size;
+  let head_dim_half = params.head_dim >> 1u;
+  let kv_dim_half = params.n_kv_heads * head_dim_half;
+  let q_base = (tok * params.n_heads + h) * params.head_dim;
+  let scale = inverseSqrt(f32(params.head_dim));
+  if (tid == 0u) { running_m = -3.402823466e38; running_l = 0.0; tile_alpha = 0.0; }
+  workgroupBarrier();
+  var pair = vec2<f32>(0.0);
+  var tile_start = 0u;
+  while (tile_start < seq_len) {
+    let t = tile_start + tid;
+    let valid_t = valid_h && (t < seq_len);
+    var score: f32 = -3.402823466e38;
+    if (valid_t) {
+      let k_base_half = t * kv_dim_half + kvh * head_dim_half;
+      var dot: f32 = 0.0;
+      var d2 = 0u;
+      for (; d2 + 7u < head_dim_half; d2 += 8u) {
+        let kp0 = unpack2x16float(k_cache[k_base_half + d2 + 0u]); dot += q[q_base + d2 * 2u + 0u] * kp0.x + q[q_base + d2 * 2u + 1u] * kp0.y;
+        let kp1 = unpack2x16float(k_cache[k_base_half + d2 + 1u]); dot += q[q_base + d2 * 2u + 2u] * kp1.x + q[q_base + d2 * 2u + 3u] * kp1.y;
+        let kp2 = unpack2x16float(k_cache[k_base_half + d2 + 2u]); dot += q[q_base + d2 * 2u + 4u] * kp2.x + q[q_base + d2 * 2u + 5u] * kp2.y;
+        let kp3 = unpack2x16float(k_cache[k_base_half + d2 + 3u]); dot += q[q_base + d2 * 2u + 6u] * kp3.x + q[q_base + d2 * 2u + 7u] * kp3.y;
+        let kp4 = unpack2x16float(k_cache[k_base_half + d2 + 4u]); dot += q[q_base + d2 * 2u + 8u] * kp4.x + q[q_base + d2 * 2u + 9u] * kp4.y;
+        let kp5 = unpack2x16float(k_cache[k_base_half + d2 + 5u]); dot += q[q_base + d2 * 2u + 10u] * kp5.x + q[q_base + d2 * 2u + 11u] * kp5.y;
+        let kp6 = unpack2x16float(k_cache[k_base_half + d2 + 6u]); dot += q[q_base + d2 * 2u + 12u] * kp6.x + q[q_base + d2 * 2u + 13u] * kp6.y;
+        let kp7 = unpack2x16float(k_cache[k_base_half + d2 + 7u]); dot += q[q_base + d2 * 2u + 14u] * kp7.x + q[q_base + d2 * 2u + 15u] * kp7.y;
+      }
+      for (; d2 < head_dim_half; d2++) {
+        let kp = unpack2x16float(k_cache[k_base_half + d2]);
+        let d = d2 << 1u;
+        dot += q[q_base + d] * kp.x + q[q_base + d + 1u] * kp.y;
+      }
+      score = dot * scale;
+    }
+    shared_red[tid] = score; workgroupBarrier();
+    if (tid < 16u) { shared_red[tid] = max4(tid, 16u); } workgroupBarrier();
+    if (tid < 4u) { shared_red[tid] = max4(tid, 4u); } workgroupBarrier();
+    if (tid == 0u) {
+      let new_m = max(running_m, max4(0u, 1u));
+      tile_alpha = select(0.0, exp(running_m - new_m), running_l > 0.0);
+      running_m = new_m;
+    }
+    workgroupBarrier();
+    let w = select(0.0, exp(score - running_m), valid_t);
+    tile_weights[tid] = w; shared_red[tid] = w; workgroupBarrier();
+    if (tid < 16u) { shared_red[tid] = sum4(tid, 16u); } workgroupBarrier();
+    if (tid < 4u) { shared_red[tid] = sum4(tid, 4u); } workgroupBarrier();
+    let alpha = tile_alpha;
+    if (tid == 0u) { running_l = running_l * alpha + sum4(0u, 1u); }
+    if (valid_h) {
+      let tile_len = min(64u, seq_len - tile_start);
+      var d2 = tid;
+      while (d2 < head_dim_half) {
+        let d = d2 << 1u;
+        var acc = vec2<f32>(0.0);
+        if (tile_start != 0u) {
+          acc = select(vec2<f32>(out[q_base + d], out[q_base + d + 1u]) * alpha, pair * alpha, d2 < 64u);
+        }
+        var idx = tile_start * kv_dim_half + kvh * head_dim_half + d2;
+        var k = 0u;
+        for (; k + 7u < tile_len; k += 8u) {
+          acc += tile_weights[k] * unpack2x16float(v_cache[idx]);
+          acc += tile_weights[k + 1u] * unpack2x16float(v_cache[idx + kv_dim_half]);
+          acc += tile_weights[k + 2u] * unpack2x16float(v_cache[idx + 2u * kv_dim_half]);
+          acc += tile_weights[k + 3u] * unpack2x16float(v_cache[idx + 3u * kv_dim_half]);
+          acc += tile_weights[k + 4u] * unpack2x16float(v_cache[idx + 4u * kv_dim_half]);
+          acc += tile_weights[k + 5u] * unpack2x16float(v_cache[idx + 5u * kv_dim_half]);
+          acc += tile_weights[k + 6u] * unpack2x16float(v_cache[idx + 6u * kv_dim_half]);
+          acc += tile_weights[k + 7u] * unpack2x16float(v_cache[idx + 7u * kv_dim_half]);
+          idx += 8u * kv_dim_half;
+        }
+        for (; k < tile_len; k++) { acc += tile_weights[k] * unpack2x16float(v_cache[idx]); idx += kv_dim_half; }
+        if (d2 < 64u) { pair = acc; } else { out[q_base + d] = acc.x; out[q_base + d + 1u] = acc.y; }
+        d2 += 64u;
+      }
+    }
+    workgroupBarrier();
+    tile_start += 64u;
+  }
+  if (valid_h) {
+    let inv_l = select(0.0, 1.0 / running_l, running_l > 0.0);
+    if (tid < head_dim_half) {
+      out[q_base + tid * 2u] = pair.x * inv_l;
+      out[q_base + tid * 2u + 1u] = pair.y * inv_l;
+    }
+    var d = 128u + tid * 2u;
+    while (d < params.head_dim) {
+      out[q_base + d] = out[q_base + d] * inv_l;
+      if (d + 1u < params.head_dim) { out[q_base + d + 1u] = out[q_base + d + 1u] * inv_l; }
+      d += 128u;
+    }
+  }
+}`;
+}
+
+function maskUploadCount(data, vocab, sparse) {
+  if (sparse) {
+    for (let i = 0; i < data.length; i++) if (data[i] < vocab) return data.length;
+    return 0;
+  }
+  // Omitted suffix words read as zero in the shader. Ignore unused
+  // high bits in the last word without modifying the caller's mask.
+  let count = Math.min(data.length, Math.ceil(vocab / 32));
+  const tail = vocab & 31;
+  if (tail && count > (vocab >>> 5) && !(data[count - 1] & (0xffffffff >>> (32 - tail)))) count--;
+  while (count && !data[count - 1]) count--;
+  return count;
 }
 
 export class WebGpuLlamaEngine {
@@ -2473,16 +3968,35 @@ export class WebGpuLlamaEngine {
     if (ai) {
       this.adapterName = ai.description || ai.device || ai.architecture || ai.vendor || 'WebGPU Adapter';
     }
-    // Request high buffer limits so 1B-1.7B+ models (e.g. 191 MiB lm_head) fit cleanly.
+    // Request high buffer/workgroup limits so large models and BK=128 prefill GEMM fit.
+    // Request optional subgroups (split GQA SDPA) and shader-f16 (batched prefill GEMM) with core-1.0 fallback.
+    const wantSubgroups = Boolean(adapter.features?.has?.('subgroups')) &&
+      (adapter.info?.subgroupMinSize ?? 0) >= 16;
+    const wantF16 = Boolean(adapter.features?.has?.('shader-f16'));
     try {
       const lim = adapter.limits;
-      return await adapter.requestDevice({
+      const desc = {
         requiredLimits: {
           maxBufferSize: lim.maxBufferSize,
           maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize,
         },
-      });
+      };
+      if (lim.maxComputeWorkgroupStorageSize > 16384) {
+        desc.requiredLimits.maxComputeWorkgroupStorageSize = lim.maxComputeWorkgroupStorageSize;
+      }
+      const reqFeatures = [];
+      if (wantSubgroups) reqFeatures.push('subgroups');
+      if (wantF16) reqFeatures.push('shader-f16');
+      if (reqFeatures.length) desc.requiredFeatures = reqFeatures;
+      const dev = await adapter.requestDevice(desc);
+      this._hasSubgroups = wantSubgroups && Boolean(dev.features?.has?.('subgroups'));
+      this._hasF16 = wantF16 && Boolean(dev.features?.has?.('shader-f16'));
+      this._maxWgShMem = dev.limits?.maxComputeWorkgroupStorageSize ?? 16384;
+      return dev;
     } catch {
+      this._hasSubgroups = false;
+      this._hasF16 = false;
+      this._maxWgShMem = 16384;
       return await adapter.requestDevice();
     }
   }
@@ -2610,6 +4124,21 @@ export class WebGpuLlamaEngine {
     await this._compilePipeline(pipe, ropeAppendSource(ropeInterleaved));
   }
 
+  async _prepareSplitSdpa() {
+    const { heads, kvHeads, headDim } = this.header.config;
+    const g = gqaSdpaFastGroup(heads, kvHeads, headDim);
+    if (!g) {
+      this.scratch.splitPipe = null;
+      return;
+    }
+    const useSg = Boolean(this._hasSubgroups && this.device?.features?.has?.('subgroups'));
+    const pipe = `gqa_causal_sdpa_${useSg ? 'sg' : 'core'}_d${headDim}_g${g}`;
+    this.scratch.splitPipe = pipe;
+    if (this.pipelines[pipe]) return;
+    const code = useSg ? gqaSdpaSubgroupsSource(headDim, g) : gqaSdpaCoreSource(headDim, g);
+    await this._compilePipeline(pipe, code);
+  }
+
   _ropeAppendOp(kv) {
     const { heads, kvHeads, headDim } = this.header.config;
     const wgX = Math.ceil((heads + kvHeads) * (headDim >> 1) / 64);
@@ -2619,14 +4148,15 @@ export class WebGpuLlamaEngine {
     return { pipe, bg, wgX, wgY: 1 };
   }
 
-  // Static GEMV parameters depend only on matrix dimensions. A model
-  // typically has five shapes, even with hundreds of weight tensors.
-  _gemvShape(rows, cols) {
+  // Static GEMV parameters depend only on matrix dimensions and dispatch tile.
+  _gemvShape(rows, cols, rowsPerThread = 0) {
     const cache = this.scratch.gemvShapes ??= new Map();
-    const key = rows + 'x' + cols;
+    const key = rowsPerThread ? `${rows}x${cols}f${rowsPerThread}` : `${rows}x${cols}`;
     let shape = cache.get(key);
     if (!shape) {
-      const { wgX, wgY } = calcGemvDispatch(rows);
+      const { wgX, wgY } = rowsPerThread
+        ? calcFastGemvDispatch(rows, rowsPerThread)
+        : calcGemvDispatch(rows);
       const uniform = this._createUniformBuffer(this._encodeU32(rows, cols, wgX, 0), 'u_gemv_' + key);
       shape = { uniform, wgX, wgY };
       cache.set(key, shape);
@@ -2635,18 +4165,42 @@ export class WebGpuLlamaEngine {
   }
 
   async _prepareProjectionPipes(layers) {
+    const { hidden, inter, vocab, kvHeads, headDim } = this.header.config;
+    const kvDim = kvHeads * headDim;
     const bias = new Set();
     const residual = new Set();
+    const fast = new Map();
     const w = this.weightBuffers;
+    const addFast = (type, rows, cols, mode = '') => {
+      const base = this._gemvPipeFor(type);
+      const rpt = fastGemvRowsPerThread(base, rows, cols);
+      if (!rpt) return;
+      const name = fastGemvPipeName(base, rpt, mode);
+      if (!this.pipelines[name] && !fast.has(name)) fast.set(name, [base, rpt, mode]);
+    };
     for (let l = 0; l < layers; l++) {
       const p = 'blk.' + l + '.';
-      for (const axis of ['q', 'k', 'v']) {
+      for (const [axis, rows] of [['q', hidden], ['k', kvDim], ['v', kvDim]]) {
         const prefix = p + 'attn_' + axis;
-        if (w[prefix + '.bias']) bias.add(w[prefix + '.weight'].meta.ggmlType);
+        const t = w[prefix + '.weight'].meta.ggmlType;
+        if (w[prefix + '.bias']) {
+          bias.add(t);
+          addFast(t, rows, hidden, 'bias');
+        } else {
+          addFast(t, rows, hidden);
+        }
       }
-      residual.add(w[p + 'attn_output.weight'].meta.ggmlType);
-      residual.add(w[p + 'ffn_down.weight'].meta.ggmlType);
+      const ao = w[p + 'attn_output.weight'].meta.ggmlType;
+      residual.add(ao);
+      addFast(ao, hidden, hidden, 'residual');
+      addFast(w[p + 'ffn_gate.weight'].meta.ggmlType, inter, hidden);
+      addFast(w[p + 'ffn_up.weight'].meta.ggmlType, inter, hidden);
+      const fd = w[p + 'ffn_down.weight'].meta.ggmlType;
+      residual.add(fd);
+      addFast(fd, hidden, inter, 'residual');
     }
+    const lmHead = w['output.weight'] || w['token_embd.weight'];
+    if (lmHead) addFast(lmHead.meta.ggmlType, vocab, hidden);
     const pending = [];
     for (const [mode, types] of [['bias', bias], ['residual', residual]]) {
       for (const type of types) {
@@ -2655,13 +4209,19 @@ export class WebGpuLlamaEngine {
         if (!this.pipelines[name]) pending.push(this._compilePipeline(name, projectionSource(pipe, mode)));
       }
     }
+    for (const [name, [base, rpt, mode]] of fast) {
+      pending.push(this._compilePipeline(name, fastGemvSource(base, rpt, mode)));
+    }
     return Promise.all(pending);
   }
 
   _buildGemvOp(wEntry, inBuf, outBuf, rows, cols, mode = '', bias = null) {
     const base = this._gemvPipeFor(wEntry.meta.ggmlType);
-    const pipe = mode ? base + '_' + mode : base;
-    const { uniform, wgX, wgY } = this._gemvShape(rows, cols);
+    const rpt = fastGemvRowsPerThread(base, rows, cols);
+    const fastName = rpt ? fastGemvPipeName(base, rpt, mode) : '';
+    const useFast = fastName && Boolean(this.pipelines[fastName]);
+    const pipe = useFast ? fastName : (mode ? base + '_' + mode : base);
+    const { uniform, wgX, wgY } = this._gemvShape(rows, cols, useFast ? rpt : 0);
     const buffers = [inBuf, wEntry.buffer, outBuf];
     if (bias) buffers.push(bias.buffer);
     const bg = this._makeBindGroup(pipe, uniform, buffers);
@@ -2726,9 +4286,9 @@ export class WebGpuLlamaEngine {
 
   _bindMaskOps() {
     const s = this.scratch;
-    const vocab = this.header.config.vocab;
-    this.denseOps = [{
-      pipe: 'mask_logits_dense', wgX: Math.ceil(vocab / 256),
+    // Rebuild the fused binding lazily after mask buffer growth.
+    this.denseOps = s.candidates ? null : [{
+      pipe: 'mask_logits_dense', wgX: Math.ceil(this.header.config.vocab / 256),
       bg: this._makeBindGroup('mask_logits_dense', this.dynUniforms.maskDense, [s.maskBuf, s.logits]),
     }, ...this.argmaxOps];
     const sparse = (target, wgX) => ({
@@ -2868,10 +4428,28 @@ export class WebGpuLlamaEngine {
     const uSwiglu = this._createUniformBuffer(this._encodeU32(inter, 0), 'u_swiglu');
     const swiglu = { pipe: 'swiglu_mul', wgX: Math.ceil(inter / 256), wgY: 1,
       bg: this._makeBindGroup('swiglu_mul', uSwiglu, [s.gate, s.up, s.act]) };
+    const useRmsVec4 = (hidden & 3) === 0 && hidden >= 256;
+    const normPipe = useRmsVec4 ? 'rmsnorm_vec4' : 'rmsnorm';
+    const fusedRpt = inter >= 8192 ? 4 : 2;
+    const fusedPipe = `fused_swiglu_q4_0_f${fusedRpt}`;
+    const canFuseLayer = (l) => (hidden & 63) === 0 && inter >= 128 &&
+      this.weightBuffers[`blk.${l}.ffn_gate.weight`].meta.ggmlType === GGML_TYPES.Q4_0 &&
+      this.weightBuffers[`blk.${l}.ffn_up.weight`].meta.ggmlType === GGML_TYPES.Q4_0;
+    let needFused = false;
+    for (let l = 0; l < layers; l++) { if (canFuseLayer(l)) { needFused = true; break; } }
+    const auxPending = [];
+    if (useRmsVec4 && !this.pipelines.rmsnorm_vec4) {
+      auxPending.push(this._compilePipeline('rmsnorm_vec4', rmsnormVec4Source()));
+    }
+    if (needFused && !this.pipelines[fusedPipe]) {
+      auxPending.push(this._compilePipeline(fusedPipe, fusedSwigluQ4_0Source(fusedRpt)));
+    }
     const [embedding] = await Promise.all([
       s.gpuEmbedding ? this._embeddingNormOp(uNormHidden, this.weightBuffers['blk.0.attn_norm.weight'].buffer) : null,
       this._prepareRopeAppend(),
+      this._prepareSplitSdpa(),
       this._prepareProjectionPipes(layers),
+      ...auxPending,
     ]);
 
     for (let l = 0; l < layers; l++) {
@@ -2879,7 +4457,7 @@ export class WebGpuLlamaEngine {
       const ops = [];
       const normWeight = this.weightBuffers[`${p}attn_norm.weight`].buffer;
       ops.push(l === 0 && embedding ? embedding
-        : { pipe: 'rmsnorm', bg: this._makeBindGroup('rmsnorm', uNormHidden, [s.x, normWeight, s.norm]), wgX: 1, wgY: 1 });
+        : { pipe: normPipe, bg: this._makeBindGroup(normPipe, uNormHidden, [s.x, normWeight, s.norm]), wgX: 1, wgY: 1 });
       ops.push(this._attentionProjection(p + 'attn_q', s.q, hidden, hidden));
       ops.push(this._attentionProjection(p + 'attn_k', s.k, kvDim, hidden));
       ops.push(this._attentionProjection(p + 'attn_v', s.v, kvDim, hidden));
@@ -2892,17 +4470,24 @@ export class WebGpuLlamaEngine {
       this._layerKvOps.push({ kvAppendIdx, sdpaIdx });
 
       ops.push(this._buildGemvOp(this.weightBuffers[`${p}attn_output.weight`], s.attn, s.x, hidden, hidden, 'residual'));
-      ops.push({ pipe: 'rmsnorm', bg: this._makeBindGroup('rmsnorm', uNormHidden, [s.x, this.weightBuffers[`${p}ffn_norm.weight`].buffer, s.norm]), wgX: 1, wgY: 1 });
-      ops.push(this._buildGemvOp(this.weightBuffers[`${p}ffn_gate.weight`], s.norm, s.gate, inter, hidden));
-      ops.push(this._buildGemvOp(this.weightBuffers[`${p}ffn_up.weight`], s.norm, s.up, inter, hidden));
-      ops.push(swiglu);
+      ops.push({ pipe: normPipe, bg: this._makeBindGroup(normPipe, uNormHidden, [s.x, this.weightBuffers[`${p}ffn_norm.weight`].buffer, s.norm]), wgX: 1, wgY: 1 });
+      if (canFuseLayer(l) && this.pipelines[fusedPipe]) {
+        const { uniform, wgX, wgY } = this._gemvShape(inter, hidden, fusedRpt);
+        ops.push({ pipe: fusedPipe, wgX, wgY, bg: this._makeBindGroup(fusedPipe, uniform, [
+          s.norm, this.weightBuffers[`${p}ffn_gate.weight`].buffer, this.weightBuffers[`${p}ffn_up.weight`].buffer, s.act,
+        ]) });
+      } else {
+        ops.push(this._buildGemvOp(this.weightBuffers[`${p}ffn_gate.weight`], s.norm, s.gate, inter, hidden));
+        ops.push(this._buildGemvOp(this.weightBuffers[`${p}ffn_up.weight`], s.norm, s.up, inter, hidden));
+        ops.push(swiglu);
+      }
       ops.push(this._buildGemvOp(this.weightBuffers[`${p}ffn_down.weight`], s.act, s.x, hidden, inter, 'residual'));
       this.layerPlan.push(ops);
     }
 
     const lmHead = this.weightBuffers['output.weight'] || this.weightBuffers['token_embd.weight'];
     this.outPlan = [
-      { pipe: 'rmsnorm', bg: this._makeBindGroup('rmsnorm', uNormHidden, [s.x, this.weightBuffers['output_norm.weight'].buffer, s.norm]), wgX: 1, wgY: 1 },
+      { pipe: normPipe, bg: this._makeBindGroup(normPipe, uNormHidden, [s.x, this.weightBuffers['output_norm.weight'].buffer, s.norm]), wgX: 1, wgY: 1 },
       this._buildGemvOp(lmHead, s.norm, s.logits, vocab, hidden),
     ];
   }
@@ -2923,7 +4508,7 @@ export class WebGpuLlamaEngine {
     if (this.scratch.parts &&
         attentionPartitions(c.runtimeMaxSeq, c.headDim) !== attentionPartitions(clampedSeq, c.headDim)) {
       this._untrackAndDestroy(this.scratch.parts);
-      this.scratch.parts = this.scratch.splitPlans = this.scratch.splitTemplate = null;
+      this.scratch.parts = this.scratch.splitPlans = this.scratch.splitTemplates = null;
     }
     c.runtimeMaxSeq = clampedSeq;
     this._planKvGrowth();
@@ -3022,12 +4607,15 @@ export class WebGpuLlamaEngine {
 
   _kvBindings(pair) {
     const { k, v } = pair;
-    const { q, attn, parts } = this.scratch;
+    const { q, attn, parts, splitPipe } = this.scratch;
     const u = this.dynUniforms.sdpa;
     return {
       append: this._ropeAppendOp(pair).bg,
       attention: this._makeBindGroup('gqa_causal_sdpa', u, [q, k, v, attn]),
       split: parts && this._makeBindGroup('gqa_causal_sdpa', u, [q, k, v, parts]),
+      splitFast: parts && splitPipe && this.pipelines[splitPipe]
+        ? this._makeBindGroup(splitPipe, u, [q, k, v, parts])
+        : null,
     };
   }
 
@@ -3044,14 +4632,18 @@ export class WebGpuLlamaEngine {
     // KV pairs precede removable scratch buffers in the tracking list.
     // Reusing their slots avoids scanning weights on each migration.
     this.allBuffers.length = mark;
+    this.scratch.batchKvGen = (this.scratch.batchKvGen | 0) + 1;
     const plans = this.scratch.parts ? Object.values(this.scratch.splitPlans) : [];
+    const fastPipe = this.scratch.splitPipe;
     for (let i = 0; i < next.length; i++) {
       const l = first + i;
       const { kvAppendIdx, sdpaIdx } = this._layerKvOps[l];
       // Split plans share the append op, but need their own SDPA binding.
       this.layerPlan[l][kvAppendIdx].bg = groups[i].append;
       this.layerPlan[l][sdpaIdx].bg = groups[i].attention;
-      for (const plan of plans) plan[l][sdpaIdx].bg = groups[i].split;
+      for (const plan of plans) {
+        plan[l][sdpaIdx].bg = plan[l][sdpaIdx].pipe === fastPipe ? groups[i].splitFast : groups[i].split;
+      }
       const slot = this._kvBufferBase + 2 * l;
       this.allBuffers[slot] = next[i].k;
       this.allBuffers[slot + 1] = next[i].v;
@@ -3082,7 +4674,7 @@ export class WebGpuLlamaEngine {
 
   _prepareSplitAttention(parts) {
     const s = this.scratch;
-    const { heads, headDim, runtimeMaxSeq } = this.header.config;
+    const { heads, kvHeads, headDim, runtimeMaxSeq } = this.header.config;
     const bytes = heads * (headDim + 2) * 4;
     if (!s.parts) {
       // Shared by all layers. Plans differ only in dispatch and binding size.
@@ -3090,7 +4682,13 @@ export class WebGpuLlamaEngine {
       if (capacity > this._adapterMaxBufferBytes()) return this.layerPlan;
       s.parts = this._createEmptyBuffer(capacity, globalThis.GPUBufferUsage?.STORAGE ?? 0x80, 'attention_parts');
       s.splitPlans = Object.create(null);
+      s.splitTemplates = Object.create(null);
     }
+    const minWg = s.splitPipe?.includes('_sg_') ? FAST_SDPA_SG_MIN_WGROUPS : FAST_SDPA_CORE_MIN_WGROUPS;
+    const useFast = Boolean(s.splitPipe && this.pipelines[s.splitPipe] && kvHeads * parts >= minWg);
+    const splitPipe = useFast ? s.splitPipe : 'gqa_causal_sdpa';
+    const splitWgX = useFast ? kvHeads : heads;
+    const template = s.splitTemplates[splitPipe];
     const u = this.dynUniforms.sdpa;
     // arrayLength in merge_sdpa sees just the active partitions.
     const bg = this.device.createBindGroup({
@@ -3107,14 +4705,14 @@ export class WebGpuLlamaEngine {
       // Only merge_sdpa binds a tier-specific byte range. The split pass
       // always binds the entire scratch buffer, even after a KV migration.
       const kv = this.kvCaches[l];
-      const split = { pipe: 'gqa_causal_sdpa', wgX: heads, wgY: parts,
-        bg: s.splitTemplate?.[l][sdpaIdx].bg ??
-          this._makeBindGroup('gqa_causal_sdpa', u, [s.q, kv.k, kv.v, s.parts]) };
+      const split = { pipe: splitPipe, wgX: splitWgX, wgY: parts,
+        bg: template?.[l][sdpaIdx].bg ??
+          this._makeBindGroup(splitPipe, u, [s.q, kv.k, kv.v, s.parts]) };
       const layer = ops.slice();
       layer.splice(sdpaIdx, 1, split, merge);
       return layer;
     });
-    s.splitTemplate ??= plan;
+    s.splitTemplates[splitPipe] ??= plan;
     s.splitPlans[parts] = plan;
     return plan;
   }
@@ -3137,8 +4735,8 @@ export class WebGpuLlamaEngine {
 
     const vocab = this.header.config.vocab;
     const data = values instanceof Uint32Array ? values : Uint32Array.from(values);
-    const count = sparse ? data.length : Math.min(data.length, Math.ceil(vocab / 32));
-    if (!hasMaskCandidate(data, count, vocab, sparse)) return this.argmaxOps;
+    const count = maskUploadCount(data, vocab, sparse);
+    if (!count) return this.argmaxOps;
 
     this._ensureMaskBuffer(count * 4);
     // writeBuffer snapshots both sources, so the same host uniform can
@@ -3149,8 +4747,17 @@ export class WebGpuLlamaEngine {
     this.device.queue.writeBuffer(this.scratch.maskBuf, 0, data, 0, count);
     const uniform = sparse ? this.dynUniforms.argmaxSparse : this.dynUniforms.maskDense;
     this.device.queue.writeBuffer(uniform, 0, params);
-    if (!sparse) return this.denseOps;
-    return count >= PARALLEL_ARGMAX_MIN ? this.wideSparseOps : this.sparseOps;
+    if (!sparse) {
+      if (!this.denseOps) {
+        const s = this.scratch;
+        const pipe = 'argmax_dense';
+        const fused = this._lazyOp(pipe, this.pipelines[pipe] ? null : argmaxSource(false, true),
+          uniform, [s.maskBuf, s.logits, s.candidates], this.argmaxOps[0].wgX);
+        this.denseOps = [fused, this.argmaxOps[1]];
+      }
+      return this.denseOps;
+    }
+    return count >= PARALLEL_SPARSE_MIN ? this.wideSparseOps : this.sparseOps;
   }
 
   _sampleOutput(enc, pass, opts) {
@@ -3176,9 +4783,9 @@ export class WebGpuLlamaEngine {
   _indexedOutputPlan() {
     const s = this.scratch;
     if (s.indexedOp) return s.indexedOp;
-    const source = this.outPlan[1].pipe;
-    const pipe = source + '_indexed';
     const head = this.weightBuffers['output.weight'] || this.weightBuffers['token_embd.weight'];
+    const source = this._gemvPipeFor(head.meta.ggmlType);
+    const pipe = source + '_indexed';
     s.indexedParams ??= this._createUniformBuffer(this._encodeU32(0, 0), 'indexed_params');
     const op = this._lazyOp(pipe, this.pipelines[pipe] ? null : indexedGemvSource(source),
       s.indexedParams, [s.norm, head.buffer, s.logits, s.maskBuf], 1);
@@ -3328,7 +4935,7 @@ export class WebGpuLlamaEngine {
       // Sampling is synchronous and never retains the mapped view.
       const logits = new Float32Array(readback.getMappedRange());
       seedSampler(this.rngBox, samplerOpts.seed);
-      return sampleFromLogits(logits, this.recentTokens, samplerOpts, this.rngBox);
+      return sampleLogitView(logits, this.recentTokens, samplerOpts, this.rngBox, true);
     } finally {
       readback.unmap();
     }
@@ -3427,6 +5034,296 @@ export class WebGpuLlamaEngine {
     this.device.queue.submit([enc.finish()]);
   }
 
+  _canBatchPrefill() {
+    if (!this.header || !this.device || !this.kvCaches.length) return false;
+    const { hidden, inter, layers, kvHeads, headDim } = this.header.config;
+    const kvDim = kvHeads * headDim;
+    if (layers < 1 || hidden < 256 || inter < 256 || headDim % 2 !== 0) return false;
+    if (hidden % 4 !== 0 || inter % 4 !== 0 || kvDim % 4 !== 0) return false;
+    const w = this.weightBuffers;
+    const okW = (name, cols) => {
+      const entry = w[name];
+      if (!entry) return false;
+      const t = entry.meta.ggmlType;
+      if (!PREFILL_GEMM_TYPES.has(t)) return false;
+      const align = (t === GGML_TYPES.Q4_K || t === GGML_TYPES.Q6_K) ? 256 : 64;
+      return cols % align === 0;
+    };
+    for (let l = 0; l < layers; l++) {
+      const p = `blk.${l}.`;
+      if (!okW(p + 'attn_q.weight', hidden) || !okW(p + 'attn_k.weight', hidden) ||
+          !okW(p + 'attn_v.weight', hidden) || !okW(p + 'attn_output.weight', hidden) ||
+          !okW(p + 'ffn_gate.weight', hidden) || !okW(p + 'ffn_up.weight', hidden) ||
+          !okW(p + 'ffn_down.weight', inter)) return false;
+    }
+    return true;
+  }
+
+  async _prepareBatchPrefill() {
+    const { hidden, inter, layers, ropeInterleaved } = this.header.config;
+    const hasF16 = Boolean(this._hasF16 && this.device?.features?.has?.('shader-f16'));
+    const maxSh = this._maxWgShMem || this.device?.limits?.maxComputeWorkgroupStorageSize || 16384;
+    const maxActRow = Math.max(hidden, inter);
+    // Keep batched prefill scratch bounded (~<= 64 MiB even for Llama-3.1-8B).
+    const kvDim = this.header.config.kvHeads * this.header.config.headDim;
+    const perTokBytes = (hidden * 4 + kvDim * 2 + inter * 3) * 4;
+    const maxChunk = Math.max(16, Math.min(BATCH_PREFILL_CHUNK,
+      2 ** Math.floor(Math.log2(Math.max(16, (32 * 1024 * 1024) / Math.max(1, perTokBytes))))));
+    const maxSk = maxChunk <= 16 ? 8 : 4;
+    const bytes = globalThis.GPUBufferUsage?.STORAGE ?? 0x80;
+    const copyDst = globalThis.GPUBufferUsage?.COPY_DST ?? 0x08;
+    const copySrc = globalThis.GPUBufferUsage?.COPY_SRC ?? 0x04;
+    const bp = this.scratch.bp = {
+      maxChunk, maxSk,
+      x: this._createEmptyBuffer(maxChunk * hidden * 4, bytes | copyDst | copySrc, 'bp_x'),
+      norm: this._createEmptyBuffer(maxChunk * hidden * 4, bytes, 'bp_norm'),
+      q: this._createEmptyBuffer(maxChunk * hidden * 4, bytes, 'bp_q'),
+      k: this._createEmptyBuffer(maxChunk * kvDim * 4, bytes, 'bp_k'),
+      v: this._createEmptyBuffer(maxChunk * kvDim * 4, bytes, 'bp_v'),
+      attn: this._createEmptyBuffer(maxChunk * hidden * 4, bytes, 'bp_attn'),
+      gate: this._createEmptyBuffer(maxChunk * inter * 4, bytes, 'bp_gate'),
+      up: this._createEmptyBuffer(maxChunk * inter * 4, bytes, 'bp_up'),
+      act: this._createEmptyBuffer(maxChunk * inter * 4, bytes, 'bp_act'),
+      partials: this._createEmptyBuffer(Math.max(maxSk * maxChunk, 8 * 16) * maxActRow * 4, bytes, 'bp_partials'),
+      rowOffsets: this._createEmptyBuffer(maxChunk * 4, bytes | copyDst, 'bp_rows'),
+      uNorm: this._createUniformBuffer(new Uint8Array(16), 'u_bp_norm'),
+      uSwiglu: this._createUniformBuffer(new Uint8Array(16), 'u_bp_swiglu'),
+      uRope: this._createUniformBuffer(new Uint8Array(PREFILL_PARAMS_BYTES), 'u_bp_rope'),
+      uGemms: new Map(),
+      uReds: new Map(),
+      layerOps: null,
+      kvGen: -1,
+      lastM: -1,
+      embBytesBuf: this.scratch.gpuEmbedding ? new Float32Array(0) : new Float32Array(maxChunk * hidden),
+      rowOffArr: new Uint32Array(maxChunk),
+    };
+
+    const pending = [];
+    const needPipe = (name, codeFn) => {
+      if (!this.pipelines[name]) pending.push(this._compilePipeline(name, codeFn()));
+    };
+    needPipe('rmsnorm_batch', rmsnormBatchSource);
+    if (this.scratch.gpuEmbedding) {
+      needPipe(`embedding_norm_batch_${this.embMeta.ggmlType}`, () => embeddingNormBatchSource(this.embMeta.ggmlType));
+    }
+    const ropePipe = ropeInterleaved ? 'rope_append_batch_norm' : 'rope_append_batch_neox';
+    bp.ropePipe = ropePipe;
+    needPipe(ropePipe, () => ropeAppendBatchSource(ropeInterleaved));
+    needPipe('sdpa_batch', sdpaBatchSource);
+    for (const m of ['', 'bias', 'residual']) {
+      needPipe(`reduce_splitk_${m || 'plain'}`, () => reduceSplitKSource(m));
+    }
+
+    const w = this.weightBuffers;
+    const seenGemm = new Set();
+    const regGemm = (name, cols) => {
+      const t = w[name].meta.ggmlType;
+      const cfg = prefillGemmConfig(hasF16, maxSh, cols);
+      const pn = prefillGemmPipeName(t, cfg);
+      if (!seenGemm.has(pn)) {
+        seenGemm.add(pn);
+        needPipe(pn, () => prefillGemmSource(t, cfg));
+      }
+      return { pipe: pn, cfg };
+    };
+    bp.gemmMeta = [];
+    for (let l = 0; l < layers; l++) {
+      const p = `blk.${l}.`;
+      bp.gemmMeta.push({
+        q: regGemm(p + 'attn_q.weight', hidden),
+        k: regGemm(p + 'attn_k.weight', hidden),
+        v: regGemm(p + 'attn_v.weight', hidden),
+        ao: regGemm(p + 'attn_output.weight', hidden),
+        gate: regGemm(p + 'ffn_gate.weight', hidden),
+        up: regGemm(p + 'ffn_up.weight', hidden),
+        down: regGemm(p + 'ffn_down.weight', inter),
+      });
+    }
+    await Promise.all(pending);
+    return bp;
+  }
+
+  _bpGemmUniform(rows, cols) {
+    const bp = this.scratch.bp;
+    const key = `${rows}x${cols}`;
+    let u = bp.uGemms.get(key);
+    if (!u) {
+      u = this._createUniformBuffer(this._encodeU32(rows, cols, 1, 1), 'u_bpg_' + key);
+      bp.uGemms.set(key, u);
+    }
+    return u;
+  }
+
+  _bpRedUniform(rows, cols) {
+    const bp = this.scratch.bp;
+    const key = `${rows}x${cols}`;
+    let u = bp.uReds.get(key);
+    if (!u) {
+      u = this._createUniformBuffer(this._encodeU32(rows, 1, 1, 0), 'u_bpr_' + key);
+      bp.uReds.set(key, u);
+    }
+    return u;
+  }
+
+  _bpLayerOps() {
+    const bp = this.scratch.bp;
+    const kvGen = this.scratch.batchKvGen | 0;
+    if (bp.layerOps && bp.kvGen === kvGen) return bp.layerOps;
+    const { hidden, inter, layers, kvHeads, headDim } = this.header.config;
+    const kvDim = kvHeads * headDim;
+    const w = this.weightBuffers;
+    const mkProj = (meta, wEntry, biasEntry, inBuf, outBuf, rows, cols, mode) => {
+      const uG = this._bpGemmUniform(rows, cols);
+      const uR = this._bpRedUniform(rows, cols);
+      const redPipe = `reduce_splitk_${mode || 'plain'}`;
+      const redBufs = mode === 'bias' ? [bp.partials, outBuf, biasEntry.buffer] : [bp.partials, outBuf];
+      return {
+        gemmPipe: meta.pipe, cfg: meta.cfg, uG, rows, cols,
+        gemmBg: this._makeBindGroup(meta.pipe, uG, [inBuf, wEntry.buffer, bp.partials]),
+        redPipe, uR,
+        redBg: this._makeBindGroup(redPipe, uR, redBufs),
+      };
+    };
+    const layerOps = [];
+    for (let l = 0; l < layers; l++) {
+      const p = `blk.${l}.`;
+      const gm = bp.gemmMeta[l];
+      const kv = this.kvCaches[l];
+      const embOp = (l === 0 && this.scratch.gpuEmbedding) ? {
+        pipe: `embedding_norm_batch_${this.embMeta.ggmlType}`,
+        bg: this._makeBindGroup(`embedding_norm_batch_${this.embMeta.ggmlType}`, bp.uNorm,
+          [bp.x, w[`${p}attn_norm.weight`].buffer, bp.norm, w['token_embd.weight'].buffer, bp.rowOffsets]),
+      } : {
+        pipe: 'rmsnorm_batch',
+        bg: this._makeBindGroup('rmsnorm_batch', bp.uNorm, [bp.x, w[`${p}attn_norm.weight`].buffer, bp.norm]),
+      };
+      layerOps.push({
+        attnNorm: embOp,
+        q: mkProj(gm.q, w[p + 'attn_q.weight'], w[p + 'attn_q.bias'], bp.norm, bp.q, hidden, hidden, w[p + 'attn_q.bias'] ? 'bias' : ''),
+        k: mkProj(gm.k, w[p + 'attn_k.weight'], w[p + 'attn_k.bias'], bp.norm, bp.k, kvDim, hidden, w[p + 'attn_k.bias'] ? 'bias' : ''),
+        v: mkProj(gm.v, w[p + 'attn_v.weight'], w[p + 'attn_v.bias'], bp.norm, bp.v, kvDim, hidden, w[p + 'attn_v.bias'] ? 'bias' : ''),
+        ropeBg: this._makeBindGroup(bp.ropePipe, bp.uRope, [bp.q, bp.k, bp.v, kv.k, kv.v]),
+        sdpaBg: this._makeBindGroup('sdpa_batch', bp.uRope, [bp.q, kv.k, kv.v, bp.attn]),
+        ao: mkProj(gm.ao, w[p + 'attn_output.weight'], null, bp.attn, bp.x, hidden, hidden, 'residual'),
+        ffnNorm: { pipe: 'rmsnorm_batch', bg: this._makeBindGroup('rmsnorm_batch', bp.uNorm, [bp.x, w[`${p}ffn_norm.weight`].buffer, bp.norm]) },
+        gate: mkProj(gm.gate, w[p + 'ffn_gate.weight'], null, bp.norm, bp.gate, inter, hidden, ''),
+        up: mkProj(gm.up, w[p + 'ffn_up.weight'], null, bp.norm, bp.up, inter, hidden, ''),
+        swigluBg: this._makeBindGroup('swiglu_mul', bp.uSwiglu, [bp.gate, bp.up, bp.act]),
+        down: mkProj(gm.down, w[p + 'ffn_down.weight'], null, bp.act, bp.x, hidden, inter, 'residual'),
+      });
+    }
+    bp.layerOps = layerOps;
+    bp.kvGen = kvGen;
+    return layerOps;
+  }
+
+  _encodeBatchPrefillChunk(tokens, start, count, last, opts) {
+    const bp = this.scratch.bp;
+    const { hidden, inter, heads, kvHeads, headDim, vocab, rmsEps, ropeFreqBase, runtimeMaxSeq } = this.header.config;
+    const rowBytes = ggmlRowBytes(this.embMeta.ggmlType, hidden);
+    if (this.scratch.gpuEmbedding) {
+      for (let k = 0; k < count; k++) {
+        const tid = tokens[start + k] | 0;
+        if (tid < 0 || tid >= vocab) throw new RangeError(`tokenId ${tid} out of bounds [0, ${vocab})`);
+        bp.rowOffArr[k] = tid * rowBytes;
+        if (start + k >= tokens.length - 64) this._pushRecent(tid);
+      }
+      this.device.queue.writeBuffer(bp.rowOffsets, 0, bp.rowOffArr.buffer, 0, count * 4);
+    } else {
+      for (let k = 0; k < count; k++) {
+        const tid = tokens[start + k] | 0;
+        if (tid < 0 || tid >= vocab) throw new RangeError(`tokenId ${tid} out of bounds [0, ${vocab})`);
+        const dstView = new Float32Array(bp.embBytesBuf.buffer, k * hidden * 4, hidden);
+        dequantRowByType(this.embBytes, this.embMeta.ggmlType, tid * rowBytes, hidden, dstView);
+        if (start + k >= tokens.length - 64) this._pushRecent(tid);
+      }
+      this.device.queue.writeBuffer(bp.x, 0, bp.embBytesBuf.buffer, 0, count * hidden * 4);
+    }
+
+    const basePos = this.kvPos;
+    const abNorm = new ArrayBuffer(16);
+    const dvNorm = new DataView(abNorm);
+    dvNorm.setUint32(0, hidden, true); dvNorm.setFloat32(4, rmsEps, true); dvNorm.setUint32(8, count, true);
+    this.device.queue.writeBuffer(bp.uNorm, 0, abNorm);
+    this.device.queue.writeBuffer(bp.uSwiglu, 0, this._encodeU32(count * inter, 0));
+    const abRope = new ArrayBuffer(PREFILL_PARAMS_BYTES);
+    const dvRope = new DataView(abRope);
+    dvRope.setUint32(0, heads, true); dvRope.setUint32(4, kvHeads, true); dvRope.setUint32(8, headDim, true);
+    dvRope.setUint32(12, basePos, true); dvRope.setUint32(16, this.kvDimHalf, true); dvRope.setUint32(20, runtimeMaxSeq, true);
+    dvRope.setFloat32(24, ropeFreqBase, true); dvRope.setUint32(28, count, true);
+    this.device.queue.writeBuffer(bp.uRope, 0, abRope);
+
+    // Update unique (rows, cols) GEMM and reduce uniforms once per chunk.
+    const layers = this._bpLayerOps();
+    const seenG = new Set(), seenR = new Set();
+    const writeProjUni = (proj) => {
+      const sk = Math.min(bp.maxSk, prefillGemmSplitK(proj.cols, proj.rows, count, proj.cfg));
+      const gk = `${proj.rows}x${proj.cols}`;
+      if (!seenG.has(gk)) {
+        seenG.add(gk);
+        this.device.queue.writeBuffer(proj.uG, 0, this._encodeU32(proj.rows, proj.cols, count, sk));
+      }
+      if (!seenR.has(gk)) {
+        seenR.add(gk);
+        this.device.queue.writeBuffer(proj.uR, 0, this._encodeU32(proj.rows, count, sk, 0));
+      }
+      return sk;
+    };
+    const l0 = layers[0];
+    const skMap = {
+      q: writeProjUni(l0.q), k: writeProjUni(l0.k), v: writeProjUni(l0.v),
+      ao: writeProjUni(l0.ao), gate: writeProjUni(l0.gate), up: writeProjUni(l0.up), down: writeProjUni(l0.down),
+    };
+
+    const ropeWgX = Math.ceil((heads + kvHeads) * (headDim >> 1) / 64);
+    const swigluWgX = Math.ceil((count * inter) / 256);
+    const enc = this.device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    const emitProj = (proj, sk) => {
+      pass.setPipeline(this.pipelines[proj.gemmPipe]);
+      pass.setBindGroup(0, proj.gemmBg);
+      pass.dispatchWorkgroups(Math.ceil(proj.rows / proj.cfg.tileR), Math.ceil(count / proj.cfg.tileM), sk);
+      pass.setPipeline(this.pipelines[proj.redPipe]);
+      pass.setBindGroup(0, proj.redBg);
+      pass.dispatchWorkgroups(Math.ceil(((count * proj.rows) >> 2) / 256), 1);
+    };
+    for (let l = 0; l < layers.length; l++) {
+      const op = layers[l];
+      pass.setPipeline(this.pipelines[op.attnNorm.pipe]);
+      pass.setBindGroup(0, op.attnNorm.bg);
+      pass.dispatchWorkgroups(count, 1);
+      emitProj(op.q, skMap.q);
+      emitProj(op.k, skMap.k);
+      emitProj(op.v, skMap.v);
+      pass.setPipeline(this.pipelines[bp.ropePipe]);
+      pass.setBindGroup(0, op.ropeBg);
+      pass.dispatchWorkgroups(ropeWgX, count);
+      pass.setPipeline(this.pipelines.sdpa_batch);
+      pass.setBindGroup(0, op.sdpaBg);
+      pass.dispatchWorkgroups(heads, count);
+      emitProj(op.ao, skMap.ao);
+      pass.setPipeline(this.pipelines[op.ffnNorm.pipe]);
+      pass.setBindGroup(0, op.ffnNorm.bg);
+      pass.dispatchWorkgroups(count, 1);
+      emitProj(op.gate, skMap.gate);
+      emitProj(op.up, skMap.up);
+      pass.setPipeline(this.pipelines.swiglu_mul);
+      pass.setBindGroup(0, op.swigluBg);
+      pass.dispatchWorkgroups(swigluWgX, 1);
+      emitProj(op.down, skMap.down);
+    }
+    this.kvPos = basePos + count;
+    if (!last) {
+      pass.end();
+      this.device.queue.submit([enc.finish()]);
+      return;
+    }
+    pass.end();
+    enc.copyBufferToBuffer(bp.x, (count - 1) * hidden * 4, this.scratch.x, 0, hidden * 4);
+    const outPass = enc.beginComputePass();
+    return this._sampleOutput(enc, outPass, opts);
+  }
+
   /** Submit prompt chunks, projecting logits only on the final token. */
   async prefill(tokenIds, samplerOpts = {}) {
     if (!this.header || !this.device) throw new Error('Model not loaded');
@@ -3442,6 +5339,16 @@ export class WebGpuLlamaEngine {
     }
 
     this._ensureKv(this.kvPos + total);
+    if (this._canBatchPrefill()) {
+      const bp = this.scratch.bp ?? await this._prepareBatchPrefill();
+      const chunkSz = bp.maxChunk;
+      for (let start = 0; start < total; start += chunkSz) {
+        const count = Math.min(chunkSz, total - start);
+        const last = start + count === total;
+        const result = this._encodeBatchPrefillChunk(tokenIds, start, count, last, samplerOpts);
+        if (last) return result;
+      }
+    }
     const stage = this._tokenStage(Math.min(total, PREFILL_CHUNK));
     for (let start = 0; start < total; start += PREFILL_CHUNK) {
       const count = Math.min(PREFILL_CHUNK, total - start);

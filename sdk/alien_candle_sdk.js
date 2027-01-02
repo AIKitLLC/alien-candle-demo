@@ -6,12 +6,15 @@
 //   - loadTokenizer(source)
 //   - initSynthetic(cfg)
 //   - formatChat(messages, template = 'chatml' | 'llama3')
+//   - generateTokenIds(prompt, opts)  (AsyncGenerator yielding numeric IDs)
 //   - generate(prompt, opts)  (AsyncGenerator yielding { tokenId, text, tokPerSec })
 //   - chat(messages, opts)    (AsyncGenerator with template formatting + EOS stop)
 //   - saveKvSnapshot(), loadKvSnapshot(bytes), dispose()
 
+import { prepareGgufRuntime } from './wasm_reload.js';
 import { createStopMatcher } from './stop_matcher.js';
 import { OpfsModelCache } from '../opfs_cache.js';
+import { decodeWasmIds } from './wasm_decode.js';
 import { WebGpuLlamaEngine, isWebGpuAvailable } from '../webgpu_engine.js';
 import {
   buildGgufTokenizer,
@@ -21,9 +24,12 @@ import {
   isBalancedSexp,
   getStopTokenIds,
 } from '../gguf_tokenizer.js';
+import { readResponseBytes } from './response_bytes.js';
 import { RadixKvRouter } from '../radix_kv_router.js';
 import { PrefixKvCache, computePrefixKey } from '../prefix_cache.js';
 import { checkIndexFreshness, buildSymbolInjectionPayload } from '../codegraph_bridge.js';
+
+import { copyMask } from './fsm_mask.js';
 
 export { formatChat, formatFim, isBalancedSexp };
 
@@ -53,18 +59,6 @@ function collectForcedTokens(next, advanceFn, maxSteps) {
     }
   }
   return chain;
-}
-
-// Public and asynchronous consumers own the returned words. A mask view
-// into FSM memory must never escape the synchronous reader.
-function copyMask(raw) {
-  if (raw.byteLength < 8) return { kind: 0 };
-  if (raw.byteOffset & 3) raw = raw.slice();
-  const words = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2);
-  const count = words[1];
-  if (words[0] === 1) return { kind: 1, ids: words.slice(2, 2 + count) };
-  if (words[0] === 2) return { kind: 2, words: words.slice(2), validCount: count };
-  return { kind: 0 };
 }
 
 // Reuse only the first rejected probe. No yield, await or FSM advance
@@ -110,14 +104,20 @@ const MAX_VOCAB_BIN_BYTES = 8 * 1024 * 1024;
 const MAX_VOCAB_BIN_COUNT = 300000;
 const MAX_VOCAB_TOKEN_BYTES = 65535;
 
-/**
- * Packs a string vocabulary array into compact little-endian binary format
- * expected by `ac_wasm_set_vocab_bin`:
- *   [u32 count, (u16 byteLen, utf8Bytes...)*]
- * Tokens whose UTF-8 encoding exceeds 65535 bytes are safely skipped (written as
- * empty 0-byte entries) so subsequent token IDs stay aligned.
- */
-export function encodeVocabBin(tokens) {
+// Count lone surrogates in short tokens as U+FFFD, matching TextEncoder.
+function vocabByteLength(s) {
+  let n = s.length;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 128) continue;
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length &&
+        (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) i++;
+    n += c < 0x800 ? 1 : 2;
+  }
+  return n;
+}
+
+function planVocab(tokens) {
   if (!Array.isArray(tokens)) {
     throw new TypeError('encodeVocabBin expects an array of strings');
   }
@@ -125,44 +125,72 @@ export function encodeVocabBin(tokens) {
   if (count > MAX_VOCAB_BIN_COUNT) {
     throw new RangeError(`Vocab count ${count} exceeds limit ${MAX_VOCAB_BIN_COUNT}`);
   }
-  const encoded = new Array(count);
-  let totalBytes = 4;
+  // Read getters and coerce values exactly once, before borrowing Wasm memory.
+  const strings = new Array(count);
+  const lengths = new Uint16Array(count);
+  let scratch;
+  let size = 4 + 2 * count;
   for (let i = 0; i < count; i++) {
     const raw = tokens[i];
-    if (raw == null || raw === '') {
-      encoded[i] = null;
-      totalBytes += 2;
-      continue;
-    }
-    const u8 = enc.encode(String(raw));
-    if (u8.byteLength > MAX_VOCAB_TOKEN_BYTES) {
-      encoded[i] = null;
-      totalBytes += 2;
+    const s = typeof raw === 'string' ? raw : String(raw ?? '');
+    let n;
+    if (s.length <= 256) {
+      n = vocabByteLength(s);
+    } else if (s.length > MAX_VOCAB_TOKEN_BYTES) {
+      n = 0;
     } else {
-      encoded[i] = u8;
-      totalBytes += 2 + u8.byteLength;
+      // Bound scratch space even for very long or malformed entries.
+      scratch ??= new Uint8Array(MAX_VOCAB_TOKEN_BYTES);
+      const { read, written } = enc.encodeInto(s, scratch);
+      n = read === s.length ? written : 0;
+    }
+    size += n;
+    if (n && size <= MAX_VOCAB_BIN_BYTES) {
+      strings[i] = s;
+      lengths[i] = n;
     }
   }
-  if (totalBytes > MAX_VOCAB_BIN_BYTES) {
-    throw new RangeError(`Encoded vocab binary (${totalBytes} B) exceeds limit ${MAX_VOCAB_BIN_BYTES} B`);
+  if (size > MAX_VOCAB_BIN_BYTES) {
+    throw new RangeError(`Encoded vocab binary (${size} B) exceeds limit ${MAX_VOCAB_BIN_BYTES} B`);
   }
-  const out = new Uint8Array(totalBytes);
-  const dv = new DataView(out.buffer);
-  dv.setUint32(0, count >>> 0, true);
+  return { strings, lengths, size };
+}
+
+function writeVocab({ strings, lengths }, out) {
+  const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  dv.setUint32(0, lengths.length, true);
   let pos = 4;
-  for (let i = 0; i < count; i++) {
-    const u8 = encoded[i];
-    if (!u8 || u8.byteLength === 0) {
-      dv.setUint16(pos, 0, true);
-      pos += 2;
+  for (let i = 0; i < lengths.length; i++) {
+    const n = lengths[i];
+    dv.setUint16(pos, n, true);
+    pos += 2;
+    if (!n) continue;
+    const s = strings[i];
+    // Most vocabulary entries are short ASCII. Avoid a view and a native
+    // call per entry there, and use the platform encoder for the rest.
+    if (n === s.length && n <= 64) {
+      for (let j = 0; j < n; j++) out[pos + j] = s.charCodeAt(j);
     } else {
-      dv.setUint16(pos, u8.byteLength, true);
-      pos += 2;
-      out.set(u8, pos);
-      pos += u8.byteLength;
+      const { read, written } = enc.encodeInto(s, out.subarray(pos, pos + n));
+      if (read !== s.length || written !== n) {
+        out.set(enc.encode(s), pos);
+      }
     }
+    pos += n;
   }
   return out;
+}
+
+/**
+ * Packs a string vocabulary array into compact little-endian binary format
+ * expected by `ac_fsm_set_vocab_bin`:
+ *   [u32 count, (u16 byteLen, utf8Bytes...)*]
+ * Tokens whose UTF-8 encoding exceeds 65535 bytes are safely skipped (written as
+ * empty 0-byte entries) so subsequent token IDs stay aligned.
+ */
+export function encodeVocabBin(tokens) {
+  const plan = planVocab(tokens);
+  return writeVocab(plan, new Uint8Array(plan.size));
 }
 
 /**
@@ -275,9 +303,7 @@ async function loadSourceBytes(source, { cache = null, onProgress = null } = {})
     }
 
     if (cache && isHttp) {
-      const persist = Boolean(opts.modelDigest);
-    const cached = await cache.get(key, persist).catch(() => null);
-    this._assertAlive();
+      const cached = await cache.get(key).catch(() => null);
       if (cached) {
         onProgress?.({ phase: 'cache', loaded: cached.byteLength, total: cached.byteLength, pct: 100 });
         return cached;
@@ -287,25 +313,10 @@ async function loadSourceBytes(source, { cache = null, onProgress = null } = {})
     const resp = await fetch(key);
     if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${key}`);
     const total = parseInt(resp.headers?.get?.('content-length') || '0', 10) || 0;
-    let out;
-    if (resp.body && typeof resp.body.getReader === 'function') {
-      const reader = resp.body.getReader();
-      const chunks = [];
-      let loaded = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        loaded += value.byteLength;
-        const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 50;
-        onProgress?.({ phase: 'download', loaded, total, pct });
-      }
-      out = new Uint8Array(loaded);
-      let pos = 0;
-      for (const c of chunks) { out.set(c, pos); pos += c.byteLength; }
-    } else {
-      out = new Uint8Array(await resp.arrayBuffer());
-    }
+    const out = await readResponseBytes(resp, total, onProgress && ((loaded) => {
+      const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 50;
+      onProgress({ phase: 'download', loaded, total, pct });
+    }));
     onProgress?.({ phase: 'done', loaded: out.byteLength, total: total || out.byteLength, pct: 100 });
     if (cache && isHttp) {
       await cache.put(key, out);
@@ -313,6 +324,72 @@ async function loadSourceBytes(source, { cache = null, onProgress = null } = {})
     return out;
   }
   throw new TypeError('Unsupported source type (expected Uint8Array, ArrayBuffer, URL, or string)');
+}
+
+// Sparse greedy sampling visits only the allowed logits. Even a dense
+// bitset would force a full-vocabulary scan on the Wasm backend.
+function selectionMask(candidates, vocab) {
+  if (!Number.isSafeInteger(vocab) || vocab < 1) throw new Error('No model vocabulary');
+  if (!Array.isArray(candidates) && !(candidates instanceof Uint32Array)) {
+    throw new TypeError('Expected an array of token IDs');
+  }
+  const n = candidates.length;
+  // MAX-MASK-BYTES in ac_wasm_api.aln, including kind and count.
+  if (!n || n > vocab || n > (1048576 - 8) / 4) throw new RangeError('Invalid candidate count');
+  const raw = new Uint32Array(n + 2);
+  raw[0] = 1;
+  raw[1] = n;
+  const ids = raw.subarray(2);
+  let ordered = true;
+  for (let i = 0; i < n; i++) {
+    const id = candidates[i];
+    if (!Number.isInteger(id) || id < 0 || id >= vocab) throw new RangeError('Invalid token ID');
+    if (i && id <= ids[i - 1]) ordered = false;
+    ids[i] = id;
+  }
+  if (!ordered) {
+    ids.sort();
+    for (let i = 1; i < n; i++) {
+      if (ids[i] === ids[i - 1]) throw new RangeError('Duplicate token ID');
+    }
+  }
+  return { kind: 1, ids, raw };
+}
+
+function containsToken(ids, id) {
+  let lo = 0, hi = ids.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (ids[mid] < id) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < ids.length && ids[lo] === id;
+}
+
+function hasConstraintOptions(opts) {
+  return opts.constraint !== undefined || opts.tools !== undefined ||
+    opts.toolChoice !== undefined || opts.responseFormat !== undefined;
+}
+
+function createTokenOutput(ac, useWebGpu, idsOnly, stopStrings, start) {
+  const match = stopStrings.length ? createStopMatcher(stopStrings) : null;
+  if (idsOnly && !match) return null;
+
+  const decodeStart = idsOnly ? 0 : nowMs();
+  const sd = (ac._ggufVocab && (useWebGpu || ac._ownsWasm || !ac.getInfo().has_tokenizer))
+    ? ac._ggufVocab.createStreamDecoder({ skipSpecial: false })
+    : null;
+  let text;
+  return {
+    emit(tokenId, count) {
+      text = sd ? sd.push(tokenId) : ac.decode([tokenId]);
+      if (idsOnly) return tokenId;
+      const elapsed = Math.max(0.001, nowMs() - (count === 1 ? start : decodeStart));
+      const tokPerSec = Number((((count === 1 ? 1 : count - 1) * 1000) / elapsed).toFixed(2));
+      return { tokenId, text, tokPerSec };
+    },
+    stopped: match && (() => match(text)),
+  };
 }
 
 function nowMs() {
@@ -324,6 +401,7 @@ function nowMs() {
 export class AlienCandle {
   constructor({ exportsObj, backend, webgpuEngine = null, opfsCache = null, fsmUrl = null, fsmBytes = null }) {
     this._e = exportsObj;
+    this._coreModule = null;
     this._backend = backend;
     this._webgpu = webgpuEngine;
     this._cache = opfsCache;
@@ -407,7 +485,9 @@ export class AlienCandle {
       fsmUrl: resolvedFsmUrl,
       fsmBytes: fsmBytes || null,
     });
+    sdk._coreModule = mod;
     if (preloadFsm) await sdk.ensureFsm();
+    sdk._ownsWasm = true;
     return sdk;
   }
 
@@ -598,7 +678,7 @@ export class AlienCandle {
   }
 
   _readUtf8(fnCall, initCap = 1024) {
-    return dec.decode(this._readBytes(fnCall, initCap));
+    return this._readBytes(fnCall, initCap, bytes => dec.decode(bytes));
   }
 
   _readI32s(fnCall, initCap = 128) {
@@ -741,6 +821,8 @@ export class AlienCandle {
       }
     }
 
+    this._e = prepareGgufRuntime(this._coreModule, this._e, u8.byteLength,
+      () => this.getInfo().has_tokenizer);
     let qm = quantMode;
     let rc;
     if (qm === 'auto') {
@@ -780,8 +862,19 @@ export class AlienCandle {
     if (!this._fsm || typeof this._fsm.ac_fsm_set_vocab_bin !== 'function') {
       throw new Error('AlienFSM not loaded yet; call await ac.ensureFsm() first');
     }
-    const bin = tokens instanceof Uint8Array ? tokens : encodeVocabBin(tokens);
-    const rc = this._fsmWithBytes(bin, (p, n) => this._fsm.ac_fsm_set_vocab_bin(p, n));
+    let rc;
+    if (tokens instanceof Uint8Array) {
+      rc = this._fsmWithBytes(tokens, (p, n) => this._fsm.ac_fsm_set_vocab_bin(p, n));
+    } else {
+      const plan = planVocab(tokens);
+      const buf = this._fsmAlloc(plan.size);
+      try {
+        writeVocab(plan, new Uint8Array(this._fsm.memory.buffer, buf.p, buf.n));
+        rc = this._fsm.ac_fsm_set_vocab_bin(buf.p, buf.n);
+      } finally {
+        this._fsmFree(buf);
+      }
+    }
     if (rc < 0) throw new Error(`setVocab failed (rc=${rc})`);
     this._vocabSyncedToWasm = true;
     return rc;
@@ -988,7 +1081,7 @@ export class AlienCandle {
 
   encode(text, opts = {}) {
     this._assertAlive();
-    if (!this._modelLoadedOnWebGpu) {
+    if (!this._modelLoadedOnWebGpu && !(this._ownsWasm && this._ggufVocab)) {
       const rawInfo = JSON.parse(this._readUtf8((p, c) => this._e.ac_wasm_model_info(p, c), 512));
       if (rawInfo.has_tokenizer) {
         const u8 = enc.encode(String(text ?? ''));
@@ -1010,17 +1103,13 @@ export class AlienCandle {
   decode(ids) {
     this._assertAlive();
     if (!Array.isArray(ids) || ids.length === 0) return '';
-    if (this._ggufVocab && this._modelLoadedOnWebGpu) {
+    // loadTokenizer clears _ggufVocab, and a GGUF with its own vocabulary
+    // clears the WASM tokenizer. Only external runtimes can change independently.
+    if (this._ggufVocab && (this._modelLoadedOnWebGpu || this._ownsWasm ||
+        !JSON.parse(this._readUtf8((p, c) => this._e.ac_wasm_model_info(p, c), 512)).has_tokenizer)) {
       return this._ggufVocab.decode(ids);
     }
-    const rawInfo = JSON.parse(this._readUtf8((p, c) => this._e.ac_wasm_model_info(p, c), 512));
-    if (!rawInfo.has_tokenizer && this._ggufVocab) {
-      return this._ggufVocab.decode(ids);
-    }
-    return this._readUtf8(
-      (op, oc) => this._withI32s(ids, (ip, il) => this._e.ac_wasm_decode(ip, il, op, oc)),
-      Math.max(64, ids.length * 16),
-    );
+    return decodeWasmIds(this._e, ids, () => this._lastError());
   }
 
   formatChat(messages, template = 'chatml') {
@@ -1114,17 +1203,65 @@ export class AlienCandle {
       }, limit);
   }
 
-  _wasmPrefill(ids, constrained, tm, k, pm, mm, rm, seed) {
+  _wasmPrefill(ids, constrained, tm, k, pm, mm, rm, seed, mask = null) {
     return this._withI32s(ids, (p, n) => {
-      if (constrained && typeof this._e.ac_wasm_prefill_masked === 'function') {
-        return this._withWasmMask((mp, mn) =>
-          this._e.ac_wasm_prefill_masked(p, n, mp, mn, tm, k, pm, mm, rm, seed));
+      if (mask || (constrained && typeof this._e.ac_wasm_prefill_masked === 'function')) {
+        const sample = (mp, mn) =>
+          this._e.ac_wasm_prefill_masked(p, n, mp, mn, tm, k, pm, mm, rm, seed);
+        return mask
+          ? this._withI32s(mask.raw, (mp, words) => sample(mp, words * 4))
+          : this._withWasmMask(sample);
       }
       return this._e.ac_wasm_prefill(p, n, tm, k, pm, mm, rm, seed);
     });
   }
 
-  async *generate(prompt, opts = {}) {
+  generate(prompt, opts = {}) {
+    return this._generate(prompt, opts, false);
+  }
+
+  // Token IDs are vocabulary-specific. Use a model-specific lookup table
+  // for single-token labels. Text stops still require internal decoding.
+  generateTokenIds(prompt, opts = {}) {
+    return this._generate(prompt, opts, true);
+  }
+
+  // Select exactly one model token, without loading a grammar or decoding
+  // text. A token ID denotes one vocabulary entry, not a string constraint.
+  async selectTokenId(prompt, candidates, opts = {}) {
+    this._assertAlive();
+    if (this._constraintActive || hasConstraintOptions(opts) || opts.stopStrings !== undefined ||
+        opts.stopTokenIds !== undefined || opts.maxTokens !== undefined) {
+      throw new Error('Single-token selection cannot combine constraints, stops or token limits');
+    }
+    if (opts.signal?.aborted) return null;
+    if (!this._modelLoadedOnWebGpu && typeof this._e.ac_wasm_prefill_masked !== 'function') {
+      throw new Error('Masked prefill is unavailable');
+    }
+    const mask = selectionMask(candidates, this.getInfo().vocab);
+    for await (const id of this._generate(prompt, { ...opts, maxTokens: 1 }, true, mask)) {
+      // The backend can fall back to unrestricted sampling for non-finite scores.
+      if (!containsToken(mask.ids, id)) throw new Error('Selected token outside candidate set');
+      return id;
+    }
+    return null;
+  }
+
+  _preparePrompt(prompt, resetKv) {
+    const promptIds = Array.isArray(prompt) ? prompt.map((x) => x | 0) : this.encode(String(prompt ?? ''));
+    if (promptIds.length === 0) promptIds.push(1);
+
+    const useWebGpu = Boolean(this._webgpu && this._modelLoadedOnWebGpu);
+    let prefillIds = promptIds;
+    const useRadix = Boolean(resetKv && this._radixRouter && !useWebGpu && this.supportsKvSnapshot());
+    const restored = useRadix && promptIds.length > 1 ? this._restoreRadix(promptIds) : 0;
+    if (restored) prefillIds = promptIds.slice(restored);
+    else if (resetKv) this.resetKv();
+
+    return { useWebGpu, promptIds, useRadix, prefillIds };
+  }
+
+  async *_generate(prompt, opts, idsOnly, selection = null) {
     this._assertAlive();
     const {
       maxTokens = 64,
@@ -1144,29 +1281,15 @@ export class AlienCandle {
 
     if (maxTokens <= 0) return;
 
-    const promptIds = Array.isArray(prompt) ? prompt.map((x) => x | 0) : this.encode(String(prompt ?? ''));
-    if (promptIds.length === 0) promptIds.push(1);
-
-    const useWebGpu = Boolean(this._webgpu && this._modelLoadedOnWebGpu);
-    let prefillIds = promptIds;
-    const useRadix = Boolean(resetKv && this._radixRouter && !useWebGpu && this.supportsKvSnapshot());
-    const restored = useRadix && promptIds.length > 1 ? this._restoreRadix(promptIds) : 0;
-    if (restored) prefillIds = promptIds.slice(restored);
-    else if (resetKv) this.resetKv();
-
-    const stopSet = new Set(stopTokenIds);
+    const { useWebGpu, promptIds, useRadix, prefillIds } = this._preparePrompt(prompt, resetKv);
+    const stopSet = selection ? null : new Set(stopTokenIds);
     const tm = Math.round(temperature * 1000);
     const pm = Math.round(topP * 1000);
     const mm = Math.round(minP * 1000);
     const rm = Math.round(repeatPenalty * 1000);
 
     const samplerOpts = { temperature, topK, topP, minP, repeatPenalty, seed };
-    const hasTempConstraintOpts =
-      opts.constraint !== undefined ||
-      opts.tools !== undefined ||
-      opts.toolChoice !== undefined ||
-      opts.responseFormat !== undefined;
-    const tempSpec = hasTempConstraintOpts ? buildConstraintSpecFromOpts(opts) : null;
+    const tempSpec = hasConstraintOptions(opts) ? buildConstraintSpecFromOpts(opts) : null;
     const prevActive = this._constraintActive;
     const prevSpec = this._activeConstraintSpec;
     let installedTemp = false;
@@ -1177,26 +1300,27 @@ export class AlienCandle {
     }
 
     const useConstraint = Boolean(this._fsm && this._constraintActive);
-    const enableJumpForward = Boolean(useConstraint && jumpForward);
-    const t0 = nowMs();
+    const enableJumpForward = Boolean(useConstraint && jumpForward && maxTokens > 1);
+    const t0 = idsOnly ? 0 : nowMs();
 
     try {
       // Continuations depend on live KV and negative seeds on live RNG state.
       // Small prompts use a single forward pass. Persistent snapshots need
       // an explicit model identity across SDK instances.
+      let input = prefillIds;
       if (resetKv && !useRadix && !useWebGpu && this._prefixCache &&
           promptIds.length >= 128 && (seed | 0) >= 0 && this.supportsKvSnapshot()) {
-        prefillIds = await this._prefillCachedPrefix(promptIds, opts);
+        input = await this._prefillCachedPrefix(promptIds, opts);
       }
       let tok;
       if (useWebGpu) {
-        const allowedMask = useConstraint ? this.getConstraintMask() : null;
+        const allowedMask = selection ?? (useConstraint ? this.getConstraintMask() : null);
         tok = await this._webgpu.prefill(
-          prefillIds,
+          input,
           allowedMask ? { ...samplerOpts, allowedMask } : samplerOpts,
         );
       } else {
-        tok = this._wasmPrefill(prefillIds, useConstraint, tm, topK | 0, pm, mm, rm, seed | 0);
+        tok = this._wasmPrefill(input, useConstraint, tm, topK | 0, pm, mm, rm, seed | 0, selection);
       }
       if (tok < 0) throw new Error(`prefill failed (rc=${tok}) ${this._lastError()}`);
       if (useConstraint) this.advanceConstraint(tok);
@@ -1207,12 +1331,11 @@ export class AlienCandle {
         } catch { /* ignore */ }
       }
 
-      const tDecStart = nowMs();
-      const sd = (this._ggufVocab && (useWebGpu || !this.getInfo().has_tokenizer))
-        ? this._ggufVocab.createStreamDecoder({ skipSpecial: false })
-        : null;
-      let emitted = 0;
-      const matchStop = stopStrings.length ? createStopMatcher(stopStrings) : null;
+      if (selection) {
+        if (!signal?.aborted) yield tok;
+        return;
+      }
+      const output = createTokenOutput(this, useWebGpu, idsOnly, stopStrings, t0);
       let pendingKvTokens = null;
       const probe = enableJumpForward ? createJumpProbe(this, useWebGpu) : null;
       let stopped = false;
@@ -1243,17 +1366,9 @@ export class AlienCandle {
         }
         if (stopSet.has(tok)) break;
 
-        const text = sd ? sd.push(tok) : this.decode([tok]);
-        emitted++;
-        const dtMs = Math.max(0.001, (i === 0 ? (nowMs() - t0) : (nowMs() - tDecStart)));
-        const tokPerSec = Number((((i === 0 ? 1 : emitted - 1) * 1000) / dtMs).toFixed(2));
         i++;
-
-        yield { tokenId: tok, text, tokPerSec };
-
-        if (matchStop?.(text)) {
-          break;
-        }
+        yield output ? output.emit(tok, i) : tok;
+        if (output?.stopped?.()) break;
 
         if (enableJumpForward && i < maxTokens && !signal?.aborted) {
           const maxJump = Math.min(Math.max(1, maxJumpForwardSteps | 0), maxTokens - i);
@@ -1275,15 +1390,11 @@ export class AlienCandle {
                 stopped = true;
                 break;
               }
-              const fText = sd ? sd.push(forcedTok) : this.decode([forcedTok]);
-              emitted++;
               skippedHere++;
               i++;
-              const fDtMs = Math.max(0.001, nowMs() - tDecStart);
-              const fTokPerSec = Number((((emitted - 1) * 1000) / fDtMs).toFixed(2));
-              yield { tokenId: forcedTok, text: fText, tokPerSec: fTokPerSec };
+              yield output ? output.emit(forcedTok, i) : forcedTok;
               batch.push(forcedTok);
-              if (matchStop?.(fText)) {
+              if (output?.stopped?.()) {
                 stopped = true;
                 break;
               }
@@ -1401,6 +1512,7 @@ export class AlienCandle {
     this._fsmBytes = null;
     this._fsmUrl = null;
     this._cache = null;
+    this._coreModule = null;
     this._e = null;
     this._disposed = true;
   }

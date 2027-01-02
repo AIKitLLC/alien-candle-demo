@@ -1,18 +1,18 @@
 {
   "wasm": {
     "environment": {
-      "runtime": "Node.js v24.19.0 (V8 WASM v128 SIMD)",
+      "runtime": "Node.js v24.24.0 (V8 WASM v128 SIMD)",
       "target": "wasm32-unknown-unknown",
-      "raw_bytes": 962787,
-      "gzip_bytes": 349949,
-      "cold_init_ms": 1.56,
+      "raw_bytes": 976529,
+      "gzip_bytes": 349171,
+      "cold_init_ms": 1.49,
       "host_imports": 0,
-      "measured_at": "2026-12-28T08:22:25.116Z"
+      "measured_at": "2026-12-30T17:30:39.441Z"
     },
     "fsm": {
-      "raw_bytes": 617388,
-      "gzip_bytes": 225784,
-      "cold_init_ms": 1.15,
+      "raw_bytes": 668739,
+      "gzip_bytes": 238039,
+      "cold_init_ms": 0.86,
       "host_imports": 0,
       "export_count": 30
     },
@@ -21,9 +21,9 @@
         "mode": "F32",
         "quant_mode": 0,
         "tokens": 16,
-        "total_ms": 28.16,
-        "ms_per_tok": 1.76,
-        "tok_s": 568.16,
+        "total_ms": 14.94,
+        "ms_per_tok": 0.93,
+        "tok_s": 1070.72,
         "weight_bytes": 2228224,
         "total_bytes": 2228224,
         "compression_x": 1,
@@ -33,9 +33,9 @@
         "mode": "Q8_0",
         "quant_mode": 1,
         "tokens": 16,
-        "total_ms": 13.61,
-        "ms_per_tok": 0.85,
-        "tok_s": 1176.03,
+        "total_ms": 10.72,
+        "ms_per_tok": 0.67,
+        "tok_s": 1492.47,
         "weight_bytes": 557056,
         "total_bytes": 626688,
         "compression_x": 4,
@@ -45,9 +45,9 @@
         "mode": "Q4_LUT",
         "quant_mode": 2,
         "tokens": 16,
-        "total_ms": 16.68,
-        "ms_per_tok": 1.04,
-        "tok_s": 958.97,
+        "total_ms": 11.99,
+        "ms_per_tok": 0.75,
+        "tok_s": 1333.99,
         "weight_bytes": 278528,
         "total_bytes": 294912,
         "compression_x": 8,
@@ -57,9 +57,9 @@
         "mode": "Q4_LUT+FWHT64",
         "quant_mode": 3,
         "tokens": 16,
-        "total_ms": 20.38,
-        "ms_per_tok": 1.27,
-        "tok_s": 784.96,
+        "total_ms": 18.25,
+        "ms_per_tok": 1.14,
+        "tok_s": 876.57,
         "weight_bytes": 278528,
         "total_bytes": 294912,
         "compression_x": 8,
@@ -69,9 +69,9 @@
         "mode": "Ternary-1.58b",
         "quant_mode": 4,
         "tokens": 16,
-        "total_ms": 17.14,
-        "ms_per_tok": 1.07,
-        "tok_s": 933.57,
+        "total_ms": 14.33,
+        "ms_per_tok": 0.9,
+        "tok_s": 1116.73,
         "weight_bytes": 139264,
         "total_bytes": 155648,
         "compression_x": 16,
@@ -86,7 +86,7 @@
         "compression_x": 1,
         "rmse": 0,
         "matmul_max_diff": 2.98e-8,
-        "roundtrip_us": 75.9
+        "roundtrip_us": 45.4
       },
       {
         "name": "F16",
@@ -95,7 +95,7 @@
         "compression_x": 2,
         "rmse": 0.00002023,
         "matmul_max_diff": 2.98e-8,
-        "roundtrip_us": 184.3
+        "roundtrip_us": 128.4
       },
       {
         "name": "Q8_0",
@@ -104,7 +104,7 @@
         "compression_x": 3.76,
         "rmse": 0.0004742,
         "matmul_max_diff": 2.98e-8,
-        "roundtrip_us": 122.5
+        "roundtrip_us": 75.2
       },
       {
         "name": "Q6_K",
@@ -113,7 +113,7 @@
         "compression_x": 4.88,
         "rmse": 0.001726,
         "matmul_max_diff": 2.98e-8,
-        "roundtrip_us": 153.9
+        "roundtrip_us": 105
       },
       {
         "name": "Q4_K",
@@ -122,7 +122,7 @@
         "compression_x": 7.11,
         "rmse": 0.007337,
         "matmul_max_diff": 3.353e-8,
-        "roundtrip_us": 156.7
+        "roundtrip_us": 94.4
       },
       {
         "name": "Q4_0",
@@ -131,108 +131,97 @@
         "compression_x": 7.11,
         "rmse": 0.007733,
         "matmul_max_diff": 2.98e-8,
-        "roundtrip_us": 94.6
+        "roundtrip_us": 72.3
       }
     ],
     "pvec_kv_scaling": [
       {
         "seq_len": 64,
-        "total_ms": 0.098,
-        "us_per_tok": 1.54
+        "total_ms": 0.064,
+        "us_per_tok": 1
       },
       {
         "seq_len": 256,
-        "total_ms": 0.37,
-        "us_per_tok": 1.44
+        "total_ms": 0.242,
+        "us_per_tok": 0.95
       },
       {
         "seq_len": 1024,
-        "total_ms": 1.079,
-        "us_per_tok": 1.05
+        "total_ms": 0.653,
+        "us_per_tok": 0.64
       },
       {
         "seq_len": 4096,
-        "total_ms": 3.311,
-        "us_per_tok": 0.81
+        "total_ms": 2.318,
+        "us_per_tok": 0.57
       }
     ],
     "sdpa_scaling": [
       {
         "seq_len": 64,
-        "exact_ms": 0.289,
-        "window_ms": 0.168,
-        "speedup_x": 1.71
+        "exact_ms": 0.196,
+        "window_ms": 0.115,
+        "speedup_x": 1.7
       },
       {
         "seq_len": 256,
-        "exact_ms": 1.197,
-        "window_ms": 0.207,
-        "speedup_x": 5.78
+        "exact_ms": 0.714,
+        "window_ms": 0.132,
+        "speedup_x": 5.41
       },
       {
         "seq_len": 1024,
-        "exact_ms": 4.73,
-        "window_ms": 0.353,
-        "speedup_x": 13.41
+        "exact_ms": 2.79,
+        "window_ms": 0.197,
+        "speedup_x": 14.14
       },
       {
         "seq_len": 2048,
-        "exact_ms": 12.407,
-        "window_ms": 0.716,
-        "speedup_x": 17.33
+        "exact_ms": 5.815,
+        "window_ms": 0.293,
+        "speedup_x": 19.81
       }
     ],
     "topk_scaling": [
       {
         "k": 16,
-        "hist256_ms": 6.65,
-        "partial_select_ms": 0.23,
+        "hist256_ms": 0.24,
+        "partial_select_ms": 0.15,
         "winner": "partial-select",
-        "ratio_ps_over_hist": 0.03
+        "ratio_ps_over_hist": 0.64
       },
       {
         "k": 64,
-        "hist256_ms": 0.64,
-        "partial_select_ms": 0.24,
-        "winner": "partial-select",
-        "ratio_ps_over_hist": 0.37
+        "hist256_ms": 0.16,
+        "partial_select_ms": 0.16,
+        "winner": "hist256",
+        "ratio_ps_over_hist": 1.01
       },
       {
         "k": 200,
-        "hist256_ms": 0.5,
-        "partial_select_ms": 0.4,
+        "hist256_ms": 0.21,
+        "partial_select_ms": 0.19,
         "winner": "partial-select",
-        "ratio_ps_over_hist": 0.81
+        "ratio_ps_over_hist": 0.92
       },
       {
         "k": 1000,
-        "hist256_ms": 5.23,
-        "partial_select_ms": 0.69,
-        "winner": "partial-select",
-        "ratio_ps_over_hist": 0.13
+        "hist256_ms": 0.3,
+        "partial_select_ms": 0.35,
+        "winner": "hist256",
+        "ratio_ps_over_hist": 1.14
       }
     ],
     "spec_decode": {
       "draft_k": 4,
       "tokens": 32,
-      "total_ms": 968.05,
+      "total_ms": 45.97,
       "drafted": 8,
       "accepted": 5,
       "steps": 27,
       "exact_match": true
     },
-    "tokenizer": {
-      "model": "HuggingFaceTB/SmolLM2-135M-Instruct",
-      "vocab": 49152,
-      "input_bytes": 10900,
-      "tokens": 2801,
-      "load_ms": 140.58,
-      "encode_ms": 0.93,
-      "encode_mb_s": 11.72,
-      "decode_ms": 0.154,
-      "decode_mtok_s": 18.18,
-      "roundtrip_ok": true
-    },
+    "tokenizer": null,
     "constrained_decoding": {
       "trie_mask": {
         "k": 500,
@@ -240,7 +229,7 @@
         "valid_count": 4,
         "mask_kind": 1,
         "lookups": 1000,
-        "total_ms": 2.99
+        "total_ms": 0.81
       },
       "tag_dispatch": {
         "iters": 50,
@@ -249,7 +238,7 @@
         "cache_hits": 2,
         "cache_misses": 2,
         "captured_count": 50,
-        "total_ms": 3.04
+        "total_ms": 1.28
       },
       "gproj_noghost": {
         "trials": 50,
@@ -257,7 +246,7 @@
         "ghost_sql": 0,
         "cache_hits": 2,
         "cache_misses": 6,
-        "total_ms": 4.12
+        "total_ms": 1.27
       },
       "code_grammars": {
         "search_replace_ok": true,
@@ -269,9 +258,9 @@
       },
       "synthetic_llama_16tok": {
         "tokens": 16,
-        "unconstrained_ms": 20.48,
-        "constrained_ms": 21.4,
-        "overhead_x": 1.045
+        "unconstrained_ms": 9.78,
+        "constrained_ms": 9.82,
+        "overhead_x": 1.003
       }
     }
   },
@@ -289,11 +278,11 @@
       "rulite_nested_loops": 0,
       "asan_ubsan": "13/13 PASS (0 leaks)",
       "alien_version": "main-cfc2924b",
-      "alien_candle_main_commit": "e3b6342",
-      "alien_candle_main_date": "2026-12-30T07:23:21-06:00",
-      "test_files_count": 100,
+      "alien_candle_main_commit": "41cdf8f",
+      "alien_candle_main_date": "2027-01-01T19:47:00-06:00",
+      "test_files_count": 154,
       "alien_pit": {
-        "version": "2.0.0 (AIKitLLC/alien-pit@5286469)",
+        "version": "2.0.0 (AIKitLLC/alien-pit@7bf4fe0)",
         "target": "lib/ac_shape.aln",
         "total": 163,
         "killed": 156,
@@ -306,7 +295,7 @@
         "sarif_version": "2.1.0",
         "sarif_results": 4
       },
-      "release_version": "v0.4.0"
+      "release_version": "v0.4.1 (Linux CUDA) / v0.4.0 (macOS+Metal+Rul+Node+Browser)"
     },
     "metal_wave4": [
       {
@@ -1240,12 +1229,12 @@
           "tok_match": true
         },
         "competitor_30axis": {
-          "source": "bench/repro/benchmark_30axis_10competitors.json (Wave 27 honest audit, #8033 SKY Doctrine)",
+          "source": "bench/repro/benchmark_30axis_10competitors.json (Wave 36/37 SKY audited, main@41cdf8f)",
           "balanced_rank": 2,
-          "balanced_score": 81.24,
+          "balanced_score": 82.83,
           "leader_name": "llama.cpp (b13731)",
           "leader_score": 84.08,
-          "num1_axes": 13,
+          "num1_axes": 12,
           "total_axes": 30,
           "leaderboard": [
             {
@@ -1277,23 +1266,23 @@
             },
             {
               "id": "alien-candle",
-              "name": "alien-candle (Wave 27)",
+              "name": "alien-candle (Wave 36)",
               "category": "Zero-Import Edge + Single-GPU",
               "domain_scores": {
-                "D1": 89.75,
-                "D2": 93.17,
-                "D3": 88.69,
-                "D4": 89.94,
-                "D5": 90.83,
-                "D6": 39.11
+                "D1": 90.55,
+                "D2": 94,
+                "D3": 90.13,
+                "D4": 90.13,
+                "D5": 92.83,
+                "D6": 43.44
               },
-              "overall": 81.24,
+              "overall": 82.83,
               "scenario_scores": {
-                "balanced": 81.24,
-                "single_gpu_local_longctx": 87.49,
-                "edge_browser_safety": 88.65,
-                "datacenter_serving": 71.8,
-                "mainstream_production": 73.17
+                "balanced": 82.83,
+                "single_gpu_local_longctx": 88.69,
+                "edge_browser_safety": 89.67,
+                "datacenter_serving": 75.09,
+                "mainstream_production": 75.64
               },
               "evidence_counts": {
                 "measured_h2h_t4": 14,
@@ -1551,31 +1540,31 @@
               "rank": 2,
               "leader": "llama.cpp (b13731)",
               "leader_score": 84.08,
-              "score": 81.24
+              "score": 82.83
             },
             "single_gpu_local_longctx": {
               "rank": 1,
-              "leader": "alien-candle (Wave 27)",
-              "leader_score": 87.49,
-              "score": 87.49
+              "leader": "alien-candle (Wave 36)",
+              "leader_score": 88.69,
+              "score": 88.69
             },
             "edge_browser_safety": {
               "rank": 1,
-              "leader": "alien-candle (Wave 27)",
-              "leader_score": 88.65,
-              "score": 88.65
+              "leader": "alien-candle (Wave 36)",
+              "leader_score": 89.67,
+              "score": 89.67
             },
             "datacenter_serving": {
               "rank": 6,
               "leader": "vLLM",
               "leader_score": 92.92,
-              "score": 71.8
+              "score": 75.09
             },
             "mainstream_production": {
               "rank": 6,
               "leader": "vLLM",
               "leader_score": 86.08,
-              "score": 73.17
+              "score": 75.64
             }
           }
         }
@@ -2260,6 +2249,517 @@
       "q8_leaf_m5pro_present": true,
       "wave27_summary_present": true,
       "alien_pit_vendored_version": "2.0.0 (AIKitLLC/alien-pit@5286469)"
+    },
+    "metal4_qwen4_m5pro": {
+      "source": "benchmarks/metal4_qwen4_m5pro.json & docs/METAL4_QWEN4_REPORT.md (Apple M5 Pro 48 GiB)",
+      "baseline": "llama-server 1.2.0 (b13368, -ngl 99 -fa on -np 4)",
+      "qwen4_35b_a3b_q4km": {
+        "size_gib": 32.768,
+        "warm_load_ms": {
+          "ac": 242.5,
+          "llama": 3453,
+          "speedup_x": 14.24
+        },
+        "prefill_wall_tps": [
+          {
+            "tokens": 128,
+            "ac_vs_llama_x": 0.844
+          },
+          {
+            "tokens": 512,
+            "ac_vs_llama_x": 0.763
+          },
+          {
+            "tokens": 2048,
+            "ac": 1051.79,
+            "ac_vs_llama_x": 1.193
+          },
+          {
+            "tokens": 4096,
+            "ac": 1053.47,
+            "ac_vs_llama_x": 1.243
+          },
+          {
+            "tokens": 8192,
+            "ac": 1020.67,
+            "ac_vs_llama_x": 1.261
+          }
+        ],
+        "decode_b1_wall_tps": [
+          {
+            "tokens": 128,
+            "ac": 47.38,
+            "llama": 36.51,
+            "speedup_x": 1.298
+          },
+          {
+            "tokens": 256,
+            "ac": 47.89,
+            "llama": 35.58,
+            "speedup_x": 1.346
+          }
+        ],
+        "concurrent_slots4": [
+          {
+            "batch": 2,
+            "ac_tps": 67.86,
+            "llama_tps": 65.14,
+            "speedup_x": 1.042
+          },
+          {
+            "batch": 4,
+            "ac_tps": 103.32,
+            "llama_tps": 96.71,
+            "speedup_x": 1.068
+          }
+        ],
+        "niah_hits": "3/3",
+        "niah_ms": [
+          {
+            "ctx": "4K",
+            "ac_ms": 3985.3,
+            "ratio_x": 1.086
+          },
+          {
+            "ctx": "8K",
+            "ac_ms": 8005.9,
+            "ratio_x": 1.088
+          },
+          {
+            "ctx": "32K",
+            "ac_ms": 61584.2,
+            "llama_ms": 45838.5,
+            "ratio_x": 0.744
+          }
+        ]
+      },
+      "smollm2_decode_b1": [
+        {
+          "model": "SmolLM2-135M Q4_0",
+          "tok_128_ac": 579.49,
+          "tok_128_llama": 527.93,
+          "tok_256_ac": 587.67,
+          "tok_256_llama": 525.82,
+          "ratio_256_x": 1.118
+        },
+        {
+          "model": "SmolLM2-360M Q4_0",
+          "tok_128_ac": 413.86,
+          "tok_128_llama": 376.15,
+          "tok_256_ac": 394.33,
+          "tok_256_llama": 399.46,
+          "ratio_256_x": 0.987
+        }
+      ],
+      "parity": "12/12 exact tokenizer IDs · 12/12 char-for-char greedy match · 181/182 Metal 4 checks · 0 B leaked",
+      "caveats": [
+        "Qwen4 3-round B=1 run had background VM/OrbStack swapouts on both engines (idle runs measured swaps_delta=0).",
+        "Qwen4 prefill 128/512 (0.844×/0.763×), NIAH@32K (0.744×), SmolLM2-360M decode 256 (0.987×), and SmolLM2 B=2/4 (0.627×–0.916×) trail llama-server."
+      ]
+    },
+    "wave36_datacenter_t4": {
+      "source": "docs/WAVE36_DATACENTER_SERVING_REPORT.md (Colab Tesla T4 sm_75, 0 stack / 0 spills)",
+      "c32_soak": {
+        "req_s": "1,335–1,389",
+        "goodput_sla_pct": 100,
+        "p50_ms": 15.19,
+        "p95_ms": 21.63,
+        "p99_ms": 22.02
+      },
+      "batched_q4_gemm_4096": [
+        {
+          "batch": 1,
+          "us": 122.82,
+          "tok_s": 8141.8
+        },
+        {
+          "batch": 4,
+          "us": 195.05,
+          "tok_s": 20507.3
+        },
+        {
+          "batch": 8,
+          "us": 295.33,
+          "tok_s": 27088.1
+        },
+        {
+          "batch": 16,
+          "us": 493.37,
+          "tok_s": 32429.8
+        },
+        {
+          "batch": 32,
+          "us": 928.52,
+          "tok_s": 34463.4,
+          "speedup_vs_naive_x": 18.79,
+          "scaling_x": 4.23
+        }
+      ],
+      "prefix_cache_16u": {
+        "fresh_ttft_ms": 0.238,
+        "cached_ttft_ms": 0.056,
+        "speedup_x": 4.22,
+        "max_diff": 0
+      },
+      "tp2_ring_allreduce": {
+        "ar_16kib_p50_us": 32.8,
+        "ar_16mib_ms": 0.491,
+        "ar_16mib_gbs": 68.3,
+        "kv_d2d_gbs": 117.3,
+        "pinned_h2d_gbs": 12.3
+      }
+    },
+    "hft_10axis_wave39": {
+      "source": "bench/repro/hft_10axis_10competitors.json & docs/HFT_10AXIS_BENCHMARK_AND_PROPOSALS.md (main@41cdf8f)",
+      "leaderboard": [
+        {
+          "id": "alien-candle",
+          "name": "alien-candle (Wave 39)",
+          "overall": 85.44,
+          "profile_scores": {
+            "ultra_low_latency_single_stream": 84.7,
+            "high_qps_tail_sla_datacenter": 84.9,
+            "bare_metal_hardware_efficiency": 86.4
+          }
+        },
+        {
+          "id": "tensorrt-llm",
+          "name": "TensorRT-LLM",
+          "overall": 83.4,
+          "profile_scores": {
+            "ultra_low_latency_single_stream": 86.25,
+            "high_qps_tail_sla_datacenter": 81.8,
+            "bare_metal_hardware_efficiency": 84.7
+          }
+        },
+        {
+          "id": "llama-cpp",
+          "name": "llama.cpp (b13731)",
+          "overall": 77.98,
+          "profile_scores": {
+            "ultra_low_latency_single_stream": 83.3,
+            "high_qps_tail_sla_datacenter": 69.9,
+            "bare_metal_hardware_efficiency": 85.6
+          }
+        },
+        {
+          "id": "onnx-genai",
+          "name": "ONNX Runtime GenAI",
+          "overall": 68.7,
+          "profile_scores": {
+            "ultra_low_latency_single_stream": 72.1,
+            "high_qps_tail_sla_datacenter": 67.45,
+            "bare_metal_hardware_efficiency": 69.7
+          }
+        },
+        {
+          "id": "sglang",
+          "name": "SGLang",
+          "overall": 63.06,
+          "profile_scores": {
+            "ultra_low_latency_single_stream": 64.6,
+            "high_qps_tail_sla_datacenter": 63.2,
+            "bare_metal_hardware_efficiency": 64.55
+          }
+        },
+        {
+          "id": "ollama",
+          "name": "Ollama",
+          "overall": 63.02,
+          "profile_scores": {
+            "ultra_low_latency_single_stream": 67.95,
+            "high_qps_tail_sla_datacenter": 53.7,
+            "bare_metal_hardware_efficiency": 71.75
+          }
+        },
+        {
+          "id": "mlx-lm",
+          "name": "MLX (mlx-lm)",
+          "overall": 62.86,
+          "profile_scores": {
+            "ultra_low_latency_single_stream": 67.95,
+            "high_qps_tail_sla_datacenter": 52.3,
+            "bare_metal_hardware_efficiency": 72.3
+          }
+        },
+        {
+          "id": "vllm",
+          "name": "vLLM",
+          "overall": 62,
+          "profile_scores": {
+            "ultra_low_latency_single_stream": 63.05,
+            "high_qps_tail_sla_datacenter": 63,
+            "bare_metal_hardware_efficiency": 63.25
+          }
+        },
+        {
+          "id": "candle-rs",
+          "name": "Candle (Rust)",
+          "overall": 57.74,
+          "profile_scores": {
+            "ultra_low_latency_single_stream": 62.3,
+            "high_qps_tail_sla_datacenter": 49.65,
+            "bare_metal_hardware_efficiency": 62.85
+          }
+        },
+        {
+          "id": "pytorch-bnb",
+          "name": "PyTorch + bnb",
+          "overall": 43.7,
+          "profile_scores": {
+            "ultra_low_latency_single_stream": 44.75,
+            "high_qps_tail_sla_datacenter": 44.75,
+            "bare_metal_hardware_efficiency": 44.75
+          }
+        },
+        {
+          "id": "webllm",
+          "name": "WebLLM (MLC)",
+          "overall": 39.7,
+          "profile_scores": {
+            "ultra_low_latency_single_stream": 42.75,
+            "high_qps_tail_sla_datacenter": 35.75,
+            "bare_metal_hardware_efficiency": 42.5
+          }
+        }
+      ],
+      "profile_rankings": {
+        "ultra_low_latency_single_stream": [
+          {
+            "rank": 1,
+            "id": "tensorrt-llm",
+            "name": "TensorRT-LLM",
+            "score": 86.25
+          },
+          {
+            "rank": 2,
+            "id": "alien-candle",
+            "name": "alien-candle (Wave 39)",
+            "score": 84.7
+          },
+          {
+            "rank": 3,
+            "id": "llama-cpp",
+            "name": "llama.cpp (b13731)",
+            "score": 83.3
+          },
+          {
+            "rank": 4,
+            "id": "onnx-genai",
+            "name": "ONNX Runtime GenAI",
+            "score": 72.1
+          },
+          {
+            "rank": 5,
+            "id": "mlx-lm",
+            "name": "MLX (mlx-lm)",
+            "score": 67.95
+          },
+          {
+            "rank": 6,
+            "id": "ollama",
+            "name": "Ollama",
+            "score": 67.95
+          },
+          {
+            "rank": 7,
+            "id": "sglang",
+            "name": "SGLang",
+            "score": 64.6
+          },
+          {
+            "rank": 8,
+            "id": "vllm",
+            "name": "vLLM",
+            "score": 63.05
+          },
+          {
+            "rank": 9,
+            "id": "candle-rs",
+            "name": "Candle (Rust)",
+            "score": 62.3
+          },
+          {
+            "rank": 10,
+            "id": "pytorch-bnb",
+            "name": "PyTorch + bnb",
+            "score": 44.75
+          },
+          {
+            "rank": 11,
+            "id": "webllm",
+            "name": "WebLLM (MLC)",
+            "score": 42.75
+          }
+        ],
+        "high_qps_tail_sla_datacenter": [
+          {
+            "rank": 1,
+            "id": "alien-candle",
+            "name": "alien-candle (Wave 39)",
+            "score": 84.9
+          },
+          {
+            "rank": 2,
+            "id": "tensorrt-llm",
+            "name": "TensorRT-LLM",
+            "score": 81.8
+          },
+          {
+            "rank": 3,
+            "id": "llama-cpp",
+            "name": "llama.cpp (b13731)",
+            "score": 69.9
+          },
+          {
+            "rank": 4,
+            "id": "onnx-genai",
+            "name": "ONNX Runtime GenAI",
+            "score": 67.45
+          },
+          {
+            "rank": 5,
+            "id": "sglang",
+            "name": "SGLang",
+            "score": 63.2
+          },
+          {
+            "rank": 6,
+            "id": "vllm",
+            "name": "vLLM",
+            "score": 63
+          },
+          {
+            "rank": 7,
+            "id": "ollama",
+            "name": "Ollama",
+            "score": 53.7
+          },
+          {
+            "rank": 8,
+            "id": "mlx-lm",
+            "name": "MLX (mlx-lm)",
+            "score": 52.3
+          },
+          {
+            "rank": 9,
+            "id": "candle-rs",
+            "name": "Candle (Rust)",
+            "score": 49.65
+          },
+          {
+            "rank": 10,
+            "id": "pytorch-bnb",
+            "name": "PyTorch + bnb",
+            "score": 44.75
+          },
+          {
+            "rank": 11,
+            "id": "webllm",
+            "name": "WebLLM (MLC)",
+            "score": 35.75
+          }
+        ],
+        "bare_metal_hardware_efficiency": [
+          {
+            "rank": 1,
+            "id": "alien-candle",
+            "name": "alien-candle (Wave 39)",
+            "score": 86.4
+          },
+          {
+            "rank": 2,
+            "id": "llama-cpp",
+            "name": "llama.cpp (b13731)",
+            "score": 85.6
+          },
+          {
+            "rank": 3,
+            "id": "tensorrt-llm",
+            "name": "TensorRT-LLM",
+            "score": 84.7
+          },
+          {
+            "rank": 4,
+            "id": "mlx-lm",
+            "name": "MLX (mlx-lm)",
+            "score": 72.3
+          },
+          {
+            "rank": 5,
+            "id": "ollama",
+            "name": "Ollama",
+            "score": 71.75
+          },
+          {
+            "rank": 6,
+            "id": "onnx-genai",
+            "name": "ONNX Runtime GenAI",
+            "score": 69.7
+          },
+          {
+            "rank": 7,
+            "id": "sglang",
+            "name": "SGLang",
+            "score": 64.55
+          },
+          {
+            "rank": 8,
+            "id": "vllm",
+            "name": "vLLM",
+            "score": 63.25
+          },
+          {
+            "rank": 9,
+            "id": "candle-rs",
+            "name": "Candle (Rust)",
+            "score": 62.85
+          },
+          {
+            "rank": 10,
+            "id": "pytorch-bnb",
+            "name": "PyTorch + bnb",
+            "score": 44.75
+          },
+          {
+            "rank": 11,
+            "id": "webllm",
+            "name": "WebLLM (MLC)",
+            "score": 42.5
+          }
+        ]
+      },
+      "ingress_comparison": [
+        {
+          "path": "HTTP / JSON (Node)",
+          "req_s": "1,023–1,431",
+          "p50_us": "508–721",
+          "p999_us": "38,670 (GC tail)"
+        },
+        {
+          "path": "JS SHM Bridge (ACW1)",
+          "req_s": "451k–502k",
+          "p50_us": "0.607",
+          "p999_us": "10.75"
+        },
+        {
+          "path": "Native POSIX SHM (spin=0)",
+          "req_s": "160k–178k",
+          "p50_us": "—",
+          "p999_us": "72–83"
+        },
+        {
+          "path": "Native POSIX SHM (spin=50)",
+          "req_s": "979k–1.17M",
+          "p50_us": "1.0",
+          "p999_us": "10–12"
+        }
+      ],
+      "caveats": [
+        "Competitor HFT cells are published_arch_audit judgments (COMPETITOR_CELL_DIFFS=0); not a live H2H claim vs TensorRT-LLM in multi-GPU datacenter serving (30-axis Datacenter remains #6, 75.09 vs vLLM 92.92).",
+        "Local POSIX shm_open/mmap binary ingress (ACW1), not networked RDMA/DPDK or GPUDirect yet.",
+        "ac_shm_cli --mode daemon is not yet bound directly to the native Metal/CUDA token-decode loop (P4c)."
+      ]
     }
   }
 }

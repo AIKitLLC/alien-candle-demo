@@ -231,6 +231,18 @@ function joinEdges(prefix, suffix) {
   return merged;
 }
 
+function normalizeNsSegment(v) {
+  if (v === undefined || v === null) return '';
+  return String(v).trim();
+}
+
+export function buildRadixNamespaceKey(baseModel = '', adapterId = '') {
+  const base = normalizeNsSegment(baseModel);
+  const adapter = normalizeNsSegment(adapterId);
+  if (!base && !adapter) return '';
+  return `${base}\u0000${adapter}`;
+}
+
 export class RadixKvRouter {
   /**
    * @param {{ maxEntries?: number, maxBytes?: number }} [opts]
@@ -240,7 +252,24 @@ export class RadixKvRouter {
     this.maxBytes = Math.max(1, Number(opts.maxBytes ?? 256 * 1024 * 1024));
     this._nextId = 1;
     this._clock = 0;
-    this._root = {
+    this._root = this._makeRoot('', '');
+    this._adapterRoots = new Map(); // nsKey -> root node
+    this._adapterStats = new Map(); // adapterId -> { hits, misses, entries, bytesUsed }
+    this._evictHeap = null;
+    this._touches = 0;
+    this._entries = 0;
+    this._bytesUsed = 0;
+    this._pinnedEntries = 0;
+    this._hits = 0;
+    this._misses = 0;
+    this._adapterHits = 0;
+    this._adapterMisses = 0;
+    this._savedPromptTokens = 0;
+    this._evictions = 0;
+  }
+
+  _makeRoot(baseModel, adapterId) {
+    return {
       id: 0,
       edge: new Uint32Array(0),
       parent: null,
@@ -249,16 +278,32 @@ export class RadixKvRouter {
       pinned: false,
       lastAccess: 0,
       evictIndex: -1,
+      baseModel,
+      adapterId,
     };
-    this._evictHeap = null;
-    this._touches = 0;
-    this._entries = 0;
-    this._bytesUsed = 0;
-    this._pinnedEntries = 0;
-    this._hits = 0;
-    this._misses = 0;
-    this._savedPromptTokens = 0;
-    this._evictions = 0;
+  }
+
+  _getAdapterStat(adapterId) {
+    if (!adapterId) return null;
+    let s = this._adapterStats.get(adapterId);
+    if (!s) {
+      s = { hits: 0, misses: 0, entries: 0, bytesUsed: 0 };
+      this._adapterStats.set(adapterId, s);
+    }
+    return s;
+  }
+
+  _getRoot(baseModel = '', adapterId = '', create = false) {
+    const base = normalizeNsSegment(baseModel);
+    const adapter = normalizeNsSegment(adapterId);
+    if (!base && !adapter) return this._root;
+    const nsKey = `${base}\u0000${adapter}`;
+    let root = this._adapterRoots.get(nsKey);
+    if (!root && create) {
+      root = this._makeRoot(base, adapter);
+      this._adapterRoots.set(nsKey, root);
+    }
+    return root || null;
   }
 
   _newNode(edge, parent) {
@@ -271,28 +316,46 @@ export class RadixKvRouter {
       pinned: false,
       lastAccess: ++this._clock,
       evictIndex: -1,
+      baseModel: parent ? parent.baseModel : '',
+      adapterId: parent ? parent.adapterId : '',
     };
   }
 
   /**
    * Finds the longest matching prefix that carries a .acstate snapshot.
-   * Returns a defensive copy of snapshotBytes so callers can never mutate cached state.
+   * Keyed by (baseModel, adapterId) with canonical empty sentinel "" for base-only fast path.
    *
    * @param {Uint32Array | Int32Array | number[]} tokens
-   * @param {{ recordStats?: boolean }} [opts]
+   * @param {{ recordStats?: boolean, baseModel?: string, adapterId?: string }} [opts]
    * @returns {{ matchedLen: number, snapshotBytes: Uint8Array | null, nodeId: number | null }}
    */
-  matchLongestPrefix(tokens, { recordStats = true } = {}) {
+  matchLongestPrefix(tokens, { recordStats = true, baseModel = '', adapterId = '' } = {}) {
     const toks = tokens instanceof Int32Array
       ? new Uint32Array(tokens.buffer, tokens.byteOffset, tokens.length)
       : Array.isArray(tokens) ? tokens : normalizeTokens(tokens);
-    return this._match(toks, toks.length, recordStats);
+    return this._match(toks, toks.length, recordStats, null, baseModel, adapterId);
   }
 
   // The scheduler stops before the last prompt token for first logits.
   // Convert plain array values only along edges actually visited.
-  _match(toks, limit, recordStats, destination = null) {
-    let curr = this._root;
+  _match(toks, limit, recordStats, destination = null, baseModel = '', adapterId = '') {
+    const normAdapter = normalizeNsSegment(adapterId);
+    const root = (!baseModel && !normAdapter)
+      ? this._root
+      : this._getRoot(baseModel, normAdapter, false);
+
+    if (!root) {
+      if (recordStats) {
+        this._misses++;
+        if (normAdapter) {
+          this._adapterMisses++;
+          this._getAdapterStat(normAdapter).misses++;
+        }
+      }
+      return { matchedLen: 0, snapshotBytes: null, nodeId: null };
+    }
+
+    let curr = root;
     let pos = 0;
     let bestNode = null;
     let bestLen = 0;
@@ -323,6 +386,10 @@ export class RadixKvRouter {
       if (recordStats) {
         this._hits++;
         this._savedPromptTokens += bestLen;
+        if (normAdapter) {
+          this._adapterHits++;
+          this._getAdapterStat(normAdapter).hits++;
+        }
       }
       return {
         matchedLen: bestLen,
@@ -331,7 +398,13 @@ export class RadixKvRouter {
       };
     }
 
-    if (recordStats) this._misses++;
+    if (recordStats) {
+      this._misses++;
+      if (normAdapter) {
+        this._adapterMisses++;
+        this._getAdapterStat(normAdapter).misses++;
+      }
+    }
     return { matchedLen: 0, snapshotBytes: null, nodeId: null };
   }
 
@@ -357,6 +430,7 @@ export class RadixKvRouter {
     let oldest = null;
     let fallback = null;
     const stack = [this._root];
+    for (const r of this._adapterRoots.values()) stack.push(r);
     while (stack.length) {
       const node = stack.pop();
       for (const child of node.children.values()) stack.push(child);
@@ -449,7 +523,7 @@ export class RadixKvRouter {
   // Simulate pruning only along affected paths. A snapshot becomes
   // eligible exactly once, when its last live child disappears.
   _promoteParent(node, remaining, leaves, excludeNode) {
-    for (let p = node.parent; p !== this._root; p = p.parent) {
+    for (let p = node.parent; p && p.parent !== null; p = p.parent) {
       const left = (remaining.get(p) ?? p.children.size) - 1;
       remaining.set(p, left);
       if (left) break;
@@ -462,7 +536,7 @@ export class RadixKvRouter {
 
   _pruneEmptyAncestors(node) {
     let curr = node;
-    while (curr && curr !== this._root && curr.snapshot === null && curr.children.size === 0) {
+    while (curr && curr.parent !== null && curr.snapshot === null && curr.children.size === 0) {
       const parent = curr.parent;
       if (!parent) break;
       parent.children.delete(curr.edge[0]);
@@ -473,7 +547,7 @@ export class RadixKvRouter {
     if (this._evictHeap && curr && curr.evictIndex >= 0 && !curr.children.size) {
       placeVictim(this._evictHeap, curr.evictIndex, curr);
     }
-    if (curr && curr !== this._root && curr.snapshot === null && curr.children.size === 1) {
+    if (curr && curr.parent !== null && curr.snapshot === null && curr.children.size === 1) {
       const onlyChild = curr.children.values().next().value;
       const merged = joinEdges(curr.edge, onlyChild.edge);
       onlyChild.edge = merged;
@@ -497,7 +571,13 @@ export class RadixKvRouter {
       const victim = victims[i];
       if (this._evictHeap) removeVictim(this._evictHeap, victim);
       else victim.evictIndex = -1;
-      this._bytesUsed -= victim.snapshot.byteLength;
+      const snapBytes = victim.snapshot.byteLength;
+      this._bytesUsed -= snapBytes;
+      if (victim.adapterId) {
+        const st = this._getAdapterStat(victim.adapterId);
+        st.entries = Math.max(0, st.entries - 1);
+        st.bytesUsed = Math.max(0, st.bytesUsed - snapBytes);
+      }
       victim.snapshot = null;
       this._entries--;
       this._evictions++;
@@ -506,8 +586,8 @@ export class RadixKvRouter {
     if (this._bytesUsed < 0) this._bytesUsed = 0;
   }
 
-  _locateOrSplit(toks) {
-    let curr = this._root;
+  _locateOrSplit(toks, root = this._root) {
+    let curr = root;
     let pos = 0;
 
     while (pos < toks.length) {
@@ -543,8 +623,8 @@ export class RadixKvRouter {
     return curr;
   }
 
-  _findExactNode(toks) {
-    let curr = this._root;
+  _findExactNode(toks, root = this._root) {
+    let curr = root;
     let pos = 0;
     while (pos < toks.length) {
       const child = curr.children.get(toks[pos]);
@@ -557,15 +637,15 @@ export class RadixKvRouter {
   }
 
   /**
-   * Inserts or updates a prefix -> .acstate snapshot entry.
+   * Inserts or updates a prefix -> .acstate snapshot entry keyed by (baseModel, adapterId).
    * Respects maxEntries and maxBytes via terminal-only LRU eviction; never evicts pinned entries.
    *
    * @param {Uint32Array | Int32Array | number[]} tokens
    * @param {Uint8Array | ArrayBuffer | ArrayBufferView | ReturnType<typeof createKvCheckpoint>} snapshotBytes
-   * @param {{ pinned?: boolean }} [opts]
+   * @param {{ pinned?: boolean, baseModel?: string, adapterId?: string }} [opts]
    * @returns {{ nodeId: number | null, inserted: boolean }}
    */
-  insertPrefix(tokens, snapshotBytes, { pinned = false } = {}) {
+  insertPrefix(tokens, snapshotBytes, { pinned = false, baseModel = '', adapterId = '' } = {}) {
     const toks = normalizeTokens(tokens);
     const shared = checkpoints.get(snapshotBytes);
     const snap = shared ?? snapshotView(snapshotBytes);
@@ -573,10 +653,15 @@ export class RadixKvRouter {
       return { nodeId: null, inserted: false };
     }
 
+    const normAdapter = normalizeNsSegment(adapterId);
+    const root = (!baseModel && !normAdapter)
+      ? this._root
+      : this._getRoot(baseModel, normAdapter, true);
+
     // When even a new key fits, insertion itself is the only walk needed.
     const pressure = this._entries + 1 > this.maxEntries ||
       this._bytesUsed + snap.byteLength > this.maxBytes;
-    const existing = pressure ? this._findExactNode(toks) : null;
+    const existing = pressure ? this._findExactNode(toks, root) : null;
     const extraEntries = existing && existing.snapshot !== null ? 0 : 1;
     const oldBytes = existing && existing.snapshot !== null ? existing.snapshot.byteLength : 0;
     const extraBytes = snap.byteLength - oldBytes;
@@ -591,10 +676,11 @@ export class RadixKvRouter {
     // An excluded snapshot survives pruning. A snapshot-free branch may
     // have coalesced during eviction, so locate it again in that case.
     const node = existing && (existing.snapshot || !victims.length)
-      ? existing : this._locateOrSplit(toks);
+      ? existing : this._locateOrSplit(toks, root);
     const hadSnap = node.snapshot !== null;
+    const prevBytes = hadSnap ? node.snapshot.byteLength : 0;
     if (hadSnap) {
-      this._bytesUsed -= node.snapshot.byteLength;
+      this._bytesUsed -= prevBytes;
       if (node.pinned && !pinned) this._pinnedEntries--;
       else if (!node.pinned && pinned) this._pinnedEntries++;
     } else {
@@ -608,7 +694,53 @@ export class RadixKvRouter {
     this._indexSnapshot(node);
     this._bytesUsed += snap.byteLength;
 
+    if (normAdapter) {
+      const st = this._getAdapterStat(normAdapter);
+      if (!hadSnap) st.entries++;
+      st.bytesUsed = Math.max(0, st.bytesUsed - prevBytes + snap.byteLength);
+    }
+
     return { nodeId: node.id, inserted: true };
+  }
+
+  insert(tokens, snapshotBytes, opts = {}) {
+    return this.insertPrefix(tokens, snapshotBytes, opts);
+  }
+
+  evictAdapter(adapterId, baseModel = '') {
+    const normAdapter = normalizeNsSegment(adapterId);
+    if (!normAdapter) return { evictedEntries: 0, freedBytes: 0 };
+    const normBase = normalizeNsSegment(baseModel);
+    let evictedEntries = 0;
+    let freedBytes = 0;
+    for (const [nsKey, root] of [...this._adapterRoots.entries()]) {
+      if (root.adapterId !== normAdapter) continue;
+      if (normBase && root.baseModel !== normBase) continue;
+      const stack = [root];
+      while (stack.length) {
+        const n = stack.pop();
+        for (const c of n.children.values()) stack.push(c);
+        if (n.snapshot) {
+          freedBytes += n.snapshot.byteLength;
+          evictedEntries++;
+          this._bytesUsed = Math.max(0, this._bytesUsed - n.snapshot.byteLength);
+          this._entries = Math.max(0, this._entries - 1);
+          if (n.pinned) this._pinnedEntries = Math.max(0, this._pinnedEntries - 1);
+          n.snapshot = null;
+        }
+      }
+      this._adapterRoots.delete(nsKey);
+    }
+    if (evictedEntries > 0) {
+      this._evictHeap = null;
+      this._evictions += evictedEntries;
+      const st = this._adapterStats.get(normAdapter);
+      if (st) {
+        st.entries = Math.max(0, st.entries - evictedEntries);
+        st.bytesUsed = Math.max(0, st.bytesUsed - freedBytes);
+      }
+    }
+    return { evictedEntries, freedBytes };
   }
 
   _indexSnapshot(node) {
@@ -629,6 +761,8 @@ export class RadixKvRouter {
    */
   clear() {
     this._root.children.clear();
+    this._adapterRoots.clear();
+    this._adapterStats.clear();
     this._evictHeap = null;
     this._touches = 0;
     this._entries = 0;
@@ -638,9 +772,15 @@ export class RadixKvRouter {
 
   getStats() {
     const total = this._hits + this._misses;
+    const adapters = {};
+    for (const [id, st] of this._adapterStats.entries()) {
+      adapters[id] = { ...st };
+    }
     return {
       hits: this._hits,
       misses: this._misses,
+      adapterHits: this._adapterHits,
+      adapterMisses: this._adapterMisses,
       savedPromptTokens: this._savedPromptTokens,
       evictions: this._evictions,
       entries: this._entries,
@@ -648,6 +788,8 @@ export class RadixKvRouter {
       maxEntries: this.maxEntries,
       maxBytes: this.maxBytes,
       pinnedEntries: this._pinnedEntries,
+      adapterNamespaces: this._adapterRoots.size,
+      adapters,
       hitRate: total > 0 ? Number((this._hits / total).toFixed(4)) : 0,
     };
   }

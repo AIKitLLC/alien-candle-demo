@@ -1,7 +1,9 @@
 // web/app.js -- High-taste UI controller, Left-to-Right Speed Ball Race engine,
 // OPFS caching, WebGPU backend probe, KV snapshots, Chat templates, and Vitals Scorecard.
+import { createStopFinder } from './sdk/stop_matcher.js';
 import { WebGpuLlamaEngine, isWebGpuAvailable } from './webgpu_engine.js';
 import { buildGgufTokenizer, detectChatTemplate, formatChatTurn, getStopTokenIds } from './gguf_tokenizer.js';
+import { readResponseBytes } from './sdk/response_bytes.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -693,6 +695,9 @@ function buildHeroScenarios(bench) {
   const wSynth = bench.wasm.synthetic_llama;
   const w22 = bench.native.wave22_metal4;
   const rtx = bench.native.rtx5080_blackwell;
+  const m4q4 = bench.native.metal4_qwen4_m5pro;
+  const w36 = bench.native.wave36_datacenter_t4;
+  const hft = bench.native.hft_10axis_wave39;
   const m135 = t4[0];
   const m3b = t4[3];
   const m7b = bench?.native?.h2h?.t4_cuda_7b;
@@ -700,6 +705,50 @@ function buildHeroScenarios(bench) {
   const scenarios = [
     buildH2hScenario(h2h, 'M1 Max vs llama.cpp'),
   ];
+  if (m4q4?.qwen4_35b_a3b_q4km) {
+    const q4 = m4q4.qwen4_35b_a3b_q4km;
+    const d256 = q4.decode_b1_wall_tps[1];
+    const b4 = q4.concurrent_slots4[1];
+    scenarios.push({
+      label: 'M5 Pro · Qwen4-35B Metal 4',
+      baselineValue: d256.llama,
+      caption: 'Apple M5 Pro 48 GiB · Qwen4-35B-A3B UD-Q4_K_M (32.8 GiB) vs llama-server 1.2.0 b13368 · 12/12 exact greedy match · warm load 242.5 ms (14.24×).',
+      lanes: [
+        { name: 'AC Metal 4 (--slots 4, B=4)', tag: 'M4', tagClass: 'ac', theme: 'green', value: b4.ac_tps, sub: `1.07× vs llama-server -np 4` },
+        { name: 'llama-server (-np 4, B=4)', tag: 'CPP', tagClass: 'base', theme: 'cyan', value: b4.llama_tps, sub: 'Concurrent batched baseline' },
+        { name: 'AC Metal 4 (B=1, 256 tok)', tag: 'M4', tagClass: 'ac', theme: 'green', value: d256.ac, sub: `${d256.speedup_x.toFixed(2)}× vs llama-server B=1` },
+        { name: 'llama-server (B=1, 256 tok)', tag: 'CPP', tagClass: 'base', theme: 'amber', value: d256.llama, sub: '1.2.0 b13368 baseline' },
+      ],
+    });
+  }
+  if (w36?.batched_q4_gemm_4096) {
+    const g1 = w36.batched_q4_gemm_4096[0];
+    const g32 = w36.batched_q4_gemm_4096[w36.batched_q4_gemm_4096.length - 1];
+    const g8 = w36.batched_q4_gemm_4096.find((r) => r.batch === 8);
+    scenarios.push({
+      label: 'T4 · Batched Q4 GEMM',
+      baselineValue: g1.tok_s,
+      caption: 'Wave 36 live Colab Tesla T4 (sm_75, 0 stack / 0 spills) · Tiled 1-weight-read 4096×4096 Q4 GEMM (18.79× faster than naive B=32).',
+      lanes: [
+        { name: 'AC Q4 GEMM (B=32 tiled)', tag: 'AC', tagClass: 'ac', theme: 'green', value: g32.tok_s, sub: `${g32.us} µs · 4.23× scaling · 18.79× vs naive` },
+        { name: 'AC Q4 GEMM (B=8 tiled)', tag: 'AC', tagClass: 'ac', theme: 'cyan', value: g8.tok_s, sub: `${g8.us} µs · 1-weight-read` },
+        { name: 'AC Q4 GEMM (B=1 baseline)', tag: 'AC', tagClass: 'base', theme: 'slate', value: g1.tok_s, sub: `${g1.us} µs` },
+      ],
+    });
+  }
+  if (hft?.ingress_comparison) {
+    scenarios.push({
+      label: 'Wave 39 · ACW1 SHM p50',
+      mode: 'latency',
+      baselineValue: 0.614,
+      caption: 'Wave 39 HFT ingress p50 latency (lower ms finishes first) · POSIX SHM ACW1 binary wire (979k–1.17M req/s) vs HTTP/JSON (1,023–1,431 req/s).',
+      lanes: [
+        { name: 'JS SHM Bridge (ACW1)', tag: 'SHM', tagClass: 'ac', theme: 'green', value: 0.0006, decimals: 4, sub: '451k–502k req/s · p99.9=10.75 µs' },
+        { name: 'Native POSIX SHM (spin=50)', tag: 'SHM', tagClass: 'ac', theme: 'cyan', value: 0.001, decimals: 3, sub: '979k–1.17M req/s · p99.9=10–12 µs' },
+        { name: 'Node HTTP / JSON', tag: 'HTTP', tagClass: 'base', theme: 'rose', value: 0.614, decimals: 3, sub: '1,023–1,431 req/s · GC tail p99.9=38.7 ms' },
+      ],
+    });
+  }
   if (w22?.dflash_block_verify_q4) {
     const df16 = w22.dflash_block_verify_q4.find((r) => r.shape === '30B_mlp_16384x6144' && r.K_draft === 16);
     if (df16) {
@@ -1232,29 +1281,15 @@ async function fetchUrlWithProgressMain(url, label) {
   const resp = await fetch(url, { mode: 'cors' });
   if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
   const total = parseInt(resp.headers.get('content-length') || '0', 10) || 0;
-  if (!resp.body?.getReader) {
-    const ab = await resp.arrayBuffer();
-    return new Uint8Array(ab);
-  }
-  const reader = resp.body.getReader();
-  const chunks = [];
-  let loaded = 0;
   let lastEmit = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    loaded += value.byteLength;
+  const out = await readResponseBytes(resp, total, (loaded) => {
     const now = performance.now();
     if (now - lastEmit > 60 || (total > 0 && loaded >= total)) {
       lastEmit = now;
       const pct = total > 0 ? Math.min(92, Math.round((loaded / total) * 92)) : 50;
       showLoadProgress(pct, `Downloading ${label}: ${(loaded / 1e6).toFixed(2)} MB (${pct}%)`);
     }
-  }
-  const out = new Uint8Array(loaded);
-  let pos = 0;
-  for (const c of chunks) { out.set(c, pos); pos += c.byteLength; }
+  });
   return out;
 }
 
@@ -1827,6 +1862,22 @@ $('btnNewChat').addEventListener('click', async () => {
   }
 });
 
+// Bound per-piece text copies and avoid creating a DOM node per token.
+function appendPiece(el, piece) {
+  if (!piece) return;
+  const last = el.lastChild;
+  if (last?.nodeType === 3 && last.length + piece.length <= 1024) last.appendData(piece);
+  else el.append(piece);
+}
+
+function applyStreamEvent(el, ev) {
+  if (ev.fullText != null) el.textContent = ev.fullText;
+  else {
+    if (ev.step === 1) el.textContent = '';
+    appendPiece(el, ev.piece);
+  }
+}
+
 async function runMainThreadChatTurn(userText, systemPrompt, tpl, isFirstTurn, assistantBubble) {
   mainThreadAbort = false;
   if (isFirstTurn) mainThreadGpu.resetKv();
@@ -1851,6 +1902,7 @@ async function runMainThreadChatTurn(userText, systemPrompt, tpl, isFirstTurn, a
   let tok = await mainThreadGpu.prefill(promptIds, samplerOpts);
   const prefillMs = performance.now() - tPf0;
   const tDec0 = performance.now();
+  const findStop = createStopFinder(stopList);
   let accum = '';
   let emitted = 0;
   for (let i = 0; i < maxTokens && !mainThreadAbort; i++) {
@@ -1859,11 +1911,7 @@ async function runMainThreadChatTurn(userText, systemPrompt, tpl, isFirstTurn, a
     const piece = sd ? sd.push(tok) : `<tok:${tok}>`;
     accum += piece;
     emitted++;
-    let cut = -1;
-    for (const s of stopList) {
-      const idx = accum.indexOf(s);
-      if (idx >= 0 && (cut < 0 || idx < cut)) cut = idx;
-    }
+    const cut = findStop?.(piece) ?? -1;
     const dt = Math.max(0.001, performance.now() - tDec0);
     const decTokS = emitted > 1 ? (((emitted - 1) * 1000) / dt).toFixed(2) : '—';
     if (cut >= 0) {
@@ -1872,7 +1920,8 @@ async function runMainThreadChatTurn(userText, systemPrompt, tpl, isFirstTurn, a
       assistantBubble.meta.innerHTML = renderBackendMeta('webgpu', `${decTokS} tok/s · prefill ${prefillMs.toFixed(1)} ms`);
       break;
     }
-    assistantBubble.body.textContent = accum;
+    if (i === 0) assistantBubble.body.textContent = '';
+    appendPiece(assistantBubble.body, piece);
     assistantBubble.meta.innerHTML = renderBackendMeta('webgpu', `${decTokS} tok/s · prefill ${prefillMs.toFixed(1)} ms`);
     $('statSpeed').textContent = `${decTokS} tok/s`;
     $('statSpeedSub').textContent = `WebGPU · prefill ${prefillMs.toFixed(1)} ms`;
@@ -1909,6 +1958,7 @@ async function sendChatTurn() {
       setStatus('ready', `Replied on WebGPU (${r.emitted} tok, prefill ${r.prefillMs.toFixed(1)} ms)`);
     } else {
       const res = await callWorker('chatTurn', {
+        streamDeltas: true,
         userText,
         systemPrompt,
         chatTemplate: tpl,
@@ -1922,7 +1972,7 @@ async function sendChatTurn() {
         repeatPenalty: parseFloat($('slRepPen').value),
         seed: parseInt($('inSeed').value, 10) || 42,
       }, (ev) => {
-        aBubble.body.textContent = ev.fullText ?? (aBubble.body.textContent + ev.piece);
+        applyStreamEvent(aBubble.body, ev);
         aBubble.meta.innerHTML = renderBackendMeta(ev.backend || activeEngineBackend, `${ev.decodeTokS || '—'} tok/s · prefill ${ev.prefillMs} ms · ${ev.tokenizerSource}`);
         $('statSpeed').textContent = `${ev.decodeTokS || '—'} tok/s`;
         $('statSpeedSub').textContent = `${(ev.backend || activeEngineBackend).toUpperCase()} · prefill ${ev.prefillMs} ms`;
@@ -1955,7 +2005,7 @@ $('inPrompt').addEventListener('keydown', (ev) => {
 $('btnGenerate').addEventListener('click', async () => {
   setGeneratingState(true);
   $('genOut').textContent = '';
-  const idsOut = [];
+  let idsLabel, idsBody;
   try {
     const promptVal = $('inPrompt').value;
     const chatPayload = selectedChatTemplate !== 'raw'
@@ -1963,6 +2013,7 @@ $('btnGenerate').addEventListener('click', async () => {
       : { promptText: promptVal, chatTemplate: 'raw' };
     setStatus('', `Running ${activeEngineBackend.toUpperCase()} inference (${selectedChatTemplate})…`);
     const res = await callWorker('generate', {
+      streamDeltas: true,
       ...chatPayload,
       fallbackIds: parseFallbackIds($('inFallbackIds').value),
       maxTokens: parseInt($('slMaxTok').value, 10),
@@ -1973,12 +2024,18 @@ $('btnGenerate').addEventListener('click', async () => {
       repeatPenalty: parseFloat($('slRepPen').value),
       seed: parseInt($('inSeed').value, 10) || 42,
     }, (ev) => {
-      idsOut.push(ev.tok);
-      $('genOut').textContent = ev.fullText ?? ($('genOut').textContent + ev.piece);
-      $('genIds').textContent = `[${ev.backend || activeEngineBackend} · ${ev.tokenizerSource} · ${selectedChatTemplate}] ids (${idsOut.length}): [${idsOut.join(', ')}]`;
+      applyStreamEvent($('genOut'), ev);
+      if (!idsLabel) {
+        idsLabel = document.createTextNode('');
+        idsBody = document.createElement('span');
+        $('genIds').replaceChildren(idsLabel, idsBody, ']');
+      }
+      idsLabel.data = `[${ev.backend || activeEngineBackend} · ${ev.tokenizerSource} · ${selectedChatTemplate}] ids (${ev.step}): [`;
+      appendPiece(idsBody, (ev.step === 1 ? '' : ', ') + ev.tok);
       $('statSpeed').textContent = `${ev.decodeTokS || '—'} tok/s`;
       $('statSpeedSub').textContent = `prefill ${ev.prefillMs} ms`;
     });
+    $('genOut').textContent = res.text;
     updateModelCards(res.info);
     $('statSpeed').textContent = `${res.decodeTokS} tok/s`;
     $('statSpeedSub').textContent = `e2e ${res.tokS} tok/s · prefill ${res.prefillMs} ms`;
@@ -2216,7 +2273,7 @@ function renderReferenceBench(data) {
   // Mount Hero Speed Ball Race immediately
   heroRace = new SpeedRaceWidget($('heroRaceMount'), {
     title: 'Speed Race — alien-candle vs Other Frameworks',
-    subtitle: 'Balls race left → right at exact measured speed ratios (alien-candle main@e3b6342 & benchmarks.json).',
+    subtitle: 'Balls race left → right at exact measured speed ratios (alien-candle main@41cdf8f & benchmarks.json).',
     pillText: 'Measured Data',
     scenarios: buildHeroScenarios(data),
     defaultLoop: true,
@@ -2270,6 +2327,48 @@ function renderReferenceBench(data) {
 
   $('refMetal').innerHTML = n.metal_wave4.map((r) => `
     <tr><td>${esc(r.mode)}</td><td class="num">${r.before_tok_s ?? '—'}</td><td class="num accent">${r.tok_s}</td><td class="num win">${esc(r.speedup)}</td><td>${esc(r.quality)}</td></tr>`).join('');
+
+  const m4q4 = n.metal4_qwen4_m5pro;
+  if (m4q4 && $('refM4Qwen4Kpis')) {
+    const q4 = m4q4.qwen4_35b_a3b_q4km;
+    $('refM4Qwen4Kpis').innerHTML = `
+      <div class="stat"><div class="label">Qwen4 Warm Load</div><div class="value">${q4.warm_load_ms.ac} ms</div><div class="sub">${q4.warm_load_ms.speedup_x}× vs llama-server (${q4.warm_load_ms.llama} ms)</div></div>
+      <div class="stat"><div class="label">Qwen4 Prefill 8K</div><div class="value">${q4.prefill_wall_tps[4].ac}</div><div class="sub">tok/s · ${q4.prefill_wall_tps[4].ac_vs_llama_x}× vs llama-server</div></div>
+      <div class="stat"><div class="label">Qwen4 Decode B=1</div><div class="value">${q4.decode_b1_wall_tps[1].ac} tok/s</div><div class="sub">${q4.decode_b1_wall_tps[1].speedup_x}× vs ${q4.decode_b1_wall_tps[1].llama} · 256 tok</div></div>
+      <div class="stat"><div class="label">Concurrent B=4</div><div class="value">${q4.concurrent_slots4[1].ac_tps} tok/s</div><div class="sub">${q4.concurrent_slots4[1].speedup_x}× vs -np 4 · NIAH ${q4.niah_hits}</div></div>`;
+    $('refM4Qwen4Rows').innerHTML = [
+      ...q4.prefill_wall_tps.filter((r) => r.ac).map((r) => `<tr><td>Qwen4-35B Prefill ${r.tokens}</td><td class="num accent">${r.ac} tok/s</td><td class="num win">${r.ac_vs_llama_x}×</td><td>wall SSE median</td></tr>`),
+      ...q4.decode_b1_wall_tps.map((r) => `<tr><td>Qwen4-35B Decode B=1 (${r.tokens}t)</td><td class="num accent">${r.ac} vs ${r.llama}</td><td class="num win">${r.speedup_x}×</td><td>12/12 exact greedy</td></tr>`),
+      ...q4.concurrent_slots4.map((r) => `<tr><td>Qwen4-35B --slots 4 (B=${r.batch})</td><td class="num accent">${r.ac_tps} vs ${r.llama_tps}</td><td class="num win">${r.speedup_x}×</td><td>shared-weight batch</td></tr>`),
+      ...m4q4.smollm2_decode_b1.map((r) => `<tr><td>${esc(r.model)} (256t)</td><td class="num accent">${r.tok_256_ac} vs ${r.tok_256_llama}</td><td class="num ${r.ratio_256_x >= 1 ? 'win' : ''}">${r.ratio_256_x}×</td><td>128t: ${r.tok_128_ac} vs ${r.tok_128_llama}</td></tr>`),
+    ].join('');
+    $('refM4Qwen4Caveats').innerHTML = `<strong>Parity &amp; Honesty Notes:</strong> ${esc(m4q4.parity)} · ${m4q4.caveats.map((c) => esc(c)).join(' · ')}`;
+  }
+
+  const w36 = n.wave36_datacenter_t4;
+  if (w36 && $('refW36Kpis')) {
+    $('refW36Kpis').innerHTML = `
+      <div class="stat"><div class="label">C=32 Soak SLA</div><div class="value">${w36.c32_soak.goodput_sla_pct.toFixed(1)}%</div><div class="sub">${w36.c32_soak.req_s} req/s · p99 ${w36.c32_soak.p99_ms} ms</div></div>
+      <div class="stat"><div class="label">B=32 Q4 GEMM (T4)</div><div class="value">${w36.batched_q4_gemm_4096[4].tok_s.toLocaleString()}</div><div class="sub">tok/s · 18.79× vs naive B=32</div></div>
+      <div class="stat"><div class="label">Prefix Cache (16u)</div><div class="value">${w36.prefix_cache_16u.speedup_x}×</div><div class="sub">${w36.prefix_cache_16u.fresh_ttft_ms} → ${w36.prefix_cache_16u.cached_ttft_ms} ms (0.0 diff)</div></div>
+      <div class="stat"><div class="label">TP=2 Ring AllReduce</div><div class="value">${w36.tp2_ring_allreduce.ar_16mib_gbs} GB/s</div><div class="sub">KV D2D ${w36.tp2_ring_allreduce.kv_d2d_gbs} GB/s · 0 spills</div></div>`;
+    $('refW36Gemm').innerHTML = w36.batched_q4_gemm_4096.map((r) => `
+      <tr><td>B=${r.batch}</td><td class="num">${r.us.toFixed(2)} µs</td><td class="num accent">${r.tok_s.toLocaleString()}</td><td class="num win">${r.scaling_x ? `${r.scaling_x}× (${r.speedup_vs_naive_x}× naive)` : 'base'}</td></tr>`).join('');
+  }
+
+  const hft = n.hft_10axis_wave39;
+  if (hft && $('refHftTable')) {
+    const top = hft.leaderboard[0];
+    $('refHftBadge').textContent = `#1 Overall (${Number(top.overall).toFixed(2)}) · ACW1 SHM`;
+    $('refHftIngress').innerHTML = hft.ingress_comparison.map((r) => `
+      <tr><td>${esc(r.path)}</td><td class="num accent">${esc(r.req_s)}</td><td class="num">${esc(r.p50_us)} µs</td><td class="num">${esc(r.p999_us)} µs</td></tr>`).join('');
+    $('refHftTable').innerHTML = hft.leaderboard.map((r, i) => {
+      const p = r.profile_scores || {};
+      const isAc = r.id === 'alien-candle';
+      return `<tr class="${isAc ? 'row-highlight' : ''}"><td class="num">${i + 1}</td><td>${isAc ? '<strong>' + esc(r.name) + '</strong>' : esc(r.name)}</td><td class="num ${isAc ? 'win' : ''}">${Number(r.overall).toFixed(2)}</td><td class="num">${Number(p.ultra_low_latency_single_stream ?? 0).toFixed(2)}</td><td class="num">${Number(p.high_qps_tail_sla_datacenter ?? 0).toFixed(2)}</td><td class="num">${Number(p.bare_metal_hardware_efficiency ?? 0).toFixed(2)}</td></tr>`;
+    }).join('');
+    $('refHftCaveats').innerHTML = `<strong>SKY Disclosures:</strong> ${hft.caveats.map((c) => esc(c)).join(' · ')}`;
+  }
 
   const w22 = n.wave22_metal4;
   if (w22 && $('refWave22Kpis')) {

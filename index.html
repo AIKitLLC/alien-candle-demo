@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>alien-candle — Pure-Alien LLM Engine vs Frameworks (WASM v128 SIMD Demo)</title>
-  <meta name="description" content="Pure-Alien LLM inference engine v0.4.0 (main@e3b6342): zero-import WASM v128 SIMD (15 GGML formats), 19-shader WebGPU (2K–128K KV), Waves 22–27 Metal 4, and RTX 5080 Blackwell CUDA." />
+  <meta name="description" content="Pure-Alien LLM inference engine (main@41cdf8f, Waves 22–39): zero-import WASM v128 SIMD (1,492 tok/s Q8_0), 19-shader WebGPU (128K KV), Metal 4 Qwen4-35B, T4 Datacenter, and HFT ACW1 SHM." />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -17,7 +17,7 @@
       <div class="badges">
         <span class="badge ok">0 Host Imports</span>
         <span class="badge info" id="badgeWasmSize">WASM loading…</span>
-        <span class="badge ok">main@e3b6342 · Wave 27</span>
+        <span class="badge ok">main@41cdf8f · Wave 39</span>
         <span class="badge">Lean 4: 78/78 (0 sorry)</span>
         <span class="badge">alien-pit v2.0.0</span>
         <span class="badge">rulite-mcp: 0 SCC · 0 cyc≥10</span>
@@ -298,19 +298,19 @@
           <div class="kpi-sub">3.56× vs torch.compile · 777.8 tok/s · 0s warmup</div>
         </div>
         <div class="kpi-card cyan">
-          <div class="kpi-label">Metal 4 &amp; RTX 5080 (Wave 22)</div>
-          <div class="kpi-value">4.95× / 7.20×</div>
-          <div class="kpi-sub">DFlash2 K=16 vs v3 · Qwen4-35B 8K prefill*</div>
+          <div class="kpi-label">Metal 4 Qwen4 &amp; HFT (W39)</div>
+          <div class="kpi-value">14.2× / #1 HFT</div>
+          <div class="kpi-sub">242.5ms warm load · 1.35× dec · 85.44 HFT*</div>
         </div>
         <div class="kpi-card amber">
           <div class="kpi-label">vs Rust candle-core (CPU)</div>
           <div class="kpi-value">4.90×</div>
-          <div class="kpi-sub">11,891 tok/s NEON · 3.70× Split-K kv=2048</div>
+          <div class="kpi-sub">11,891 tok/s NEON · B=32 T4 18.79×*</div>
         </div>
         <div class="kpi-card purple">
           <div class="kpi-label">Browser WASM v128 SIMD</div>
-          <div class="kpi-value" id="kpiWasmVal">1,176 tok/s</div>
-          <div class="kpi-sub" id="kpiWasmSub">349.9 KB gz · Core 962.8 KB · 15-fmt GGUF</div>
+          <div class="kpi-value" id="kpiWasmVal">1,492 tok/s</div>
+          <div class="kpi-sub" id="kpiWasmSub">349.2 KB gz · Core 976.5 KB · 15-fmt GGUF</div>
         </div>
       </section>
 
@@ -478,6 +478,56 @@
 
       <div class="card">
         <h2>
+          <span>Metal 4 End-to-End — Qwen4-35B-A3B &amp; SmolLM2 vs llama-server (Apple M5 Pro)</span>
+          <span class="race-pill">12/12 Exact Greedy</span>
+        </h2>
+        <p class="muted" style="margin:0 0 10px">Alternating 3-round medians vs <code>llama-server 1.2.0 (b13368, -ngl 99 -fa on -np 4)</code> on Apple M5 Pro (48 GiB UMA).</p>
+        <div class="grid-4" id="refM4Qwen4Kpis" style="margin-bottom:12px"></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Workload</th><th class="num">Measured Throughput</th><th class="num">vs llama-server</th><th>Note</th></tr></thead>
+            <tbody id="refM4Qwen4Rows"></tbody>
+          </table>
+        </div>
+        <div class="caveat-note" id="refM4Qwen4Caveats"></div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>Wave 36 Datacenter Serving &amp; LIVE Colab Tesla T4 (<code>sm_75</code>)</span>
+          <span class="race-pill cyan">v0.4.1 Linux CUDA</span>
+        </h2>
+        <div class="grid-4" id="refW36Kpis" style="margin-bottom:12px"></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Batched Q4 GEMM (4096×4096)</th><th class="num">Latency</th><th class="num">Throughput (tok/s)</th><th class="num">Scaling</th></tr></thead>
+            <tbody id="refW36Gemm"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>Wave 39 HFT 10-Axis Benchmark — <code>--ingress shm</code> &amp; <code>ACW1</code> Binary Wire</span>
+          <span class="race-pill" id="refHftBadge">#1 Overall (85.44)</span>
+        </h2>
+        <div class="table-wrap" style="margin-bottom:12px">
+          <table>
+            <thead><tr><th>Ingress Path</th><th class="num">Throughput (req/s)</th><th class="num">p50</th><th class="num">p99.9</th></tr></thead>
+            <tbody id="refHftIngress"></tbody>
+          </table>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th class="num">#</th><th>Engine</th><th class="num">HFT Overall</th><th class="num">Single-Stream</th><th class="num">High-QPS SLA</th><th class="num">Bare-Metal</th></tr></thead>
+            <tbody id="refHftTable"></tbody>
+          </table>
+        </div>
+        <div class="caveat-note" id="refHftCaveats"></div>
+      </div>
+
+      <div class="card">
+        <h2>
           <span>Wave 22 — Native Metal 4 Kernels &amp; 5 Zero-Import Leaves (Apple M1 Max)</span>
           <span class="race-pill">PR #23 · main@a6aac49</span>
         </h2>
@@ -532,7 +582,7 @@
       <div class="card">
         <h2>
           <span>30-Axis × 10-Competitor Audit &amp; Mutation Testing (<code>alien-pit v2.0.0</code>)</span>
-          <span class="race-pill" id="ref30AxisBadge">Wave 27 Honest Audit</span>
+          <span class="race-pill" id="ref30AxisBadge">Wave 36/37 SKY Audit</span>
         </h2>
         <div class="grid-4" id="ref30AxisScenarios" style="margin-bottom:12px"></div>
         <div class="table-wrap">
@@ -554,7 +604,7 @@
     <section id="tab-vitals" class="panel">
       <div class="card" style="margin-bottom:16px">
         <h2>
-          <span>Internal Engineering Readiness Checklist (Wave 12 · main@e3b6342)</span>
+          <span>Internal Engineering Readiness Checklist (Waves 28–39 · main@41cdf8f)</span>
           <span class="race-pill cyan" id="vitalsSourceBadge">Loading vitals.json…</span>
         </h2>
         <p class="muted" id="vitalsNote" style="margin:0">Automated internal engineering probe checklist across two weighted rubrics (from <code>scripts/eval_vitals.mjs</code>). Pair this with the <strong>Independent Market Benchmark Audit</strong> below for realistic external positioning.</p>
@@ -619,11 +669,11 @@
     </section>
 
     <footer>
-      <div>Built with pure <strong>Alien</strong> (<code>wasm32-unknown-unknown</code>, <code>--strict-types</code>, zero external JS/CSS deps) · Synced to <code>main@e3b6342</code> (<code>v0.4.0</code>).</div>
+      <div>Built with pure <strong>Alien</strong> (<code>wasm32-unknown-unknown</code>, <code>--strict-types</code>, zero external JS/CSS deps) · Synced to <code>main@41cdf8f</code>.</div>
       <div>
         <a href="./sdk/alien_candle_sdk.js" target="_blank" rel="noopener">Zero-Dep JS/TS SDK</a>
         ·
-        <a href="https://github.com/AIKitLLC/alien-candle-demo/releases" target="_blank" rel="noopener">Releases (v0.4.0)</a>
+        <a href="https://github.com/AIKitLLC/alien-candle-demo/releases" target="_blank" rel="noopener">Releases (v0.4.1 CUDA / v0.4.0)</a>
         ·
         <a href="https://github.com/AIKitLLC/alien-candle-demo" target="_blank" rel="noopener">GitHub Pages Demo Repo</a>
       </div>

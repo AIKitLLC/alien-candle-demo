@@ -35,6 +35,104 @@ const UNI_TO_BYTE = new Int16Array(324).fill(-1);
   }
 })();
 
+// Worker FSM ABI: u32 count, then u16 byte length and raw bytes per ID.
+// Unlike SDK text vocabularies, GGUF entries truncate at the byte boundary.
+const MAX_PIECE_BYTES = 65535;
+const MAX_VOCAB_BYTES = 8 * 1024 * 1024;
+
+function mappedPiece(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= UNI_TO_BYTE.length || UNI_TO_BYTE[c] < 0) return false;
+  }
+  return true;
+}
+
+function normalizeSentencePiece(s) {
+  if (s === '<s>' || s === '</s>') return '';
+  if (s.length === 6 && s.startsWith('<0x') && s.endsWith('>')) {
+    const b = parseInt(s.slice(3, 5), 16);
+    if (Number.isFinite(b)) return b;
+  }
+  if (s.includes('\u2581')) s = s.replaceAll('\u2581', ' ');
+  return s.includes('<0x0A>') ? s.replaceAll('<0x0A>', '\n') : s;
+}
+
+// Size and normalize before allocating the final destination. Negative lengths
+// mean ByteLevel decoding, positive lengths mean UTF-8, raw bytes or one byte.
+function planGgufVocab(tokens, tok) {
+  const count = tokens.length;
+  if (count > 300000) throw new RangeError('FSM vocabulary exceeds 300000 entries');
+  const pieces = new Array(count);
+  const lengths = new Int32Array(count);
+  let total = 4 + 2 * count;
+  let scratch;
+  for (let i = 0; i < count; i++) {
+    let piece = tokens[i];
+    let n;
+    if (piece instanceof Uint8Array) {
+      n = Math.min(piece.length, MAX_PIECE_BYTES);
+    } else {
+      if (!tok) piece = String(piece ?? '');
+      else if (typeof piece !== 'string') continue;
+      else if (tok.mode !== 'gpt2') piece = normalizeSentencePiece(piece);
+      else if (!tok.specialSet?.has(piece) && mappedPiece(piece)) {
+        n = -Math.min(piece.length, MAX_PIECE_BYTES);
+      }
+      if (n === undefined) {
+        if (typeof piece === 'number') n = 1;
+        else if (piece.length <= 64 && !/[^\x00-\x7f]/.test(piece)) n = piece.length;
+        else {
+          // encodeInto stops before a split code point. Keep up to three
+          // extra bytes so the legacy truncated prefix can include it.
+          const need = Math.min(3 * piece.length, MAX_PIECE_BYTES + 3);
+          if (!scratch || scratch.length < need) {
+            scratch = new Uint8Array(need <= 768 ? 768 : MAX_PIECE_BYTES + 3);
+          }
+          const { written } = enc.encodeInto(piece, scratch);
+          n = Math.min(written, MAX_PIECE_BYTES);
+          if (written > MAX_PIECE_BYTES) piece = scratch.slice(0, n);
+        }
+      }
+    }
+    total += Math.abs(n);
+    if (total > MAX_VOCAB_BYTES) throw new RangeError('FSM vocabulary exceeds 8 MiB');
+    pieces[i] = piece;
+    lengths[i] = n;
+  }
+
+  return { pieces, lengths, total };
+}
+
+export function packGgufVocab(tokens, tok, allocate = n => new Uint8Array(n)) {
+  const { pieces, lengths, total } = planGgufVocab(tokens, tok);
+  const count = lengths.length;
+  const out = allocate(total);
+  const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  dv.setUint32(0, count, true);
+  let pos = 4;
+  for (let i = 0; i < count; i++) {
+    const n = Math.abs(lengths[i]);
+    dv.setUint16(pos, n, true);
+    pos += 2;
+    if (!n) continue;
+    const piece = pieces[i];
+    if (lengths[i] < 0) {
+      for (let j = 0; j < n; j++) out[pos + j] = UNI_TO_BYTE[piece.charCodeAt(j)];
+    } else if (typeof piece === 'number') {
+      out[pos] = piece;
+    } else if (typeof piece !== 'string') {
+      out.set(piece.length === n ? piece : piece.subarray(0, n), pos);
+    } else if (n === piece.length && n <= 64) {
+      for (let j = 0; j < n; j++) out[pos + j] = piece.charCodeAt(j);
+    } else {
+      enc.encodeInto(piece, out.subarray(pos, pos + n));
+    }
+    pos += n;
+  }
+  return out;
+}
+
 const KNOWN_SPECIAL_TOKENS = [
   '<|begin_of_text|>',
   '<|end_of_text|>',

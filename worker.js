@@ -1,15 +1,22 @@
 // web/worker.js -- Web Worker hosting alien_candle.wasm (0 host imports, v128 SIMD)
 // and WebGpuLlamaEngine (19 WGSL kernels). Runs ALL model loading, OPFS caching,
 // chunked GGUF streaming, BPE/SentencePiece tokenization, and multi-turn chat off the UI thread.
+import { createStopFinder } from './sdk/stop_matcher.js';
 import { OpfsModelCache } from './opfs_cache.js';
+import { decodeWasmIds } from './sdk/wasm_decode.js';
 import { WebGpuLlamaEngine, isWebGpuAvailable, MAX_MAX_SEQ } from './webgpu_engine.js';
+import { readResponseBytes } from './sdk/response_bytes.js';
 import {
   buildGgufTokenizer,
+  packGgufVocab,
   detectChatTemplate,
   formatChat,
   formatChatTurn,
   getStopTokenIds,
 } from './gguf_tokenizer.js';
+import { prepareGgufRuntime } from './sdk/wasm_reload.js';
+
+import { copyMask, createMaskReader } from './sdk/fsm_mask.js';
 
 export { formatChat };
 
@@ -20,6 +27,7 @@ const CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB chunked WASM ingest staging buffer
 
 let e = null;
 let wasmMeta = null;
+let coreModule = null;
 let webgpuEngine = null;
 let workerWebGpuReady = false;
 let activeBackend = 'wasm'; // 'wasm' | 'webgpu'
@@ -40,72 +48,6 @@ function clampRequestedMaxSeq(val) {
   const n = Number(val) | 0;
   if (!Number.isFinite(n) || n <= 0) return 8192;
   return Math.max(256, Math.min(MAX_MAX_SEQ, n));
-}
-
-// Fast GPT-2 ByteLevel unicode-to-byte reverse table for decoding raw GGUF vocab pieces.
-const GPT2_UNI_TO_BYTE = (() => {
-  const bs = [];
-  for (let b = 33; b <= 126; b++) bs.push(b);
-  for (let b = 161; b <= 172; b++) bs.push(b);
-  for (let b = 174; b <= 255; b++) bs.push(b);
-  const cs = [...bs];
-  let n = 0;
-  for (let b = 0; b < 256; b++) {
-    if (!bs.includes(b)) { bs.push(b); cs.push(256 + n++); }
-  }
-  const m = new Map();
-  for (let i = 0; i < bs.length; i++) m.set(String.fromCharCode(cs[i]), bs[i]);
-  return m;
-})();
-
-function ggufPieceToBytes(tok, piece, id) {
-  if (typeof piece !== 'string') return new Uint8Array(0);
-  if (tok && tok.mode === 'gpt2') {
-    if (tok.specialSet && tok.specialSet.has(piece)) return enc.encode(piece);
-    const out = new Uint8Array(piece.length);
-    for (let i = 0; i < piece.length; i++) {
-      const ch = piece[i];
-      const bv = GPT2_UNI_TO_BYTE.get(ch);
-      if (bv === undefined) return enc.encode(piece);
-      out[i] = bv;
-    }
-    return out;
-  }
-  if (piece === '<s>' || piece === '</s>') return new Uint8Array(0);
-  if (piece.length === 6 && piece.startsWith('<0x') && piece.endsWith('>')) {
-    const bv = parseInt(piece.slice(3, 5), 16);
-    if (Number.isFinite(bv)) return new Uint8Array([bv]);
-  }
-  return enc.encode(piece.replaceAll('\u2581', ' ').replaceAll('<0x0A>', '\n'));
-}
-
-// Compact LE binary vocab packer: [u32 count, (u16 byteLen, utf8Bytes...)*].
-function encodeVocabBin(tokens, tokHelper = null) {
-  const count = tokens.length;
-  const encoded = new Array(count);
-  let total = 4;
-  for (let i = 0; i < count; i++) {
-    const t = tokens[i];
-    let u;
-    if (t instanceof Uint8Array) u = t;
-    else if (tokHelper) u = ggufPieceToBytes(tokHelper, t, i);
-    else u = enc.encode(String(t ?? ''));
-    if (u.length > 65535) u = u.subarray(0, 65535);
-    encoded[i] = u;
-    total += 2 + u.length;
-  }
-  const out = new Uint8Array(total);
-  const dv = new DataView(out.buffer);
-  dv.setUint32(0, count >>> 0, true);
-  let off = 4;
-  for (let i = 0; i < count; i++) {
-    const u = encoded[i];
-    dv.setUint16(off, u.length, true);
-    off += 2;
-    out.set(u, off);
-    off += u.length;
-  }
-  return out;
 }
 
 function fsmAlloc(sz) {
@@ -141,7 +83,7 @@ function fsmLastError() {
   }
 }
 
-function fsmReadBytes(fnCall, initCap = 1024) {
+function fsmReadBytes(fnCall, initCap, consume) {
   let cap = Math.max(1, initCap);
   for (let attempt = 0; attempt < 6; attempt++) {
     const a = fsmAlloc(cap);
@@ -152,7 +94,7 @@ function fsmReadBytes(fnCall, initCap = 1024) {
         continue;
       }
       if (rc < 0) throw new Error(`FSM call failed (rc=${rc}) ${fsmLastError()}`);
-      return new Uint8Array(fsmExports.memory.buffer, a.p, rc).slice();
+      return consume(new Uint8Array(fsmExports.memory.buffer, a.p, rc));
     } finally {
       fsmFree(a);
     }
@@ -161,7 +103,7 @@ function fsmReadBytes(fnCall, initCap = 1024) {
 }
 
 function fsmReadUtf8(fnCall, initCap = 1024) {
-  return dec.decode(fsmReadBytes(fnCall, initCap));
+  return fsmReadBytes(fnCall, initCap, bytes => dec.decode(bytes));
 }
 
 async function ensureFsmWasm() {
@@ -218,38 +160,26 @@ async function syncVocabToFsm(force = false) {
   if (!force && vocabSyncedToFsm && vocabSyncKey === key) {
     return { synced: true, count: tokens.length, cached: true };
   }
-  const bin = encodeVocabBin(tokens, ggufTok);
-  const rc = fsmWithBytes(bin, (p, n) => fsmExports.ac_fsm_set_vocab_bin(p, n));
-  if (rc < 0) throw new Error(`ac_fsm_set_vocab_bin failed (rc=${rc}) ${fsmLastError()}`);
-  vocabSyncedToFsm = true;
-  vocabSyncKey = key;
-  return { synced: true, count: rc, bytes: bin.byteLength };
+  let buf;
+  try {
+    packGgufVocab(tokens, ggufTok, size => {
+      buf = fsmAlloc(size);
+      return new Uint8Array(fsmExports.memory.buffer, buf.p, size);
+    });
+    const rc = fsmExports.ac_fsm_set_vocab_bin(buf.p, buf.n);
+    if (rc < 0) throw new Error(`ac_fsm_set_vocab_bin failed (rc=${rc}) ${fsmLastError()}`);
+    vocabSyncedToFsm = true;
+    vocabSyncKey = key;
+    return { synced: true, count: rc, bytes: buf.n };
+  } finally {
+    if (buf) fsmFree(buf);
+  }
 }
 
-function readConstraintMaskRaw() {
-  if (!hasConstraintExports()) return new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0]);
-  return fsmReadBytes((p, cap) => fsmExports.ac_fsm_mask(p, cap), 1024);
-}
+const withMask = createMaskReader(fsmReadBytes, (p, cap) => fsmExports.ac_fsm_mask(p, cap));
 
 function readConstraintMask() {
-  const raw = readConstraintMaskRaw();
-  if (raw.byteLength < 8) return { kind: 0 };
-  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  const kind = dv.getUint32(0, true);
-  const count = dv.getUint32(4, true);
-  if (kind === 1) {
-    const avail = Math.min(count, (raw.byteLength - 8) >>> 2);
-    const ids = new Uint32Array(avail);
-    for (let i = 0; i < avail; i++) ids[i] = dv.getUint32(8 + i * 4, true);
-    return { kind: 1, ids };
-  }
-  if (kind === 2) {
-    const nWords = (raw.byteLength - 8) >>> 2;
-    const words = new Uint32Array(nWords);
-    for (let i = 0; i < nWords; i++) words[i] = dv.getUint32(8 + i * 4, true);
-    return { kind: 2, words, validCount: count };
-  }
-  return { kind: 0 };
+  return withMask(copyMask);
 }
 
 function readConstraintStats() {
@@ -338,7 +268,7 @@ function lastError() {
   }
 }
 
-function readBytes(fnCall, initCap = 1024) {
+function readBytes(fnCall, initCap = 1024, consume = null) {
   let cap = Math.max(1, initCap);
   for (let attempt = 0; attempt < 6; attempt++) {
     const a = alloc(cap);
@@ -349,7 +279,8 @@ function readBytes(fnCall, initCap = 1024) {
         continue;
       }
       if (rc < 0) throw new Error(`WASM call failed (rc=${rc}) ${lastError()}`);
-      return new Uint8Array(e.memory.buffer, a.p, rc).slice();
+      const bytes = new Uint8Array(e.memory.buffer, a.p, rc);
+      return consume ? consume(bytes) : bytes.slice();
     } finally {
       free(a);
     }
@@ -358,7 +289,7 @@ function readBytes(fnCall, initCap = 1024) {
 }
 
 function readUtf8(fnCall, initCap = 1024) {
-  return dec.decode(readBytes(fnCall, initCap));
+  return readBytes(fnCall, initCap, bytes => dec.decode(bytes));
 }
 
 function readI32s(fnCall, initCap = 128) {
@@ -483,6 +414,7 @@ async function initWasm() {
   const imports = WebAssembly.Module.imports(mod);
   if (imports.length !== 0) throw new Error(`Unexpected host imports: ${imports.length}`);
   const inst = await WebAssembly.instantiate(mod, {});
+  coreModule = mod;
   e = inst.exports;
   workerWebGpuReady = await isWebGpuAvailable();
   const coldMs = performance.now() - t0;
@@ -513,35 +445,16 @@ async function fetchArrayBufferWithProgress(url, onProgress) {
   }
   if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
   const total = parseInt(resp.headers.get('content-length') || '0', 10) || 0;
-  if (!resp.body || !resp.body.getReader) {
-    const ab = await resp.arrayBuffer();
-    const dlMs = performance.now() - t0;
-    onProgress?.(ab.byteLength, total || ab.byteLength, 100);
-    return { u8: new Uint8Array(ab), dlMs };
-  }
-  const reader = resp.body.getReader();
-  const chunks = [];
-  let loaded = 0;
   let lastEmit = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    loaded += value.byteLength;
+  const out = await readResponseBytes(resp, total, (loaded) => {
     const now = performance.now();
     if (now - lastEmit > 60 || (total > 0 && loaded >= total)) {
       lastEmit = now;
       const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 50;
       onProgress?.(loaded, total, pct);
     }
-  }
-  const out = new Uint8Array(loaded);
-  let pos = 0;
-  for (const c of chunks) {
-    out.set(c, pos);
-    pos += c.byteLength;
-  }
-  onProgress?.(loaded, total || loaded, 100);
+  });
+  onProgress?.(out.byteLength, total || out.byteLength, 100);
   return { u8: out, dlMs: performance.now() - t0 };
 }
 
@@ -618,6 +531,7 @@ async function loadGgufBytesAsync(u8, quantMode, backendPref, onProgress, maxSeq
   isSyntheticModel = false;
   vocabSyncedToFsm = false;
   onProgress?.(95, `Streaming ${(u8.byteLength / 1e6).toFixed(1)} MB into WASM (qmode=${qm})…`);
+  e = prepareGgufRuntime(coreModule, e, u8.byteLength, () => modelInfo().has_tokenizer);
   loadGgufIntoWasmChunked(u8, qm, (done, total) => {
     const pct = 90 + Math.round((done / Math.max(1, total)) * 9);
     onProgress?.(pct, `WASM chunk ingest: ${(done / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`);
@@ -661,7 +575,7 @@ function loadTokenizerBytes(u8) {
 }
 
 function encodePrompt(promptText, fallbackIds, opts = {}) {
-  if (activeBackend === 'wasm') {
+  if (activeBackend === 'wasm' && !ggufTok) {
     const rawInfo = JSON.parse(readUtf8((p, c) => e.ac_wasm_model_info(p, c), 512));
     if (rawInfo.has_tokenizer && promptText && promptText.length > 0) {
       const u8 = enc.encode(promptText);
@@ -678,10 +592,10 @@ function encodePrompt(promptText, fallbackIds, opts = {}) {
 }
 
 function decodeIds(ids) {
-  if (ggufTok && (activeBackend === 'webgpu' || !JSON.parse(readUtf8((p, c) => e.ac_wasm_model_info(p, c), 512)).has_tokenizer)) {
+  if (ggufTok) {
     return ggufTok.decode(ids);
   }
-  return readUtf8((op, oc) => withI32s(ids, (ip, il) => e.ac_wasm_decode(ip, il, op, oc)), Math.max(64, ids.length * 16));
+  return decodeWasmIds(e, ids, lastError);
 }
 
 function makePieceDecoder(useGgufTok) {
@@ -696,16 +610,6 @@ function makePieceDecoder(useGgufTok) {
     push: (tid) => decodeIds([tid]),
     flush: () => '',
   };
-}
-
-function findStopTrim(accum, stopStrings) {
-  let best = -1;
-  for (const s of stopStrings) {
-    if (!s) continue;
-    const idx = accum.indexOf(s);
-    if (idx >= 0 && (best < 0 || idx < best)) best = idx;
-  }
-  return best;
 }
 
 async function runGenerationLoop(id, {
@@ -723,6 +627,7 @@ async function runGenerationLoop(id, {
   stopStrings,
   addBos,
   emitStream = true,
+  streamDeltas = false,
   useConstraint = Boolean(activeConstraintSpec),
 }) {
   abortRequested = false;
@@ -774,13 +679,15 @@ async function runGenerationLoop(id, {
     maskSteps++;
     return mask.kind ? mask : null;
   };
-  const fetchRawMask = () => {
-    if (!applyMask) return null;
+  const withRawMask = (step) => {
     const tM0 = performance.now();
-    const raw = readConstraintMaskRaw();
-    totalMaskMs += performance.now() - tM0;
-    maskSteps++;
-    return raw;
+    return withMask(raw => {
+      totalMaskMs += performance.now() - tM0;
+      maskSteps++;
+      // Core and FSM have separate memories. Copy directly to the core
+      // while the FSM allocation is live, with no intermediate JS slice.
+      return withBytes(raw, step);
+    });
   };
   const advanceActiveMask = (tid) => {
     if (!applyMask) return 0;
@@ -796,8 +703,7 @@ async function runGenerationLoop(id, {
     const allowedMask = fetchGpuMask();
     tok = await webgpuEngine.prefill(ids, allowedMask ? { ...samplerOpts, allowedMask } : samplerOpts);
   } else if (applyMask && typeof e.ac_wasm_prefill_masked === 'function') {
-    const rawMask = fetchRawMask();
-    tok = withI32s(ids, (p, n) => withBytes(rawMask, (mp, mn) =>
+    tok = withI32s(ids, (p, n) => withRawMask((mp, mn) =>
       e.ac_wasm_prefill_masked(p, n, mp, mn, tm, topK | 0, pm, mm, rm, seed | 0)));
     if (tok < 0) throw new Error(`prefill_masked rc=${tok} ${lastError()}`);
   } else {
@@ -807,6 +713,7 @@ async function runGenerationLoop(id, {
   const prefillMs = performance.now() - tPf0;
 
   const genIds = [];
+  const findStop = createStopFinder(stopList);
   let accum = '';
   let stoppedBy = null;
   const tDec0 = performance.now();
@@ -818,8 +725,7 @@ async function runGenerationLoop(id, {
         const allowedMask = fetchGpuMask();
         tok = await webgpuEngine.step(tok, allowedMask ? { ...samplerOpts, seed: -1, allowedMask } : { ...samplerOpts, seed: -1 });
       } else if (applyMask && typeof e.ac_wasm_step_masked === 'function') {
-        const rawMask = fetchRawMask();
-        tok = withBytes(rawMask, (mp, mn) =>
+        tok = withRawMask((mp, mn) =>
           e.ac_wasm_step_masked(tok, mp, mn, tm, topK | 0, pm, mm, rm, -1));
         if (tok < 0) throw new Error(`step_masked rc=${tok} ${lastError()}`);
       } else {
@@ -837,7 +743,7 @@ async function runGenerationLoop(id, {
     genIds.push(tok);
     const piece = decoder.push(tok);
     accum += piece;
-    const stopIdx = findStopTrim(accum, stopList);
+    const stopIdx = findStop?.(piece) ?? -1;
     const dt = Math.max(0.001, performance.now() - tDec0);
     const decTokS = genIds.length > 1 ? Number((((genIds.length - 1) * 1000) / dt).toFixed(2)) : 0;
 
@@ -870,7 +776,8 @@ async function runGenerationLoop(id, {
         promptIds: i === 0 ? ids : undefined,
         tok,
         piece,
-        fullText: accum,
+        // A stop crossing pieces still sends an authoritative replacement above.
+        fullText: streamDeltas ? undefined : accum,
         step: genIds.length,
         prefillMs: Number(prefillMs.toFixed(2)),
         decodeTokS: decTokS,
@@ -1088,6 +995,7 @@ function handleMessage(msg) {
       seed,
       resetKvFlag: Boolean(isFirstTurn),
       stopStrings: msg.stopStrings,
+      streamDeltas: msg.streamDeltas === true,
       addBos,
     })
       .then((res) => postMessage({ id, ok: true, res }))
@@ -1119,6 +1027,7 @@ function handleMessage(msg) {
       seed,
       resetKvFlag: msg.resetKv !== false,
       stopStrings: msg.stopStrings,
+      streamDeltas: msg.streamDeltas === true,
       addBos,
     })
       .then((res) => postMessage({ id, ok: true, res }))

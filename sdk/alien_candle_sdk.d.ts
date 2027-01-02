@@ -243,6 +243,12 @@ export class AlienCandle {
   encode(text: string): number[];
   decode(ids: number[]): string;
   formatChat(messages: ChatMessage[], template?: ChatTemplate): string;
+  /** Choose one of the distinct model token IDs without a grammar. Returns null on cancellation. */
+  selectTokenId(prompt: string | number[], candidates: readonly number[] | Uint32Array,
+    opts?: Pick<GenerateOptions, 'temperature' | 'topK' | 'topP' | 'minP' | 'repeatPenalty' |
+      'seed' | 'resetKv' | 'modelDigest' | 'tokenizerDigest' | 'signal'>): Promise<number | null>;
+  /** Raw model-specific IDs. Only stopStrings requires internal text decoding. */
+  generateTokenIds(prompt: string | number[], opts?: GenerateOptions): AsyncGenerator<number, void, unknown>;
   generate(prompt: string | number[], opts?: GenerateOptions): AsyncGenerator<TokenChunk, void, unknown>;
   chat(messages: ChatMessage[], opts?: ChatOptions): AsyncGenerator<TokenChunk, void, unknown>;
   saveKvSnapshot(): Uint8Array;

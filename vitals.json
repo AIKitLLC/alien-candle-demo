@@ -994,12 +994,12 @@
   },
   "probes": {
     "metrics": {
-      "wasm_raw_bytes": 962787,
-      "wasm_gzip_bytes": 349949,
+      "wasm_raw_bytes": 976529,
+      "wasm_gzip_bytes": 349171,
       "wasm_raw_budget_bytes": 1048576,
       "wasm_gzip_budget_bytes": 350000,
-      "fsm_raw_bytes": 617388,
-      "fsm_gzip_bytes": 225784,
+      "fsm_raw_bytes": 668739,
+      "fsm_gzip_bytes": 238039,
       "fsm_host_imports": 0,
       "fsm_export_count": 30,
       "wasm_pre_constrained_raw_bytes": 887769,
@@ -1008,8 +1008,8 @@
       "wasm_cold_init_ms": 0.103,
       "wasm_host_imports": 0,
       "wasm_export_count": 38,
-      "wasm_synth_q8_tok_s": 1176.03,
-      "wasm_window_sdpa_2048_x": 17.33,
+      "wasm_synth_q8_tok_s": 1492.47,
+      "wasm_window_sdpa_2048_x": 19.81,
       "cuda_t4_ladder_count": 4,
       "cpu_vs_rust_candle_x": 4.9,
       "gguf_quants_count": 6,
@@ -1022,12 +1022,12 @@
       "rulite_scc": 0,
       "rulite_hotspots": 0,
       "rulite_nested_loops": 0,
-      "test_files_count": 100,
+      "test_files_count": 154,
       "app_presets_total": 7,
       "app_presets_loadable": 7,
       "ci_workflows_count": 2,
-      "alien_candle_main_commit": "e3b6342",
-      "alien_pit_version": "2.0.0 (AIKitLLC/alien-pit@5286469)"
+      "alien_candle_main_commit": "41cdf8f",
+      "alien_pit_version": "2.0.0 (AIKitLLC/alien-pit@7bf4fe0)"
     },
     "bools": {
       "wasm_valid": true,
