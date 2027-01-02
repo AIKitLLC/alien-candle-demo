@@ -321,5 +321,5 @@ make demo               # Run F32 + Q8_0 SyntheticLlama demo
 
 ## More from AI Kit
 
-- [rul-sqlite](https://github.com/AIKitLLC/rul-sqlite): compact offline SQLite-compatible datasets that run in the browser through WASM.
+- [rul-sqlite](https://github.com/AIKitLLC/rul-sqlite): Rust columnar analytics and SQLite-inspired embedded SQL engine for native and WebAssembly.
 - [Game & Product Design Skills](https://aikitllc.github.io/game-product-design-skills/): an open skill pack that gives coding agents (Claude Code, Cursor, Codex) game tactics, player psychology, economy, polish, map and 3D design knowledge. Install with `npx skills add AIKitLLC/game-product-design-skills`.
